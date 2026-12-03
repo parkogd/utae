@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
 import '../../models/song_data.dart';
@@ -94,6 +96,7 @@ class LyricsView extends StatefulWidget {
 }
 
 class _LyricsViewState extends State<LyricsView> {
+  static final RegExp _kanjiRe = RegExp(r'[\u4e00-\u9fff\u3400-\u4dbf々]');
   final List<GlobalKey> _lineKeys = [];
 
   @override
@@ -173,6 +176,14 @@ class _LyricsViewState extends State<LyricsView> {
       itemCount: widget.lines.length,
       itemBuilder: (context, index) {
         final line = widget.lines[index];
+        final isEmptyLine =
+            line.original.trim().isEmpty && line.tokens.isEmpty;
+        if (isEmptyLine) {
+          return KeyedSubtree(
+            key: _lineKeys[index],
+            child: const SizedBox.shrink(),
+          );
+        }
         final timing = index < widget.timings.length ? widget.timings[index] : null;
         final isActive = index == widget.activeLineIndex;
         final isSelected = index == widget.selectedLineIndex;
@@ -301,52 +312,40 @@ class _LyricsViewState extends State<LyricsView> {
               ),
               const SizedBox(height: 6),
               if (line.tokens.isNotEmpty)
-                Wrap(
-                  spacing: 6,
-                  runSpacing: 10,
-                  crossAxisAlignment: WrapCrossAlignment.end,
-                  children: [
-                    for (var tIdx = 0; tIdx < line.tokens.length; tIdx++) ...[
-                      _buildTokenChip(
-                        context: context,
-                        lineIndex: index,
-                        lineId: line.id,
-                        tokenIndex: tIdx,
-                        token: line.tokens[tIdx],
-                        isActiveLine: isActive,
-                      ),
-                      if (_hasBreathMarkAfter(line.id, tIdx))
-                        const Padding(
-                          padding: EdgeInsets.only(bottom: 4),
-                          child: Text(
-                            'V',
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w800,
-                              color: Colors.lightGreenAccent,
-                            ),
-                          ),
-                        ),
-                    ],
-                  ],
+                _buildAlignedTokenRow(
+                  context: context,
+                  index: index,
+                  line: line,
+                  timing: timing,
+                  isActive: isActive,
                 )
               else if (widget.layerConfig.showOriginal)
-                Text(
-                  line.original,
-                  style: TextStyle(
-                    fontSize: isActive ? 20 : 17,
-                    fontWeight: isActive ? FontWeight.w700 : FontWeight.w500,
+                SizedBox(
+                  width: double.infinity,
+                  child: Text(
+                    line.original,
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: isActive ? 20 : 17,
+                      fontWeight: isActive ? FontWeight.w700 : FontWeight.w500,
+                    ),
                   ),
                 ),
               if (widget.layerConfig.showTranslation &&
                   line.translationNatural.isNotEmpty) ...[
                 const SizedBox(height: 10),
-                Text(
-                  line.translationNatural,
-                  style: TextStyle(
-                    fontSize: 13.5,
-                    color: isActive ? Colors.white.withValues(alpha: 0.9) : Colors.white60,
-                    height: 1.4,
+                SizedBox(
+                  width: double.infinity,
+                  child: Text(
+                    line.translationNatural,
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      color: isActive
+                          ? Colors.white.withValues(alpha: 0.9)
+                          : Colors.white60,
+                      height: 1.4,
+                    ),
                   ),
                 ),
               ],
@@ -357,13 +356,129 @@ class _LyricsViewState extends State<LyricsView> {
     );
   }
 
+  /// 四层对齐同行排版 + 逐词卡拉 OK 同步高亮。
+  Widget _buildAlignedTokenRow({
+    required BuildContext context,
+    required int index,
+    required LineItem line,
+    required EffectiveLineTiming? timing,
+    required bool isActive,
+  }) {
+    final posMs = widget.engineState.position.inMilliseconds;
+    final totalChars =
+        line.tokens.fold<int>(0, (sum, tok) => sum + tok.surface.length);
+    // 根据句长自适应字号，确保常规长度句子横向整齐排布在同一基线上
+    final baseSurfaceFontSize = isActive
+        ? (totalChars > 24 ? 17.5 : (totalChars > 16 ? 19.0 : 21.0))
+        : (totalChars > 24 ? 15.5 : (totalChars > 16 ? 16.5 : 17.5));
+
+    // 统一计算本行是否需要预留振假名/罗马音槽位，确保所有 Token 基线严格水平对齐
+    var lineHasFurigana = false;
+    var lineHasRomaji = false;
+    for (var tIdx = 0; tIdx < line.tokens.length; tIdx++) {
+      final tok = line.tokens[tIdx];
+      final ov = _findReadingOverride(line.id, tIdx);
+      final reading = (ov != null && ov.customReading.isNotEmpty)
+          ? ov.customReading
+          : tok.reading;
+      final romaji = (ov != null && ov.customRomaji.isNotEmpty)
+          ? ov.customRomaji
+          : tok.romaji;
+      if (_shouldShowFurigana(tok, reading)) {
+        lineHasFurigana = true;
+      }
+      if (widget.layerConfig.showRomaji && romaji.isNotEmpty) {
+        lineHasRomaji = true;
+      }
+    }
+
+    return SizedBox(
+      width: double.infinity,
+      child: Wrap(
+        alignment: WrapAlignment.center,
+        runAlignment: WrapAlignment.center,
+        spacing: 3,
+        runSpacing: 8,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          for (var tIdx = 0; tIdx < line.tokens.length; tIdx++) ...[
+            _buildTokenChip(
+              context: context,
+              lineIndex: index,
+              lineId: line.id,
+              tokenIndex: tIdx,
+              token: line.tokens[tIdx],
+              tokenTiming: (timing != null && tIdx < timing.tokenTimings.length)
+                  ? timing.tokenTimings[tIdx]
+                  : null,
+              positionMs: posMs,
+              isActiveLine: isActive,
+              surfaceFontSize: baseSurfaceFontSize,
+              reserveFuriganaSlot: lineHasFurigana,
+              reserveRomajiSlot: lineHasRomaji,
+            ),
+            if (_hasBreathMarkAfter(line.id, tIdx))
+              const Padding(
+                padding: EdgeInsets.symmetric(horizontal: 2),
+                child: Text(
+                  'V',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w800,
+                    color: Colors.lightGreenAccent,
+                  ),
+                ),
+              ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  bool _shouldShowFurigana(TokenItem token, String reading) {
+    if (!widget.layerConfig.showFurigana || reading.isEmpty) return false;
+    if (token.isAteji) return true;
+    return _kanjiRe.hasMatch(token.surface) && reading != token.surface;
+  }
+
+  Widget _buildKaraokeText({
+    required String text,
+    required TextStyle baseStyle,
+    required Color sungColor,
+    required Color unsungColor,
+    required double progress,
+  }) {
+    if (progress <= 0.0) {
+      return Text(text, style: baseStyle.copyWith(color: unsungColor));
+    }
+    if (progress >= 1.0) {
+      return Text(text, style: baseStyle.copyWith(color: sungColor));
+    }
+    final p = progress.clamp(0.0, 1.0);
+    return ShaderMask(
+      blendMode: BlendMode.srcIn,
+      shaderCallback: (bounds) => LinearGradient(
+        begin: Alignment.centerLeft,
+        end: Alignment.centerRight,
+        colors: [sungColor, sungColor, unsungColor, unsungColor],
+        stops: [0.0, p, p, 1.0],
+      ).createShader(bounds),
+      child: Text(text, style: baseStyle.copyWith(color: Colors.white)),
+    );
+  }
+
   Widget _buildTokenChip({
     required BuildContext context,
     required int lineIndex,
     required String lineId,
     required int tokenIndex,
     required TokenItem token,
+    required EffectiveTokenTiming? tokenTiming,
+    required int positionMs,
     required bool isActiveLine,
+    required double surfaceFontSize,
+    required bool reserveFuriganaSlot,
+    required bool reserveRomajiSlot,
   }) {
     final override = _findReadingOverride(lineId, tokenIndex);
     final reading =
@@ -375,20 +490,39 @@ class _LyricsViewState extends State<LyricsView> {
             ? override.customRomaji
             : token.romaji;
 
-    // 若振假名与原文完全一致且并非特殊唱音，仍可按需展示或轻量化，避免视觉冗余
-    final showFuriganaText = widget.layerConfig.showFurigana &&
-        reading.isNotEmpty &&
-        (reading != token.surface || token.isAteji);
+    final showFuriganaText = _shouldShowFurigana(token, reading);
+    final showRomajiText = widget.layerConfig.showRomaji && romaji.isNotEmpty;
 
-    // 节奏标记下划线颜色：促音(琥珀) / 长音(青) / 拨音(紫)
-    Color? rhythmColor;
-    if (token.hasSokuon) {
-      rhythmColor = Colors.amber;
-    } else if (token.hasChouon) {
-      rhythmColor = Colors.cyanAccent;
-    } else if (token.hasHatsuon) {
-      rhythmColor = Colors.purpleAccent;
+    // 计算当前分词的卡拉 OK 进度（0.0=未唱, 0..1=正在唱扫色, 1.0=已唱过）
+    double karaokeProgress = 0.0;
+    var isCurrentlySinging = false;
+    if (isActiveLine && tokenTiming != null) {
+      if (positionMs >= tokenTiming.effectiveEndMs) {
+        karaokeProgress = 1.0;
+      } else if (positionMs > tokenTiming.effectiveStartMs) {
+        final span = math.max(
+          1,
+          tokenTiming.effectiveEndMs - tokenTiming.effectiveStartMs,
+        );
+        karaokeProgress =
+            ((positionMs - tokenTiming.effectiveStartMs) / span).clamp(0.0, 1.0);
+        isCurrentlySinging = true;
+      }
     }
+
+    final primary = Theme.of(context).colorScheme.primary;
+    final sungColor = Color.lerp(primary, Colors.cyanAccent, 0.25) ?? primary;
+    final unsungSurfaceColor = isActiveLine
+        ? Colors.white.withValues(alpha: 0.9)
+        : Colors.white.withValues(alpha: 0.72);
+    final furiganaColor = token.isAteji
+        ? Colors.pinkAccent
+        : (karaokeProgress > 0.0
+            ? sungColor.withValues(alpha: 0.95)
+            : (isActiveLine ? Colors.white70 : Colors.white54));
+    final romajiColor = karaokeProgress > 0.0
+        ? sungColor.withValues(alpha: 0.88)
+        : (isActiveLine ? Colors.white60 : Colors.white38);
 
     return Material(
       color: Colors.transparent,
@@ -396,94 +530,80 @@ class _LyricsViewState extends State<LyricsView> {
         borderRadius: BorderRadius.circular(8),
         onTap: () => widget.onTokenTap(lineIndex, token),
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 3),
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
           decoration: BoxDecoration(
-            color: token.isAteji
-                ? Colors.pinkAccent.withValues(alpha: 0.14)
-                : Colors.transparent,
+            color: isCurrentlySinging
+                ? primary.withValues(alpha: 0.18)
+                : token.isAteji
+                    ? Colors.pinkAccent.withValues(alpha: 0.12)
+                    : Colors.transparent,
             borderRadius: BorderRadius.circular(8),
-            border: rhythmColor != null
-                ? Border(
-                    bottom: BorderSide(
-                      color: rhythmColor.withValues(alpha: 0.85),
-                      width: 2,
-                    ),
-                  )
-                : null,
           ),
           child: Column(
             mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.center,
             children: [
-              if (showFuriganaText)
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      reading,
-                      style: TextStyle(
-                        fontSize: 11,
-                        color: token.isAteji
-                            ? Colors.pinkAccent
-                            : (isActiveLine ? Colors.white70 : Colors.white54),
-                        fontWeight:
-                            token.isAteji ? FontWeight.w700 : FontWeight.w500,
-                      ),
-                    ),
-                    if (token.isAteji)
-                      const Padding(
-                        padding: EdgeInsets.only(left: 2),
-                        child: Text(
-                          '★',
-                          style: TextStyle(
-                            fontSize: 9,
-                            color: Colors.pinkAccent,
-                          ),
-                        ),
-                      ),
-                  ],
+              if (reserveFuriganaSlot)
+                SizedBox(
+                  height: 15,
+                  child: showFuriganaText
+                      ? Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              reading,
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                height: 1.2,
+                                color: furiganaColor,
+                                fontWeight: token.isAteji || isCurrentlySinging
+                                    ? FontWeight.w700
+                                    : FontWeight.w500,
+                              ),
+                            ),
+                            if (token.isAteji)
+                              const Padding(
+                                padding: EdgeInsets.only(left: 1.5),
+                                child: Text(
+                                  '★',
+                                  style: TextStyle(
+                                    fontSize: 9,
+                                    color: Colors.pinkAccent,
+                                  ),
+                                ),
+                              ),
+                          ],
+                        )
+                      : null,
                 ),
               if (widget.layerConfig.showOriginal)
-                Text(
-                  token.surface,
-                  style: TextStyle(
-                    fontSize: isActiveLine ? 20 : 17,
+                _buildKaraokeText(
+                  text: token.surface,
+                  baseStyle: TextStyle(
+                    fontSize: surfaceFontSize,
+                    height: 1.25,
                     fontWeight: isActiveLine ? FontWeight.w700 : FontWeight.w500,
-                    color: isActiveLine ? Colors.white : Colors.white.withValues(alpha: 0.88),
                   ),
+                  sungColor: sungColor,
+                  unsungColor: unsungSurfaceColor,
+                  progress: karaokeProgress,
                 ),
-              if (widget.layerConfig.showRomaji && romaji.isNotEmpty)
-                Text(
-                  romaji,
-                  style: TextStyle(
-                    fontSize: 10.5,
-                    color: isActiveLine ? Colors.white60 : Colors.white38,
-                  ),
-                ),
-              if (token.rhythmTags.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(top: 2),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: token.rhythmTags.map((tag) {
-                      final (ch, col) = switch (tag) {
-                        'sokuon' => ('促', Colors.amber),
-                        'chouon' => ('长', Colors.cyanAccent),
-                        'hatsuon' => ('拨', Colors.purpleAccent),
-                        _ => (tag, Colors.white54),
-                      };
-                      return Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 1.5),
-                        child: Text(
-                          ch,
+              if (reserveRomajiSlot)
+                SizedBox(
+                  height: 14,
+                  child: showRomajiText
+                      ? Text(
+                          romaji,
                           style: TextStyle(
-                            fontSize: 9,
-                            fontWeight: FontWeight.w700,
-                            color: col,
+                            fontSize: 10,
+                            height: 1.2,
+                            color: romajiColor,
+                            fontWeight: isCurrentlySinging
+                                ? FontWeight.w600
+                                : FontWeight.w400,
                           ),
-                        ),
-                      );
-                    }).toList(),
-                  ),
+                        )
+                      : null,
                 ),
             ],
           ),

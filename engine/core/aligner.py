@@ -26,6 +26,71 @@ from core.models import (
 logger = logging.getLogger(__name__)
 
 _PUNCT_RE = re.compile(r"[\s\u3000、。,.!?！？「」『』（）()・\-~〜♪♫\"'`]+")
+LYRICS_DURATION_MISMATCH_THRESHOLD_MS = 30_000
+LYRICS_DURATION_MISMATCH_RATIO = 0.72
+
+
+@dataclass
+class LyricsDurationCheck:
+    """歌词总跨度与音频总时长一致性统计。"""
+
+    lyrics_duration_mismatch: bool
+    lyrics_span_ms: int
+    audio_duration_ms: int
+
+
+def detect_lyrics_duration_mismatch(
+    drafts: list[AlignedLineDraft],
+    audio_duration_ms: int,
+    *,
+    threshold_ms: int = LYRICS_DURATION_MISMATCH_THRESHOLD_MS,
+    max_span_ratio: float = LYRICS_DURATION_MISMATCH_RATIO,
+) -> LyricsDurationCheck:
+    """检测歌词总跨度是否显著短于音频总时长（如 Game size 歌词配全曲完整音频）。
+
+    同时满足「差值 > 30000ms」且「歌词总跨度 < 音频总时长 * 0.72」才判定为不匹配，
+    避免含长前奏/长尾奏/长间奏的正常完整版歌曲被误报。
+    """
+    safe_audio_ms = max(0, int(audio_duration_ms))
+    if not drafts:
+        return LyricsDurationCheck(
+            lyrics_duration_mismatch=False,
+            lyrics_span_ms=0,
+            audio_duration_ms=safe_audio_ms,
+        )
+    lyrics_end_ms = max(d.end_ms for d in drafts)
+    mismatch = (
+        safe_audio_ms > 0
+        and lyrics_end_ms > 0
+        and (safe_audio_ms - lyrics_end_ms) > threshold_ms
+        and lyrics_end_ms < (safe_audio_ms * max_span_ratio)
+    )
+    return LyricsDurationCheck(
+        lyrics_duration_mismatch=mismatch,
+        lyrics_span_ms=max(0, lyrics_end_ms),
+        audio_duration_ms=safe_audio_ms,
+    )
+
+
+def _group_whisper_segments(whisper_words: list[WhisperWord]) -> list[tuple[int, int, str]]:
+    """将 Whisper 词流聚合为短句片段，用于偏移估算与尾句锚点匹配。"""
+    if not whisper_words:
+        return []
+    segments: list[tuple[int, int, str]] = []
+    seg_start = whisper_words[0].start_ms
+    seg_end = whisper_words[0].end_ms
+    seg_buf = [whisper_words[0].text]
+
+    for w in whisper_words[1:]:
+        if w.start_ms - seg_end > 700 or len("".join(seg_buf)) > 24:
+            segments.append((seg_start, seg_end, _normalize_text("".join(seg_buf))))
+            seg_start = w.start_ms
+            seg_buf = [w.text]
+        else:
+            seg_buf.append(w.text)
+        seg_end = max(seg_end, w.end_ms)
+    segments.append((seg_start, seg_end, _normalize_text("".join(seg_buf))))
+    return segments
 
 
 @dataclass
@@ -218,6 +283,9 @@ def align_lines(
         for idx, ln in enumerate(lyric_lines, start=1):
             assert ln.start_ms is not None
             raw_end = ln.end_ms if ln.end_ms is not None else ln.start_ms + 3500
+            # 防止异常 LRC（尤其是 Game size 歌词配完整音频时）把尾句硬拉扯到整首歌末尾
+            if not ln.yrc_words and (raw_end - ln.start_ms) > LYRICS_DURATION_MISMATCH_THRESHOLD_MS:
+                raw_end = ln.start_ms + 10_000
             start_ms = max(0, min(duration_ms, ln.start_ms + offset_ms))
             end_ms = max(start_ms + 300, min(duration_ms, raw_end + offset_ms))
             shifted_yrc = [
@@ -250,9 +318,36 @@ def align_lines(
         return drafts, offset_ms
 
     # 情况 2：无时间戳纯文本歌词，按日语假名拍数权重映射到活跃语音区间或全曲占位区间
+    weights = [_estimate_mora_weight(ln.text) for ln in lyric_lines]
+    total_w = sum(weights) or 1.0
+
     if whisper_words:
         vocal_start = whisper_words[0].start_ms
         vocal_end = max(whisper_words[-1].end_ms, vocal_start + 1000)
+
+        # 若为片段版（Game size）纯文本歌词配全曲音频，尝试用尾句在 Whisper 片段中定位真实结束点，
+        # 避免把尾句硬拉扯到整首歌末尾造成全段漂移。
+        tail_norm = next(
+            (_normalize_text(ln.text) for ln in reversed(lyric_lines) if len(_normalize_text(ln.text)) >= 3),
+            "",
+        )
+        if tail_norm:
+            segments = _group_whisper_segments(whisper_words)
+            best_score = 0.0
+            best_end: int | None = None
+            for _, seg_e, seg_txt in segments:
+                if not seg_txt or seg_e <= vocal_start:
+                    continue
+                score = fuzz.partial_ratio(tail_norm, seg_txt)
+                if score > best_score:
+                    best_score = score
+                    best_end = seg_e
+            if (
+                best_score >= 65.0
+                and best_end is not None
+                and (vocal_end - best_end) > LYRICS_DURATION_MISMATCH_THRESHOLD_MS
+            ):
+                vocal_end = max(best_end, vocal_start + len(lyric_lines) * 500)
     else:
         # lite_single 无 Whisper 时：长音频保留 5% 片头/片尾余量生成平滑占位轴
         if duration_ms >= 10_000:
@@ -262,9 +357,15 @@ def align_lines(
             vocal_start = 0
             vocal_end = max(duration_ms, 1000)
 
+    # 兜底限幅：若句数明显偏少（疑似 Game size 歌词）而目标区间远超合理唱完时长，停止硬拉扯
+    max_reasonable_span = max(len(lyric_lines) * 6000, int(round(total_w * 550)))
+    if (
+        len(lyric_lines) >= 4
+        and (vocal_end - vocal_start) - max_reasonable_span > LYRICS_DURATION_MISMATCH_THRESHOLD_MS
+    ):
+        vocal_end = vocal_start + max_reasonable_span
+
     total_span = max(vocal_end - vocal_start, len(lyric_lines) * 500)
-    weights = [_estimate_mora_weight(ln.text) for ln in lyric_lines]
-    total_w = sum(weights) or 1.0
 
     drafts = []
     cursor = float(vocal_start)

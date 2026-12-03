@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import threading
 import wave
 from pathlib import Path
@@ -13,9 +14,11 @@ import numpy as np
 
 from core.audio_utils import transcode_audio_to_opus
 from core.model_cache import get_model_cache_paths
-from core.models import LineItem, TTSConfig, VocabItem
+from core.models import LineItem, TTSConfig, TokenItem, VocabItem
 
 logger = logging.getLogger(__name__)
+
+_SPEAKABLE_RE = re.compile(r"[\w\u3040-\u309f\u30a0-\u30ff\u4e00-\u9fff]")
 
 JAPANESE_TTS_MODEL_HINT = (
     "推荐模型：sherpa-onnx 官方发布页 (github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models) "
@@ -24,10 +27,34 @@ JAPANESE_TTS_MODEL_HINT = (
 )
 
 
+def token_tts_key(token: TokenItem) -> tuple[str, str]:
+    """返回用于全曲去重与升级复用的分词发音键 (surface, reading)。"""
+    return (token.surface.strip(), token.reading.strip())
+
+
+def _is_speakable_token(token: TokenItem) -> bool:
+    """过滤纯标点/空白分词，避免为无意义符号生成空音频。"""
+    speak_text = (token.reading or token.surface).strip()
+    return bool(speak_text and _SPEAKABLE_RE.search(speak_text))
+
+
+def assign_token_tts_ids(lines: list[LineItem]) -> dict[tuple[str, str], str]:
+    """按全曲 lines[].tokens[] 出现顺序，对可发声分词按 (surface, reading) 去重并分配 t_001, t_002..."""
+    key_to_tid: dict[tuple[str, str], str] = {}
+    for line in lines:
+        for tok in line.tokens:
+            if not _is_speakable_token(tok):
+                continue
+            key = token_tts_key(tok)
+            if key not in key_to_tid:
+                key_to_tid[key] = f"t_{len(key_to_tid) + 1:03d}"
+    return key_to_tid
+
+
 def sync_tts_file_fields(
     lines: list[LineItem], vocab: dict[str, VocabItem], tts_dir: Path
 ) -> dict[str, int]:
-    """严格按磁盘实际存在的 .opus 回写 tts_file，缺失则置空串 ""（防客户端 404）。"""
+    """严格按磁盘实际存在的 .opus 回写 vocab / line / token 的 tts_file，缺失则置空串 ""（防客户端 404）。"""
     present = 0
     missing = 0
     for vid, v in vocab.items():
@@ -38,6 +65,7 @@ def sync_tts_file_fields(
         else:
             v.tts_file = ""
             missing += 1
+    token_id_map = assign_token_tts_ids(lines)
     for line in lines:
         f = tts_dir / f"{line.id}.opus"
         if f.is_file() and f.stat().st_size > 0:
@@ -46,6 +74,30 @@ def sync_tts_file_fields(
         else:
             line.tts_file = ""
             missing += 1
+
+        for tok in line.tokens:
+            if not _is_speakable_token(tok):
+                tok.tts_file = ""
+                continue
+            # 优先保留已存在且有效的原文件；否则按确定性分配的 t_xxx.opus 校验
+            candidate_name = ""
+            if tok.tts_file.strip():
+                existing_name = Path(tok.tts_file.strip()).name
+                existing_file = tts_dir / existing_name
+                if existing_file.is_file() and existing_file.stat().st_size > 0:
+                    candidate_name = existing_name
+            if not candidate_name:
+                tid = token_id_map.get(token_tts_key(tok), "")
+                if tid:
+                    f_tok = tts_dir / f"{tid}.opus"
+                    if f_tok.is_file() and f_tok.stat().st_size > 0:
+                        candidate_name = f"{tid}.opus"
+            if candidate_name:
+                tok.tts_file = f"tts/{candidate_name}"
+                present += 1
+            else:
+                tok.tts_file = ""
+                missing += 1
     return {"present": present, "missing": missing}
 
 # 可注入的合成函数签名：(text, voice, rate, audio_out_path) -> None
@@ -283,7 +335,7 @@ async def _generate_tts_assets_impl(
     offline_mode: bool = False,
     on_progress: Callable[[float, str], None] | None = None,
 ) -> dict[str, Any]:
-    """并发预渲染所有去重词汇（1.0x）与逐句慢速朗读（默认 -15% ≈ 0.85x）的 .opus 文件。
+    """并发预渲染所有去重词汇/分词（默认 -5% 清晰自然语速）与逐句慢速朗读（默认 -18%）的 .opus 文件。
 
     支持 provider = "edge_tts" | "local_onnx" | "auto"：
     - edge_tts: 仅使用 edge-tts；
@@ -304,6 +356,23 @@ async def _generate_tts_assets_impl(
         filename = f"{vid}.opus"
         v.tts_file = f"tts/{filename}"
         tasks_meta.append((speak_text, out_dir / filename, config.vocab_rate))
+
+    # 全曲分词按 (surface, reading) 去重生成 t_xxx.opus（原词实际唱法跟读）
+    token_id_map = assign_token_tts_ids(lines)
+    scheduled_tids: set[str] = set()
+    for line in lines:
+        for tok in line.tokens:
+            if not _is_speakable_token(tok):
+                tok.tts_file = ""
+                continue
+            key = token_tts_key(tok)
+            tid = token_id_map[key]
+            filename = f"{tid}.opus"
+            tok.tts_file = f"tts/{filename}"
+            if tid not in scheduled_tids:
+                scheduled_tids.add(tid)
+                speak_text = (tok.reading or tok.surface).strip()
+                tasks_meta.append((speak_text, out_dir / filename, config.vocab_rate))
 
     for line in lines:
         filename = f"{line.id}.opus"

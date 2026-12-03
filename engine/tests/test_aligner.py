@@ -6,6 +6,7 @@ from core.aligner import (
     WhisperWord,
     align_lines,
     align_tokens_for_line,
+    detect_lyrics_duration_mismatch,
     estimate_mv_offset_ms,
 )
 from core.lyrics_fetcher import RawLyricLine, TimedWord
@@ -75,3 +76,39 @@ def test_align_tokens_uses_yrc_when_present() -> None:
     assert aligned[0].end_ms == 10_800
     assert aligned[1].start_ms == 10_800
     assert aligned[1].end_ms == 12_000
+
+
+def test_game_size_lyrics_mismatch_detection_and_no_tail_stretch() -> None:
+    """Game size 片段歌词配全曲完整音频时，不把尾句硬拉扯到全曲末尾，并准确标记时长不一致。"""
+    # 1. 带时间戳歌词：尾句 end_ms 异常被拉到 240s，应截断合理句长并标记 mismatch
+    lrc_lines = [
+        RawLyricLine(text="沈むように溶けてゆくように", start_ms=10_000, end_ms=14_000),
+        RawLyricLine(text="二人だけの空が広がる夜に", start_ms=15_000, end_ms=240_000),
+    ]
+    drafts, _ = align_lines(lrc_lines, [], duration_ms=240_000)
+    assert drafts[-1].end_ms <= 30_000
+    check = detect_lyrics_duration_mismatch(drafts, audio_duration_ms=240_000)
+    assert check.lyrics_duration_mismatch is True
+    assert check.lyrics_span_ms == drafts[-1].end_ms
+    assert check.audio_duration_ms == 240_000
+
+    # 2. 纯文本片段歌词配长音频：不被强行均匀拉扯到 240s 末尾
+    plain_lines = [
+        RawLyricLine(text="第一句の歌詞"),
+        RawLyricLine(text="第二句の歌詞"),
+        RawLyricLine(text="第三句の歌詞"),
+        RawLyricLine(text="最後のフレーズ"),
+    ]
+    plain_drafts, _ = align_lines(plain_lines, [], duration_ms=240_000)
+    assert plain_drafts[-1].end_ms < 100_000
+    plain_check = detect_lyrics_duration_mismatch(plain_drafts, audio_duration_ms=240_000)
+    assert plain_check.lyrics_duration_mismatch is True
+
+    # 3. 正常完整歌曲含长尾奏（240s 音频、歌词到 200s，差值 40s 但占比 83% >= 72%）：不应误报
+    normal_lines = [
+        RawLyricLine(text="第一句の歌詞", start_ms=10_000, end_ms=14_000),
+        RawLyricLine(text="最後のフレーズ", start_ms=196_000, end_ms=200_000),
+    ]
+    normal_drafts, _ = align_lines(normal_lines, [], duration_ms=240_000)
+    normal_check = detect_lyrics_duration_mismatch(normal_drafts, audio_duration_ms=240_000)
+    assert normal_check.lyrics_duration_mismatch is False

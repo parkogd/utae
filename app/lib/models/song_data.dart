@@ -11,6 +11,8 @@ class SongMeta {
   final String audioProfile;
   final String analysisProfile;
   final String alignmentQuality; // 'aligned' | 'synced_lyrics' | 'unaligned_estimate'
+  final bool lyricsDurationMismatch;
+  final int lyricsSpanMs;
   final String createdAt;
 
   const SongMeta({
@@ -23,6 +25,8 @@ class SongMeta {
     this.audioProfile = 'local_cuda',
     this.analysisProfile = 'cloud_llm',
     this.alignmentQuality = 'aligned',
+    this.lyricsDurationMismatch = false,
+    this.lyricsSpanMs = 0,
     this.createdAt = '',
   });
 
@@ -40,6 +44,8 @@ class SongMeta {
     String? audioProfile,
     String? analysisProfile,
     String? alignmentQuality,
+    bool? lyricsDurationMismatch,
+    int? lyricsSpanMs,
     String? createdAt,
   }) {
     return SongMeta(
@@ -52,12 +58,16 @@ class SongMeta {
       audioProfile: audioProfile ?? this.audioProfile,
       analysisProfile: analysisProfile ?? this.analysisProfile,
       alignmentQuality: alignmentQuality ?? this.alignmentQuality,
+      lyricsDurationMismatch:
+          lyricsDurationMismatch ?? this.lyricsDurationMismatch,
+      lyricsSpanMs: lyricsSpanMs ?? this.lyricsSpanMs,
       createdAt: createdAt ?? this.createdAt,
     );
   }
 
   factory SongMeta.fromJson(Map<String, dynamic> json) {
     final rawDuration = (json['duration_ms'] as num?)?.toInt() ?? 0;
+    final rawSpan = (json['lyrics_span_ms'] as num?)?.toInt() ?? 0;
     final rawAudioMode = (json['audio_mode'] as String?)?.trim();
     final rawQuality = (json['alignment_quality'] as String?)?.trim();
     return SongMeta(
@@ -76,6 +86,9 @@ class SongMeta {
               rawQuality == 'unaligned_estimate')
           ? rawQuality!
           : 'aligned',
+      lyricsDurationMismatch:
+          (json['lyrics_duration_mismatch'] as bool?) ?? false,
+      lyricsSpanMs: rawSpan < 0 ? 0 : rawSpan,
       createdAt: (json['created_at'] as String?) ?? '',
     );
   }
@@ -90,6 +103,8 @@ class SongMeta {
         'audio_profile': audioProfile,
         'analysis_profile': analysisProfile,
         'alignment_quality': alignmentQuality,
+        'lyrics_duration_mismatch': lyricsDurationMismatch,
+        'lyrics_span_ms': lyricsSpanMs,
         'created_at': createdAt,
       };
 }
@@ -101,6 +116,7 @@ class TokenItem {
   final int startMs;
   final int endMs;
   final String? vocabId;
+  final String ttsFile;
   final bool isAteji;
   final List<String> rhythmTags; // 'sokuon' | 'chouon' | 'hatsuon'
 
@@ -111,10 +127,12 @@ class TokenItem {
     required this.startMs,
     required this.endMs,
     this.vocabId,
+    this.ttsFile = '',
     this.isAteji = false,
     this.rhythmTags = const [],
   });
 
+  bool get hasTts => ttsFile.trim().isNotEmpty;
   bool get hasSokuon => rhythmTags.contains('sokuon');
   bool get hasChouon => rhythmTags.contains('chouon');
   bool get hasHatsuon => rhythmTags.contains('hatsuon');
@@ -147,6 +165,7 @@ class TokenItem {
       startMs: clampedStart,
       endMs: clampedEnd,
       vocabId: vocabId,
+      ttsFile: ((json['tts_file'] as String?) ?? '').trim(),
       isAteji: (json['is_ateji'] as bool?) ?? false,
       rhythmTags: List.unmodifiable(tags),
     );
@@ -159,6 +178,7 @@ class TokenItem {
         'start_ms': startMs,
         'end_ms': endMs,
         'vocab_id': vocabId,
+        'tts_file': ttsFile,
         'is_ateji': isAteji,
         'rhythm_tags': rhythmTags,
       };

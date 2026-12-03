@@ -44,6 +44,9 @@ class ProgressReporter:
         song_id: str | None = None,
         error: str | None = None,
         notes_may_be_stale: bool | None = None,
+        lyrics_duration_mismatch: bool | None = None,
+        lyrics_span_ms: int | None = None,
+        audio_duration_ms: int | None = None,
     ) -> ProgressEvent:
         """向 stdout 写入一行紧凑 JSON 并立即刷新。"""
         clamped = max(0.0, min(1.0, float(progress)))
@@ -55,6 +58,9 @@ class ProgressReporter:
             song_id=song_id,
             error=error,
             notes_may_be_stale=notes_may_be_stale,
+            lyrics_duration_mismatch=lyrics_duration_mismatch,
+            lyrics_span_ms=lyrics_span_ms,
+            audio_duration_ms=audio_duration_ms,
         )
         line = event.model_dump_json(exclude_none=True)
         with self._lock:

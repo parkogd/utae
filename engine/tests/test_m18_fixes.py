@@ -465,7 +465,7 @@ def test_collect_reusable_tts_maps_by_lemma_reading_and_line_text(tmp_path: Path
     stats = collect_reusable_tts(
         old_tts, old_lines=old_lines, old_vocab=old_vocab, new_lines=new_lines, new_vocab=new_vocab, dest_dir=dest
     )
-    assert stats == {"lines": 1, "vocab": 2}
+    assert stats == {"lines": 1, "vocab": 2, "tokens": 0}
     assert (dest / "l_001.opus").read_bytes() == b"l_001"
     assert not (dest / "l_002.opus").exists()  # 原文已变，必须重渲染
     assert (dest / "v_001.opus").read_bytes() == b"v_002"  # 按 (lemma, reading) 映射到新 id

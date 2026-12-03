@@ -46,19 +46,118 @@ abstract class AudioTrackDriver {
   Future<void> setVolume(double volume); // 0.0 ~ 100.0
   Future<void> setRate(double rate); // 0.5 ~ 1.5
   Future<void> setPitch(double pitch); // 2^(semitones/12)
+
+  /// 统一应用变速与升降调：
+  /// - `speed == 1.0 && pitchSemitones == 0`：直通原声，清空多余滤镜；
+  /// - `preserveFormant == true` 时优先尝试 `rubberband` 保留共振峰，不支持则安全回退 `scaletempo2` + `setPitch`。
+  Future<void> setTimePitch({
+    required double speed,
+    required int pitchSemitones,
+    bool preserveFormant = false,
+  });
+
   Future<void> dispose();
 }
 
 /// 基于 media_kit (libmpv) 的真实音频轨驱动实现。
 class MediaKitTrackDriver implements AudioTrackDriver {
   final Player _player;
+  final VoidCallback? onFilterFallback;
+  StreamSubscription<PlayerLog>? _logSub;
+  StreamSubscription<String>? _errorSub;
 
-  MediaKitTrackDriver({bool enablePitch = true})
-      : _player = Player(
+  bool _rubberbandUnsupported = false;
+  bool _rubberbandActive = false;
+  bool _fallingBack = false;
+  double _lastSpeed = 1.0;
+  int _lastPitchSemitones = 0;
+
+  /// 构造保留共振峰的 libmpv rubberband 滤镜参数。
+  static String buildRubberbandFilter(double pitchFactor) {
+    return 'rubberband=pitch-scale=${pitchFactor.toStringAsFixed(6)}:formant=preserved';
+  }
+
+  MediaKitTrackDriver({
+    bool enablePitch = true,
+    this.onFilterFallback,
+  }) : _player = Player(
           configuration: PlayerConfiguration(
             pitch: enablePitch,
           ),
-        );
+        ) {
+    _logSub = _player.stream.log.listen(_handlePlayerLog);
+    _errorSub = _player.stream.error.listen(_handlePlayerError);
+  }
+
+  void _handlePlayerLog(PlayerLog log) {
+    if (!_rubberbandActive || _rubberbandUnsupported) return;
+    final text = '${log.prefix} ${log.text}'.toLowerCase();
+    final isFilterError = text.contains('rubberband') &&
+        (log.level == 'error' ||
+            log.level == 'fatal' ||
+            log.level == 'warn' ||
+            text.contains('not found') ||
+            text.contains('no such') ||
+            text.contains('cannot') ||
+            text.contains('failed') ||
+            text.contains("couldn't") ||
+            text.contains('disabling'));
+    if (isFilterError) {
+      _triggerRubberbandFallback('${log.level}: ${log.prefix} ${log.text}');
+    }
+  }
+
+  void _handlePlayerError(String error) {
+    if (!_rubberbandActive || _rubberbandUnsupported) return;
+    final lower = error.toLowerCase();
+    if (lower.contains('rubberband')) {
+      _triggerRubberbandFallback(error);
+    }
+  }
+
+  void _triggerRubberbandFallback(String reason) {
+    if (_rubberbandUnsupported || _fallingBack) return;
+    _rubberbandUnsupported = true;
+    _rubberbandActive = false;
+    _fallingBack = true;
+    debugPrint(
+      '[UtaeAudio] 当前 libmpv 不支持 rubberband，自动安全回退到 scaletempo2 + setPitch ($reason)',
+    );
+    unawaited(
+      _applyScaletempoFallback(
+        speed: _lastSpeed,
+        pitchFactor: AudioEngine.semitonesToPitchFactor(_lastPitchSemitones),
+      ).whenComplete(() {
+        _fallingBack = false;
+        onFilterFallback?.call();
+      }),
+    );
+  }
+
+  Future<void> _setNativePropertySafe(String key, String value) async {
+    final platform = _player.platform;
+    if (platform is NativePlayer) {
+      await platform.setProperty(key, value);
+    }
+  }
+
+  Future<void> _applyScaletempoFallback({
+    required double speed,
+    required double pitchFactor,
+  }) async {
+    _rubberbandActive = false;
+    final platform = _player.platform;
+    if (platform is NativePlayer) {
+      try {
+        await platform.setProperty('audio-pitch-correction', 'yes');
+        await platform.setProperty('af', 'scaletempo2');
+      } catch (e) {
+        debugPrint('[UtaeAudio] 设置 scaletempo2 失败，改用默认 setPitch 管线: $e');
+      }
+    }
+    await _player.setRate(speed);
+    await _player.setPitch(pitchFactor);
+  }
 
   @override
   Duration get position => _player.state.position;
@@ -109,7 +208,62 @@ class MediaKitTrackDriver implements AudioTrackDriver {
   Future<void> setPitch(double pitch) => _player.setPitch(pitch);
 
   @override
-  Future<void> dispose() => _player.dispose();
+  Future<void> setTimePitch({
+    required double speed,
+    required int pitchSemitones,
+    bool preserveFormant = false,
+  }) async {
+    _lastSpeed = speed;
+    _lastPitchSemitones = pitchSemitones;
+    final isPassthrough =
+        (speed - 1.0).abs() < 0.001 && pitchSemitones == 0;
+
+    // 1. 原速原调：保持直通原声，不叠加多余音频滤镜
+    if (isPassthrough) {
+      _rubberbandActive = false;
+      await _player.setRate(1.0);
+      await _player.setPitch(1.0);
+      try {
+        await _setNativePropertySafe('af', '');
+        await _setNativePropertySafe('audio-pitch-correction', 'no');
+      } catch (e) {
+        debugPrint('[UtaeAudio] 清空直通音频滤镜失败（已忽略）: $e');
+      }
+      return;
+    }
+
+    final pitchFactor = AudioEngine.semitonesToPitchFactor(pitchSemitones);
+
+    // 2. 人声轨（或单轨原曲）在变速/变调时优先使用 rubberband 保留共振峰
+    if (preserveFormant &&
+        !_rubberbandUnsupported &&
+        _player.platform is NativePlayer) {
+      try {
+        final native = _player.platform as NativePlayer;
+        await native.setProperty('audio-pitch-correction', 'yes');
+        await native.setProperty('af', buildRubberbandFilter(pitchFactor));
+        await _player.setRate(speed);
+        _rubberbandActive = true;
+        return;
+      } catch (e) {
+        _rubberbandUnsupported = true;
+        _rubberbandActive = false;
+        debugPrint(
+          '[UtaeAudio] rubberband 滤镜配置失败，自动回退到 scaletempo2 + setPitch: $e',
+        );
+      }
+    }
+
+    // 3. 伴奏轨或不支持 rubberband 的平台：安全回退到 scaletempo2 + setPitch
+    await _applyScaletempoFallback(speed: speed, pitchFactor: pitchFactor);
+  }
+
+  @override
+  Future<void> dispose() async {
+    await _logSub?.cancel();
+    await _errorSub?.cancel();
+    await _player.dispose();
+  }
 }
 
 /// 不可变播放器状态快照，驱动 UI 重建。
@@ -221,24 +375,26 @@ class AudioEngineState {
 /// - 双 Player 主从同步（`_instPlayer` 为主时钟，`_vocalsPlayer` 为从时钟），均启用 `pitch: true`；
 /// - 独立轻量 `_ttsPlayer` 零延迟播本地预渲染 `.opus` 词句发音，带自动闪避（Ducking）与恢复；
 /// - 加载音轨严格采用 `open(..., play: false)` 并等待双轨就绪后再同步起播，防止冷启动错位；
-/// - 200ms 漂移监测含滞回区间与最小冷却间隔，避免频繁 `setRate` 引起音质抖动。
+/// - 播放期间严禁通过高频 `setRate` 微调追赶（避免开启变调/变速时打断缓冲产生电流卡顿），
+///   仅在起播/Seek/循环回跳时精确对齐，以及 `|delta| > 120ms` 且距上次纠偏超 `3000ms` 时执行一次 seek 纠偏。
 class AudioEngine extends ChangeNotifier {
   static const double minSpeed = 0.5;
   static const double maxSpeed = 1.5;
   static const int minSemitones = -6;
   static const int maxSemitones = 6;
 
-  // 漂移纠偏滞回与防颤冷却参数
-  static const int _hardResyncThresholdMs = 55;
-  static const int _nudgeEnterThresholdMs = 24;
-  static const int _nudgeExitThresholdMs = 10;
-  static const Duration _nudgeCooldown = Duration(milliseconds: 600);
-  static const Duration _hardResyncCooldown = Duration(milliseconds: 1000);
+  // 漂移纠偏阈值与冷却间隔：仅大幅漂移（> 120ms）且间隔 > 3000ms 才执行一次 seek 纠偏
+  static const int hardResyncThresholdMs = 120;
+  static const Duration hardResyncCooldown = Duration(milliseconds: 3000);
+  static const Duration speedDebounceDuration = Duration(milliseconds: 150);
+  static const Duration defaultFilterSwitchSettleDelay =
+      Duration(milliseconds: 60);
   static const double _duckVolumeFactor = 0.15;
 
-  final AudioTrackDriver _instDriver;
-  final AudioTrackDriver _vocalsDriver;
-  final AudioTrackDriver _ttsDriver;
+  late final AudioTrackDriver _instDriver;
+  late final AudioTrackDriver _vocalsDriver;
+  late final AudioTrackDriver _ttsDriver;
+  final Duration _filterSwitchSettleDelay;
 
   AudioEngineState _state = const AudioEngineState();
   AudioEngineState get state => _state;
@@ -252,10 +408,9 @@ class AudioEngine extends ChangeNotifier {
   Timer? _driftWatchdogTimer;
   Timer? _loopWatchdogTimer;
   Timer? _ttsSafetyTimer;
+  Timer? _speedDebounceTimer;
 
   bool _isSeeking = false;
-  bool _isNudgingSlave = false;
-  DateTime _lastNudgeAt = DateTime.fromMillisecondsSinceEpoch(0);
   DateTime _lastHardResyncAt = DateTime.fromMillisecondsSinceEpoch(0);
 
   bool _wasPlayingBeforeTts = false;
@@ -272,10 +427,23 @@ class AudioEngine extends ChangeNotifier {
     AudioTrackDriver? instDriver,
     AudioTrackDriver? vocalsDriver,
     AudioTrackDriver? ttsDriver,
-  })  : _instDriver = instDriver ?? MediaKitTrackDriver(enablePitch: true),
-        _vocalsDriver = vocalsDriver ?? MediaKitTrackDriver(enablePitch: true),
-        _ttsDriver = ttsDriver ?? MediaKitTrackDriver(enablePitch: false) {
+    Duration filterSwitchSettleDelay = defaultFilterSwitchSettleDelay,
+  }) : _filterSwitchSettleDelay = filterSwitchSettleDelay {
+    _instDriver = instDriver ?? MediaKitTrackDriver(enablePitch: true);
+    _vocalsDriver = vocalsDriver ??
+        MediaKitTrackDriver(
+          enablePitch: true,
+          onFilterFallback: _handleVocalsFilterFallback,
+        );
+    _ttsDriver = ttsDriver ?? MediaKitTrackDriver(enablePitch: true);
     _bindStreams();
+  }
+
+  void _handleVocalsFilterFallback() {
+    if (_disposed || !_state.isReady || !_state.isDualTrack) return;
+    if (_state.isPlaying && !_isSeeking) {
+      unawaited(_resyncDualTracksAtomically());
+    }
   }
 
   void _bindStreams() {
@@ -330,7 +498,6 @@ class AudioEngine extends ChangeNotifier {
     final isSingle = audioMode == 'single';
     final clampedSpeed = initialSpeed.clamp(minSpeed, maxSpeed);
     final clampedSemi = initialPitchSemitones.clamp(minSemitones, maxSemitones);
-    final pitchFactor = semitonesToPitchFactor(clampedSemi);
 
     _state = AudioEngineState(
       isReady: false,
@@ -349,8 +516,11 @@ class AudioEngine extends ChangeNotifier {
       await _instDriver.open(originalPath, play: false);
       await _waitForTrackReady(_instDriver, readyTimeout);
       await _instDriver.setVolume(_state.masterVolume);
-      await _instDriver.setRate(clampedSpeed);
-      await _instDriver.setPitch(pitchFactor);
+      await _instDriver.setTimePitch(
+        speed: clampedSpeed,
+        pitchSemitones: clampedSemi,
+        preserveFormant: true,
+      );
     } else {
       if (vocalsPath == null ||
           vocalsPath.isEmpty ||
@@ -370,10 +540,16 @@ class AudioEngine extends ChangeNotifier {
       await Future.wait([
         _instDriver.setVolume(_state.instrumentalVolume),
         _vocalsDriver.setVolume(_state.vocalsVolume),
-        _instDriver.setRate(clampedSpeed),
-        _vocalsDriver.setRate(clampedSpeed),
-        _instDriver.setPitch(pitchFactor),
-        _vocalsDriver.setPitch(pitchFactor),
+        _instDriver.setTimePitch(
+          speed: clampedSpeed,
+          pitchSemitones: clampedSemi,
+          preserveFormant: false,
+        ),
+        _vocalsDriver.setTimePitch(
+          speed: clampedSpeed,
+          pitchSemitones: clampedSemi,
+          preserveFormant: true,
+        ),
       ]);
     }
 
@@ -410,9 +586,9 @@ class AudioEngine extends ChangeNotifier {
     _driftWatchdogTimer?.cancel();
     _loopWatchdogTimer?.cancel();
 
-    // 200ms 主从漂移纠偏（含滞回与防颤冷却）
+    // 低打扰漂移监测：平时让双轨自然同速播放，仅在 |delta| > 120ms 且间隔 > 3000ms 时 seek 纠偏
     _driftWatchdogTimer = Timer.periodic(
-      const Duration(milliseconds: 200),
+      const Duration(milliseconds: 500),
       (_) => unawaited(_monitorDualTrackDrift()),
     );
 
@@ -427,48 +603,39 @@ class AudioEngine extends ChangeNotifier {
     );
   }
 
-  Future<void> _monitorDualTrackDrift() async {
+  /// 仅供单元测试主动触发一次漂移检测。
+  @visibleForTesting
+  Future<void> checkDriftNowForTest({DateTime? now}) =>
+      _monitorDualTrackDrift(nowOverride: now);
+
+  Future<void> _monitorDualTrackDrift({DateTime? nowOverride}) async {
     if (_disposed || !_state.isReady || !_state.isDualTrack) return;
     if (!_state.isPlaying || _isSeeking) return;
 
     final instPos = _instDriver.position;
     final vocalsPos = _vocalsDriver.position;
-    final deltaMs = vocalsPos.inMilliseconds - instPos.inMilliseconds;
-    final absDelta = deltaMs.abs();
-    final now = DateTime.now();
+    final absDelta = (vocalsPos.inMilliseconds - instPos.inMilliseconds).abs();
+    final now = nowOverride ?? DateTime.now();
 
-    // 1. 严重漂移（> 55ms）：受冷却间隔保护执行硬对齐
-    if (absDelta > _hardResyncThresholdMs) {
-      if (now.difference(_lastHardResyncAt) >= _hardResyncCooldown) {
-        _lastHardResyncAt = now;
-        if (_isNudgingSlave) {
-          _isNudgingSlave = false;
-          await _vocalsDriver.setRate(_state.speed);
-        }
-        final target = instPos + const Duration(milliseconds: 15);
-        await _vocalsDriver.seek(target);
-      }
-      return;
-    }
-
-    // 2. 滞回微调：进入阈值 > 24ms，退出阈值 <= 10ms，且受 600ms 冷却间隔保护
-    if (!_isNudgingSlave && absDelta > _nudgeEnterThresholdMs) {
-      if (now.difference(_lastNudgeAt) >= _nudgeCooldown) {
-        _lastNudgeAt = now;
-        _isNudgingSlave = true;
-        final factor = deltaMs > 0 ? 0.985 : 1.015;
-        await _vocalsDriver.setRate(_state.speed * factor);
-      }
-    } else if (_isNudgingSlave && absDelta <= _nudgeExitThresholdMs) {
-      _lastNudgeAt = now;
-      _isNudgingSlave = false;
-      await _vocalsDriver.setRate(_state.speed);
+    // 仅在严重漂移（|delta| > 120ms）且距上次纠偏超过 3000ms 时执行一次 seek 纠偏
+    if (absDelta > hardResyncThresholdMs &&
+        now.difference(_lastHardResyncAt) >= hardResyncCooldown) {
+      _lastHardResyncAt = now;
+      final target = instPos + const Duration(milliseconds: 15);
+      await _vocalsDriver.seek(target);
     }
   }
 
   Future<void> play() async {
     if (!_state.isReady) return;
     if (_state.isDualTrack) {
+      // 起播前若双轨位置有偏差，先将人声轨精确对齐伴奏轨
+      final instPos = _instDriver.position;
+      final vocalsPos = _vocalsDriver.position;
+      if ((vocalsPos.inMilliseconds - instPos.inMilliseconds).abs() > 20) {
+        await _vocalsDriver.seek(instPos);
+      }
+      _lastHardResyncAt = DateTime.now();
       await Future.wait([
         _instDriver.play(),
         _vocalsDriver.play(),
@@ -506,7 +673,7 @@ class AudioEngine extends ChangeNotifier {
     _driftWatchdogTimer?.cancel();
     _loopWatchdogTimer?.cancel();
     _ttsSafetyTimer?.cancel();
-    _isNudgingSlave = false;
+    _speedDebounceTimer?.cancel();
     _isDucked = false;
     await Future.wait([
       _instDriver.stop(),
@@ -539,14 +706,11 @@ class AudioEngine extends ChangeNotifier {
         if (resumeAfter) {
           await Future.wait([_instDriver.pause(), _vocalsDriver.pause()]);
         }
-        if (_isNudgingSlave) {
-          _isNudgingSlave = false;
-          await _vocalsDriver.setRate(_state.speed);
-        }
         await Future.wait([
           _instDriver.seek(safeTarget),
           _vocalsDriver.seek(safeTarget),
         ]);
+        _lastHardResyncAt = DateTime.now();
         if (resumeAfter) {
           await Future.wait([_instDriver.play(), _vocalsDriver.play()]);
         }
@@ -631,41 +795,98 @@ class AudioEngine extends ChangeNotifier {
   double _effectiveVolume(double raw) =>
       _isDucked ? (raw * _duckVolumeFactor) : raw;
 
+  /// 原子重同步双轨（用于滤镜切换或 rubberband 异步回退后消除相位差与重音/回声）。
+  Future<void> _resyncDualTracksAtomically({
+    Future<void> Function()? beforeResync,
+  }) async {
+    if (_disposed || !_state.isReady || !_state.isDualTrack) {
+      if (beforeResync != null) {
+        await beforeResync();
+      }
+      return;
+    }
+
+    final resumeAfter = _state.isPlaying;
+    _isSeeking = true;
+    try {
+      if (resumeAfter) {
+        await Future.wait([_instDriver.pause(), _vocalsDriver.pause()]);
+      }
+      if (beforeResync != null) {
+        await beforeResync();
+      }
+      if (resumeAfter) {
+        final pos = _instDriver.position;
+        await Future.wait([
+          _instDriver.seek(pos),
+          _vocalsDriver.seek(pos),
+        ]);
+        if (_filterSwitchSettleDelay > Duration.zero) {
+          await Future<void>.delayed(_filterSwitchSettleDelay);
+        }
+        _lastHardResyncAt = DateTime.now();
+        if (!_disposed) {
+          await Future.wait([_instDriver.play(), _vocalsDriver.play()]);
+        }
+      }
+    } finally {
+      _isSeeking = false;
+    }
+  }
+
+  Future<void> _applyTimePitchToDrivers(double speed, int pitchSemitones) async {
+    if (_disposed || !_state.isReady) return;
+    if (_state.isDualTrack) {
+      await _resyncDualTracksAtomically(
+        beforeResync: () => Future.wait([
+          _instDriver.setTimePitch(
+            speed: speed,
+            pitchSemitones: pitchSemitones,
+            preserveFormant: false,
+          ),
+          _vocalsDriver.setTimePitch(
+            speed: speed,
+            pitchSemitones: pitchSemitones,
+            preserveFormant: true,
+          ),
+        ]),
+      );
+    } else {
+      await _instDriver.setTimePitch(
+        speed: speed,
+        pitchSemitones: pitchSemitones,
+        preserveFormant: true,
+      );
+    }
+  }
+
   /// 设置保调变速（0.5x ~ 1.5x）。
-  Future<void> setSpeed(double speed) async {
+  /// [debounce] 为 true 时对连续拖动滑块做 150ms 防抖，避免高频重建滤镜引发卡顿。
+  Future<void> setSpeed(double speed, {bool debounce = false}) async {
     final clamped =
         double.parse(speed.clamp(minSpeed, maxSpeed).toStringAsFixed(2));
-    _isNudgingSlave = false;
     _state = _state.copyWith(speed: clamped);
-    if (_state.isReady) {
-      if (_state.isDualTrack) {
-        await Future.wait([
-          _instDriver.setRate(clamped),
-          _vocalsDriver.setRate(clamped),
-        ]);
-      } else {
-        await _instDriver.setRate(clamped);
-      }
-    }
     notifyListeners();
+
+    _speedDebounceTimer?.cancel();
+    if (debounce) {
+      _speedDebounceTimer = Timer(speedDebounceDuration, () {
+        if (_disposed) return;
+        unawaited(_applyTimePitchToDrivers(_state.speed, _state.pitchSemitones));
+      });
+      return;
+    }
+
+    await _applyTimePitchToDrivers(clamped, _state.pitchSemitones);
   }
 
   /// 设置无损升降调（-6 ~ +6 半音）。
   Future<void> setPitchSemitones(int semitones) async {
     final clamped = semitones.clamp(minSemitones, maxSemitones);
-    final factor = semitonesToPitchFactor(clamped);
     _state = _state.copyWith(pitchSemitones: clamped);
-    if (_state.isReady) {
-      if (_state.isDualTrack) {
-        await Future.wait([
-          _instDriver.setPitch(factor),
-          _vocalsDriver.setPitch(factor),
-        ]);
-      } else {
-        await _instDriver.setPitch(factor);
-      }
-    }
     notifyListeners();
+    _speedDebounceTimer?.cancel();
+    await _applyTimePitchToDrivers(_state.speed, clamped);
   }
 
   /// 调整前置吸气缓冲（0 ~ 1000ms，默认 400ms）。
@@ -777,12 +998,14 @@ class AudioEngine extends ChangeNotifier {
     }
   }
 
-  /// 零延迟播放本地预渲染单词/单句发音（`tts/v_xxx.opus` / `tts/l_xxx.opus`）。
+  /// 零延迟播放本地预渲染单词/单句发音（`tts/t_xxx.opus` / `tts/v_xxx.opus` / `tts/l_xxx.opus`）。
+  /// 支持自定义播放倍率 [rate]（如精读抽屉切换 0.8x / 1.0x，兼容旧歌包慢速精听）；
   /// 播音时自动压低（或暂停）主音乐，播完自然恢复。
-  Future<void> playTts(String? absFilePath) async {
+  Future<void> playTts(String? absFilePath, {double rate = 1.0}) async {
     if (absFilePath == null || absFilePath.trim().isEmpty) return;
     if (!File(absFilePath).existsSync()) return;
 
+    final clampedRate = rate.clamp(0.5, 1.5);
     _ttsSafetyTimer?.cancel();
     if (!_state.isTtsPlaying) {
       _wasPlayingBeforeTts = _state.isPlaying;
@@ -793,6 +1016,11 @@ class AudioEngine extends ChangeNotifier {
     notifyListeners();
 
     await _ttsDriver.setVolume(100.0);
+    await _ttsDriver.setTimePitch(
+      speed: clampedRate,
+      pitchSemitones: 0,
+      preserveFormant: true,
+    );
     await _ttsDriver.open(absFilePath, play: true);
 
     // 兜底定时器：防止极端情况下 completed 事件未触发导致主音乐一直静音
@@ -855,6 +1083,7 @@ class AudioEngine extends ChangeNotifier {
     _driftWatchdogTimer?.cancel();
     _loopWatchdogTimer?.cancel();
     _ttsSafetyTimer?.cancel();
+    _speedDebounceTimer?.cancel();
     unawaited(_posSub?.cancel());
     unawaited(_durSub?.cancel());
     unawaited(_playingSub?.cancel());

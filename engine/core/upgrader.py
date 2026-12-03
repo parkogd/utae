@@ -19,6 +19,7 @@ from core.aligner import (
     align_lines,
     align_tokens_for_line,
     create_alignment_backend,
+    detect_lyrics_duration_mismatch,
     infer_alignment_quality,
 )
 from core.llm_analyzer import AnalysisBackend, CloudLLMAnalyzer
@@ -29,7 +30,12 @@ from core.models import EngineConfig, LineItem, SongData, VocabItem
 from core.packager import package_song
 from core.progress import ProgressReporter
 from core.separator import SeparationBackend, create_separation_backend
-from core.tts_generator import generate_tts_assets, sync_tts_file_fields
+from core.tts_generator import (
+    assign_token_tts_ids,
+    generate_tts_assets,
+    sync_tts_file_fields,
+    token_tts_key,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -138,6 +144,9 @@ async def upgrade_song_audio(
         song_data.meta.audio_mode = "dual"
         song_data.meta.audio_profile = config.audio_profile
         song_data.meta.alignment_quality = infer_alignment_quality(raw_lines, whisper_words)
+        duration_check = detect_lyrics_duration_mismatch(drafts, duration_ms)
+        song_data.meta.lyrics_duration_mismatch = duration_check.lyrics_duration_mismatch
+        song_data.meta.lyrics_span_ms = duration_check.lyrics_span_ms
 
         # 复用原有封面与 TTS 资产（复制到临时目录，避免 package_song 替换 target_dir 时丢失）
         preserved_cover: Path | None = None
@@ -195,10 +204,11 @@ def collect_reusable_tts(
     """把旧歌曲包中仍然有效的 TTS 复制到 dest_dir，返回复用统计。
 
     - 句子音频 l_*.opus：仅当新旧同 id 句子的 original 文本完全一致才复用；
-    - 词条音频 v_*.opus：按 (lemma, reading) 显式映射到新词条 id（旧 id 可能已变），
+    - 词条音频 v_*.opus：按 (lemma, reading) 显式映射到新词条 id（旧 id 可能已变）；
+    - 分词原词音频 t_*.opus：按 (surface, reading) 显式映射到新分词 id，
       不匹配或磁盘不存在则不复制，交由后续渲染补齐。
     """
-    stats = {"lines": 0, "vocab": 0}
+    stats = {"lines": 0, "vocab": 0, "tokens": 0}
     if not old_tts_dir.is_dir():
         return stats
 
@@ -224,6 +234,22 @@ def collect_reusable_tts(
         if src is not None:
             shutil.copy2(src, dest_dir / f"{new_id}.opus")
             stats["vocab"] += 1
+
+    old_token_by_key: dict[tuple[str, str], Path] = {}
+    for ln in old_lines:
+        for tok in ln.tokens:
+            if not tok.tts_file.strip():
+                continue
+            src = old_tts_dir / Path(tok.tts_file.strip()).name
+            if src.is_file() and src.stat().st_size > 0:
+                old_token_by_key.setdefault(token_tts_key(tok), src)
+
+    new_token_ids = assign_token_tts_ids(new_lines)
+    for key, new_tid in new_token_ids.items():
+        src = old_token_by_key.get(key)
+        if src is not None:
+            shutil.copy2(src, dest_dir / f"{new_tid}.opus")
+            stats["tokens"] += 1
     return stats
 
 
@@ -293,7 +319,12 @@ async def upgrade_song_analysis(
             new_vocab=new_vocab,
             dest_dir=tts_dir,
         )
-        logger.info("升级复用 TTS: 句子 %d 条、词条 %d 条", reused["lines"], reused["vocab"])
+        logger.info(
+            "升级复用 TTS: 句子 %d 条、词条 %d 条、分词 %d 条",
+            reused["lines"],
+            reused["vocab"],
+            reused["tokens"],
+        )
 
         if config.tts.enabled:
             await generate_tts_assets(

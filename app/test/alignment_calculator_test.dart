@@ -114,7 +114,7 @@ void main() {
       expect(timings[2].effectiveStartMs, 7000); // l_003 保持不变
     });
 
-    test('findActiveLineIndex 准确返回当前高亮句', () {
+    test('findActiveLineIndex 准确返回当前高亮句，并在越过尾句/相邻边界/空行时无错位', () {
       final timings = AlignmentCalculator.compute(
         sampleLines,
         UserNotes.empty('s1'),
@@ -123,6 +123,57 @@ void main() {
       expect(AlignmentCalculator.findActiveLineIndex(timings, 1200), 0);
       expect(AlignmentCalculator.findActiveLineIndex(timings, 4500), 1);
       expect(AlignmentCalculator.findActiveLineIndex(timings, 8999), 2);
+      // 超出歌词尾句结束时间后返回 -1，不再胡乱高亮最后一句
+      expect(AlignmentCalculator.findActiveLineIndex(timings, 9001), -1);
+      expect(AlignmentCalculator.findActiveLineIndex(timings, 180000), -1);
+
+      // 相邻句首尾相接（end == next.start）时优先命中后一句，无差 1 句偏移
+      const adjacentLines = [
+        LineItem(id: 'a1', startMs: 1000, endMs: 4000, original: '第一句'),
+        LineItem(id: 'a2', startMs: 4000, endMs: 7000, original: '第二句'),
+        LineItem(id: 'a3', startMs: 7000, endMs: 8000, original: '   '),
+        LineItem(id: 'a4', startMs: 8000, endMs: 10000, original: '第四句'),
+      ];
+      final adjTimings = AlignmentCalculator.compute(
+        adjacentLines,
+        UserNotes.empty('s2'),
+      );
+      expect(AlignmentCalculator.findActiveLineIndex(adjTimings, 4000), 1);
+      // 空行不触发高亮错位
+      expect(AlignmentCalculator.findActiveLineIndex(adjTimings, 7500), 1);
+      expect(AlignmentCalculator.findActiveLineIndex(adjTimings, 8000), 3);
+
+      // Game size 片段歌词时长不一致检测（需同时满足 差值>30s 且 跨度<音频*0.72）
+      expect(
+        AlignmentCalculator.isLyricsDurationMismatch(
+          timings: timings,
+          audioDurationMs: 240000,
+        ),
+        isTrue,
+      );
+      expect(
+        AlignmentCalculator.isLyricsDurationMismatch(
+          timings: timings,
+          audioDurationMs: 15000,
+        ),
+        isFalse,
+      );
+      // 含长尾奏的正常完整版歌曲（240s 音频、歌词至 200s，差值 40s 但占比 83% >= 72%）：不误报
+      const longOutroLines = [
+        LineItem(id: 'o1', startMs: 10000, endMs: 15000, original: '第一句'),
+        LineItem(id: 'o2', startMs: 195000, endMs: 200000, original: '尾句'),
+      ];
+      final longOutroTimings = AlignmentCalculator.compute(
+        longOutroLines,
+        UserNotes.empty('s3'),
+      );
+      expect(
+        AlignmentCalculator.isLyricsDurationMismatch(
+          timings: longOutroTimings,
+          audioDurationMs: 240000,
+        ),
+        isFalse,
+      );
     });
   });
 }

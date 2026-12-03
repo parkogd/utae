@@ -11,6 +11,11 @@ class _MockTrackDriver implements AudioTrackDriver {
   double lastVolume = 100;
   double lastRate = 1.0;
   double lastPitch = 1.0;
+  bool lastPreserveFormant = false;
+  int setRateCallCount = 0;
+  int setTimePitchCallCount = 0;
+  int pauseCount = 0;
+  int playCount = 0;
   String? openedPath;
   bool? lastOpenPlayFlag;
   int seekCount = 0;
@@ -53,12 +58,14 @@ class _MockTrackDriver implements AudioTrackDriver {
 
   @override
   Future<void> play() async {
+    playCount++;
     _playing = true;
     _playCtrl.add(true);
   }
 
   @override
   Future<void> pause() async {
+    pauseCount++;
     _playing = false;
     _playCtrl.add(false);
   }
@@ -84,12 +91,25 @@ class _MockTrackDriver implements AudioTrackDriver {
 
   @override
   Future<void> setRate(double rate) async {
+    setRateCallCount++;
     lastRate = rate;
   }
 
   @override
   Future<void> setPitch(double pitch) async {
     lastPitch = pitch;
+  }
+
+  @override
+  Future<void> setTimePitch({
+    required double speed,
+    required int pitchSemitones,
+    bool preserveFormant = false,
+  }) async {
+    setTimePitchCallCount++;
+    lastRate = speed;
+    lastPitch = AudioEngine.semitonesToPitchFactor(pitchSemitones);
+    lastPreserveFormant = preserveFormant;
   }
 
   @override
@@ -216,6 +236,93 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 20));
       expect(inst.seekCount, greaterThan(beforeCount));
       expect(inst.position.inMilliseconds, 4600);
+    });
+
+    test('播放期间绝不通过 setRate 追赶；仅 |delta|>120ms 且间隔>3000ms 时 seek 纠偏', () async {
+      await engine.loadSong(
+        audioMode: 'dual',
+        vocalsPath: '/tmp/v.opus',
+        instrumentalPath: '/tmp/i.opus',
+        originalPath: null,
+        initialSpeed: 0.7,
+        initialPitchSemitones: -2,
+      );
+      expect(vocals.lastPreserveFormant, isTrue);
+      expect(inst.lastPreserveFormant, isFalse);
+      expect(
+        MediaKitTrackDriver.buildRubberbandFilter(
+          AudioEngine.semitonesToPitchFactor(-2),
+        ),
+        contains('formant=preserved'),
+      );
+
+      await engine.play();
+      final baseVocalsSeek = vocals.seekCount;
+      final baseRateCalls = vocals.setRateCallCount;
+
+      // 80ms 轻微漂移：不改 rate、也不 seek
+      inst.emitPosition(const Duration(milliseconds: 10000));
+      vocals.emitPosition(const Duration(milliseconds: 10080));
+      final t1 = DateTime.now().add(const Duration(seconds: 5));
+      await engine.checkDriftNowForTest(now: t1);
+      expect(vocals.setRateCallCount, baseRateCalls);
+      expect(vocals.seekCount, baseVocalsSeek);
+
+      // 180ms 严重漂移且冷却已满（>3000ms）：触发一次 seek 纠偏，仍不调用 setRate
+      vocals.emitPosition(const Duration(milliseconds: 10180));
+      await engine.checkDriftNowForTest(now: t1);
+      expect(vocals.setRateCallCount, baseRateCalls);
+      expect(vocals.seekCount, baseVocalsSeek + 1);
+
+      // 冷却未满（仅过 1500ms）：即使再次出现 >120ms 漂移也不重复 seek
+      vocals.emitPosition(const Duration(milliseconds: 10200));
+      await engine.checkDriftNowForTest(
+        now: t1.add(const Duration(milliseconds: 1500)),
+      );
+      expect(vocals.seekCount, baseVocalsSeek + 1);
+
+      // 冷却再次满足（3500ms 后）：允许再次 seek 纠偏
+      await engine.checkDriftNowForTest(
+        now: t1.add(const Duration(milliseconds: 3500)),
+      );
+      expect(vocals.seekCount, baseVocalsSeek + 2);
+    });
+
+    test('播放中切换变速触发原子双轨重同步，且连续拖动支持 150ms 防抖', () async {
+      await engine.loadSong(
+        audioMode: 'dual',
+        vocalsPath: '/tmp/v.opus',
+        instrumentalPath: '/tmp/i.opus',
+        originalPath: null,
+        initialSpeed: 0.7,
+        initialPitchSemitones: 0,
+      );
+      await engine.play();
+      inst.emitPosition(const Duration(milliseconds: 12000));
+
+      final pauseBefore = vocals.pauseCount;
+      final seekBefore = vocals.seekCount;
+      final playBefore = vocals.playCount;
+
+      // 从 0.7x 切回 1.0x 原速：必须 pause -> 切滤镜 -> 双轨同步 seek -> play
+      await engine.setSpeed(1.0);
+      expect(vocals.pauseCount, pauseBefore + 1);
+      expect(vocals.seekCount, seekBefore + 1);
+      expect(vocals.playCount, playBefore + 1);
+      expect(vocals.position.inMilliseconds, 12000);
+      expect(inst.position.inMilliseconds, 12000);
+
+      // 连续拖动变速滑块防抖：150ms 内多次调用仅触发一次底层滤镜更新
+      final callsBeforeDrag = vocals.setTimePitchCallCount;
+      unawaited(engine.setSpeed(0.95, debounce: true));
+      unawaited(engine.setSpeed(0.85, debounce: true));
+      unawaited(engine.setSpeed(0.75, debounce: true));
+      expect(engine.state.speed, 0.75);
+      expect(vocals.setTimePitchCallCount, callsBeforeDrag);
+
+      await Future<void>.delayed(const Duration(milliseconds: 260));
+      expect(vocals.setTimePitchCallCount, callsBeforeDrag + 1);
+      expect(vocals.lastRate, closeTo(0.75, 0.001));
     });
   });
 }

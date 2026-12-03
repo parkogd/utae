@@ -95,6 +95,8 @@ Utae_Data/
     "audio_profile": "local_cuda",
     "analysis_profile": "cloud_llm",
     "alignment_quality": "aligned",
+    "lyrics_duration_mismatch": false,
+    "lyrics_span_ms": 252000,
     "created_at": "2026-12-02T22:00:00Z"
   },
   "lines": [
@@ -118,6 +120,7 @@ Utae_Data/
           "start_ms": 12400,
           "end_ms": 13200,
           "vocab_id": "v_001",
+          "tts_file": "tts/t_001.opus",
           "is_ateji": false,
           "rhythm_tags": []
         }
@@ -141,7 +144,8 @@ Utae_Data/
 > - `meta.audio_profile` 合法枚举值：`local_cuda` | `local_directml` | `local_cpu` | `cloud_full` | `lite_single`。
 > - `meta.analysis_profile` 合法枚举值：`cloud_llm` | `local_llm` | `local_nlp`。
 > - `meta.alignment_quality` 合法枚举值：`aligned`（Whisper 强制对齐）| `synced_lyrics`（原生 LRC/YRC 时间轴）| `unaligned_estimate`（无轴按拍数估算占位时间轴）。
-> - `tts_file`（`lines[].tts_file` 与 `vocab.*.tts_file`）**空串语义**：引擎渲染结束后严格按磁盘上实际存在且非空的 `tts/*.opus` 回写；文件缺失（TTS 被关闭、离线模型缺失、渲染失败）时为 `""`，客户端见到空串必须隐藏/禁用发音按钮，**不得**拼接路径请求。
+> - `meta.lyrics_duration_mismatch` / `meta.lyrics_span_ms`：当歌词总跨度（尾句结束时间）显著短于音频总时长（同时满足差值 > 30 秒且跨度 < 音频总时长 × 0.72，疑似 Game size 片段歌词配全曲完整音频）时，标记 `lyrics_duration_mismatch = true` 并记录 `lyrics_span_ms`，供客户端展示轻量提示且避免超出歌词尾句后错误高亮。
+> - `tts_file`（`lines[].tts_file`、`lines[].tokens[].tts_file` 与 `vocab.*.tts_file`）**空串语义**：引擎渲染结束后严格按磁盘上实际存在且非空的 `tts/*.opus` 回写（其中分词按全曲 `(surface, reading)` 去重生成 `tts/t_xxx.opus`，用于点词原词跟读）；文件缺失（TTS 被关闭、离线模型缺失、渲染失败）时为 `""`，客户端见到空串必须隐藏/禁用发音按钮，**不得**拼接路径请求。
 > - `tokens[].vocab_id` 无词条时序列化为 `null`。
 > - `rhythm_tags` 可标注 `sokuon`(促音っ)、`chouon`(长音ー)、`hatsuon`(拨音ん)，供前端视觉高亮。`is_ateji` 标记通过“人声听写 / 官方振假名 vs 官方汉字”交叉比对识别出的特殊唱音。
 

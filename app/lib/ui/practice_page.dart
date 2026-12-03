@@ -37,6 +37,7 @@ class _PracticePageState extends State<PracticePage> {
   int? _pendingAbStartIndex;
   bool _cascadeAlignMode = true; // 默认按 cascade_delta_ms 顺延，可切单句
   bool _dismissEstimateBanner = false;
+  bool _dismissMismatchBanner = false;
   String? _loadError;
 
   final List<UserNotes> _alignmentUndoStack = [];
@@ -113,7 +114,7 @@ class _PracticePageState extends State<PracticePage> {
   }
 
   void _onSpeedChanged(double speed) {
-    unawaited(_engine.setSpeed(speed));
+    unawaited(_engine.setSpeed(speed, debounce: true));
     final next = _notes.copyWith(preferredSpeed: _engine.state.speed);
     _notes = next;
     _scheduleSaveNotes(next);
@@ -138,7 +139,11 @@ class _PracticePageState extends State<PracticePage> {
     if (_timings.isEmpty) return;
     final posMs = _engine.state.position.inMilliseconds;
     final activeIdx = AlignmentCalculator.findActiveLineIndex(_timings, posMs);
-    final targetIdx = _selectedLineIndex ?? (activeIdx >= 0 ? activeIdx : 0);
+    final fallbackIdx = (posMs > _timings.last.effectiveEndMs)
+        ? (_timings.length - 1)
+        : 0;
+    final targetIdx =
+        _selectedLineIndex ?? (activeIdx >= 0 ? activeIdx : fallbackIdx);
     if (targetIdx < 0 || targetIdx >= _song.lines.length) return;
 
     final next = AlignmentCalculator.alignLineToPosition(
@@ -231,12 +236,27 @@ class _PracticePageState extends State<PracticePage> {
 
   void _onTokenTap(int lineIndex, TokenItem token) {
     final vocab = token.vocabId != null ? _song.vocab[token.vocabId!] : null;
-    final ttsPath = (vocab != null && vocab.hasTts)
-        ? widget.initialBundle.resolveExistingTtsPath(vocab.ttsFile)
+    // 优先播放该分词的实际唱音音频（token.ttsFile），旧歌包无此字段时再回退 vocab?.ttsFile
+    String? candidateTtsPath;
+    if (token.hasTts) {
+      candidateTtsPath =
+          widget.initialBundle.resolveExistingTtsPath(token.ttsFile);
+    }
+    if (candidateTtsPath == null && vocab != null && vocab.hasTts) {
+      candidateTtsPath =
+          widget.initialBundle.resolveExistingTtsPath(vocab.ttsFile);
+    }
+    final resolvedWordTts = candidateTtsPath;
+
+    final line = (lineIndex >= 0 && lineIndex < _song.lines.length)
+        ? _song.lines[lineIndex]
+        : null;
+    final lineTtsPath = (line != null && line.hasTts)
+        ? widget.initialBundle.resolveExistingTtsPath(line.ttsFile)
         : null;
 
-    if (ttsPath != null) {
-      unawaited(_engine.playTts(ttsPath));
+    if (resolvedWordTts != null) {
+      unawaited(_engine.playTts(resolvedWordTts));
     }
 
     showModalBottomSheet<void>(
@@ -248,8 +268,13 @@ class _PracticePageState extends State<PracticePage> {
       builder: (_) => VocabCardSheet(
         token: token,
         vocab: vocab,
-        resolvedTtsPath: ttsPath,
-        onReplayTts: ttsPath != null ? () => _engine.playTts(ttsPath) : null,
+        resolvedTtsPath: resolvedWordTts,
+        onReplayTts: resolvedWordTts != null
+            ? () => _engine.playTts(resolvedWordTts)
+            : null,
+        resolvedLineTtsPath: lineTtsPath,
+        onPlayLineTts:
+            lineTtsPath != null ? () => _engine.playTts(lineTtsPath) : null,
       ),
     );
   }
@@ -271,7 +296,9 @@ class _PracticePageState extends State<PracticePage> {
       builder: (_) => LineDetailSheet(
         line: line,
         resolvedLineTtsPath: ttsPath,
-        onPlayLineTts: ttsPath != null ? () => _engine.playTts(ttsPath) : null,
+        onPlayLineTts: ttsPath != null
+            ? (rate) => _engine.playTts(ttsPath, rate: rate)
+            : null,
       ),
     );
   }
@@ -359,6 +386,41 @@ class _PracticePageState extends State<PracticePage> {
                     ),
                   ],
                 ),
+              ListenableBuilder(
+                listenable: _engine,
+                builder: (context, _) {
+                  final audioMs = _engine.state.duration.inMilliseconds > 0
+                      ? _engine.state.duration.inMilliseconds
+                      : _song.meta.durationMs;
+                  final hasMismatch = _song.meta.lyricsDurationMismatch ||
+                      AlignmentCalculator.isLyricsDurationMismatch(
+                        timings: _timings,
+                        audioDurationMs: audioMs,
+                      );
+                  if (!hasMismatch || _dismissMismatchBanner) {
+                    return const SizedBox.shrink();
+                  }
+                  return MaterialBanner(
+                    backgroundColor:
+                        Colors.indigo.shade900.withValues(alpha: 0.35),
+                    leading: const Icon(
+                      Icons.info_outline_rounded,
+                      color: Colors.lightBlueAccent,
+                    ),
+                    content: const Text(
+                      '当前歌词为片段版，全曲后段暂无歌词，可随时使用下方对轴微调。',
+                      style: TextStyle(fontSize: 12.5),
+                    ),
+                    actions: [
+                      TextButton(
+                        onPressed: () =>
+                            setState(() => _dismissMismatchBanner = true),
+                        child: const Text('知道了'),
+                      ),
+                    ],
+                  );
+                },
+              ),
               _buildLayerBar(),
               Expanded(
                 child: ListenableBuilder(

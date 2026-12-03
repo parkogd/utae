@@ -2,13 +2,16 @@ import 'package:flutter/material.dart';
 
 import '../../models/song_data.dart';
 
-/// 点击任意歌词分词弹出的语境词典卡片。
-/// 当 vocab_id 为 null 或 tts_file 为空/缺失时优雅降级，绝不报错。
+/// 点击任意歌词分词弹出的原词跟读与语境释义卡片。
+/// 优先展示并朗读歌词中实际唱出的原词（`token.surface` / `token.reading` / `token.ttsFile`），
+/// 即使 `vocab_id` 为 null 也能正常发声、重听与听本句慢读。
 class VocabCardSheet extends StatelessWidget {
   final TokenItem token;
   final VocabItem? vocab;
   final String? resolvedTtsPath;
   final VoidCallback? onReplayTts;
+  final String? resolvedLineTtsPath;
+  final VoidCallback? onPlayLineTts;
 
   const VocabCardSheet({
     super.key,
@@ -16,12 +19,25 @@ class VocabCardSheet extends StatelessWidget {
     required this.vocab,
     required this.resolvedTtsPath,
     this.onReplayTts,
+    this.resolvedLineTtsPath,
+    this.onPlayLineTts,
   });
 
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
-    final hasAudio = resolvedTtsPath != null && onReplayTts != null;
+    final hasWordAudio = resolvedTtsPath != null && onReplayTts != null;
+    final hasLineAudio = resolvedLineTtsPath != null && onPlayLineTts != null;
+
+    final displayWord = token.surface.trim().isNotEmpty
+        ? token.surface.trim()
+        : (vocab?.lemma.trim() ?? '');
+    final displayReading = token.reading.trim().isNotEmpty
+        ? token.reading.trim()
+        : (vocab?.reading.trim() ?? '');
+    final showLemmaRef = vocab != null &&
+        vocab!.lemma.trim().isNotEmpty &&
+        vocab!.lemma.trim() != displayWord;
 
     return SafeArea(
       child: Padding(
@@ -50,14 +66,13 @@ class VocabCardSheet extends StatelessWidget {
                     children: [
                       Wrap(
                         spacing: 8,
+                        runSpacing: 6,
                         crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
                           Text(
-                            vocab?.lemma.isNotEmpty == true
-                                ? vocab!.lemma
-                                : token.surface,
+                            displayWord,
                             style: const TextStyle(
-                              fontSize: 24,
+                              fontSize: 26,
                               fontWeight: FontWeight.w700,
                             ),
                           ),
@@ -68,7 +83,8 @@ class VocabCardSheet extends StatelessWidget {
                                 vertical: 3,
                               ),
                               decoration: BoxDecoration(
-                                color: colorScheme.primary.withValues(alpha: 0.2),
+                                color:
+                                    colorScheme.primary.withValues(alpha: 0.2),
                                 borderRadius: BorderRadius.circular(6),
                               ),
                               child: Text(
@@ -87,7 +103,8 @@ class VocabCardSheet extends StatelessWidget {
                                 vertical: 3,
                               ),
                               decoration: BoxDecoration(
-                                color: Colors.pinkAccent.withValues(alpha: 0.2),
+                                color:
+                                    Colors.pinkAccent.withValues(alpha: 0.2),
                                 borderRadius: BorderRadius.circular(6),
                               ),
                               child: const Text(
@@ -101,21 +118,24 @@ class VocabCardSheet extends StatelessWidget {
                             ),
                         ],
                       ),
-                      const SizedBox(height: 6),
-                      Text(
-                        '读音：${token.reading.isNotEmpty ? token.reading : (vocab?.reading ?? '')}'
-                        '${token.romaji.isNotEmpty ? '   (${token.romaji})' : ''}',
-                        style: const TextStyle(
-                          fontSize: 14,
-                          color: Colors.white70,
+                      if (displayReading.isNotEmpty ||
+                          token.romaji.isNotEmpty) ...[
+                        const SizedBox(height: 6),
+                        Text(
+                          '读音：$displayReading'
+                          '${token.romaji.isNotEmpty ? '   (${token.romaji})' : ''}',
+                          style: const TextStyle(
+                            fontSize: 15,
+                            color: Colors.white70,
+                            fontWeight: FontWeight.w500,
+                          ),
                         ),
-                      ),
-                      if (vocab != null &&
-                          vocab!.lemma.isNotEmpty &&
-                          vocab!.lemma != token.surface) ...[
+                      ],
+                      if (showLemmaRef) ...[
                         const SizedBox(height: 4),
                         Text(
-                          '句中形态：${token.surface}',
+                          '词典原形：${vocab!.lemma}'
+                          '${vocab!.reading.isNotEmpty && vocab!.reading != displayReading ? ' [${vocab!.reading}]' : ''}',
                           style: const TextStyle(
                             fontSize: 13,
                             color: Colors.white54,
@@ -125,14 +145,32 @@ class VocabCardSheet extends StatelessWidget {
                     ],
                   ),
                 ),
-                if (hasAudio)
-                  FilledButton.tonalIcon(
-                    onPressed: onReplayTts,
-                    icon: const Icon(Icons.volume_up_rounded, size: 18),
-                    label: const Text('重听'),
-                  ),
               ],
             ),
+            if (hasWordAudio || hasLineAudio) ...[
+              const SizedBox(height: 14),
+              Wrap(
+                spacing: 10,
+                runSpacing: 8,
+                children: [
+                  if (hasWordAudio)
+                    FilledButton.tonalIcon(
+                      onPressed: onReplayTts,
+                      icon: const Icon(Icons.volume_up_rounded, size: 18),
+                      label: const Text('重听原词'),
+                    ),
+                  if (hasLineAudio)
+                    OutlinedButton.icon(
+                      onPressed: onPlayLineTts,
+                      icon: const Icon(
+                        Icons.record_voice_over_rounded,
+                        size: 18,
+                      ),
+                      label: const Text('听本句慢读'),
+                    ),
+                ],
+              ),
+            ],
             const SizedBox(height: 16),
             const Divider(height: 1),
             const SizedBox(height: 14),
@@ -152,7 +190,7 @@ class VocabCardSheet extends StatelessWidget {
               ),
             ] else
               const Text(
-                '该分词为助词或无独立词典条目，可参考上方读音与罗马音跟唱。',
+                '该分词为助词或无独立词典条目，可直接点击上方发音按钮跟读原词或慢听本句。',
                 style: TextStyle(fontSize: 14, color: Colors.white60),
               ),
             if (token.rhythmTags.isNotEmpty) ...[

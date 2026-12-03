@@ -2,11 +2,11 @@ import 'package:flutter/material.dart';
 
 import '../../models/song_data.dart';
 
-/// 单句精读抽屉：展示原文、意译、直译、语法注释列表与慢速单句朗读按钮。
-class LineDetailSheet extends StatelessWidget {
+/// 单句精读抽屉：展示原文、意译、直译、语法注释列表，以及支持 0.8x / 1.0x 语速切换的单句朗读。
+class LineDetailSheet extends StatefulWidget {
   final LineItem line;
   final String? resolvedLineTtsPath;
-  final VoidCallback? onPlayLineTts;
+  final ValueChanged<double>? onPlayLineTts;
 
   const LineDetailSheet({
     super.key,
@@ -16,8 +16,17 @@ class LineDetailSheet extends StatelessWidget {
   });
 
   @override
+  State<LineDetailSheet> createState() => _LineDetailSheetState();
+}
+
+class _LineDetailSheetState extends State<LineDetailSheet> {
+  double _ttsRate = 0.8;
+
+  @override
   Widget build(BuildContext context) {
-    final hasAudio = resolvedLineTtsPath != null && onPlayLineTts != null;
+    final line = widget.line;
+    final hasAudio =
+        widget.resolvedLineTtsPath != null && widget.onPlayLineTts != null;
 
     return SafeArea(
       child: DraggableScrollableSheet(
@@ -52,12 +61,37 @@ class LineDetailSheet extends StatelessWidget {
                   ),
                   if (hasAudio)
                     FilledButton.tonalIcon(
-                      onPressed: onPlayLineTts,
+                      onPressed: () => widget.onPlayLineTts!(_ttsRate),
                       icon: const Icon(Icons.record_voice_over_rounded, size: 18),
-                      label: const Text('慢速朗读'),
+                      label: Text(_ttsRate < 0.95 ? '慢速朗读' : '原速朗读'),
                     ),
                 ],
               ),
+              if (hasAudio) ...[
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    const Text(
+                      '朗读语速：',
+                      style: TextStyle(fontSize: 12.5, color: Colors.white60),
+                    ),
+                    const SizedBox(width: 6),
+                    ChoiceChip(
+                      label: const Text('0.8x 慢听', style: TextStyle(fontSize: 12)),
+                      selected: (_ttsRate - 0.8).abs() < 0.01,
+                      onSelected: (_) => setState(() => _ttsRate = 0.8),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    const SizedBox(width: 8),
+                    ChoiceChip(
+                      label: const Text('1.0x 原速', style: TextStyle(fontSize: 12)),
+                      selected: (_ttsRate - 1.0).abs() < 0.01,
+                      onSelected: (_) => setState(() => _ttsRate = 1.0),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                  ],
+                ),
+              ],
               const SizedBox(height: 14),
               Container(
                 padding: const EdgeInsets.all(14),

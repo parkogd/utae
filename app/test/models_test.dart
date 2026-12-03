@@ -39,6 +39,7 @@ void main() {
                 'start_ms': 12400,
                 'end_ms': 13200,
                 'vocab_id': 'v_001',
+                'tts_file': 'tts/t_001.opus',
                 'is_ateji': false,
                 'rhythm_tags': ['hatsuon'],
               },
@@ -49,6 +50,7 @@ void main() {
                 'start_ms': 13200,
                 'end_ms': 14000,
                 'vocab_id': null,
+                'tts_file': 'tts/t_002.opus',
                 'is_ateji': true,
                 'rhythm_tags': ['chouon', 'sokuon'],
               },
@@ -73,7 +75,11 @@ void main() {
       expect(song.lines.length, 1);
       expect(song.lines.first.hasTts, isTrue);
       expect(song.lines.first.tokens[0].vocabId, 'v_001');
+      expect(song.lines.first.tokens[0].ttsFile, 'tts/t_001.opus');
+      expect(song.lines.first.tokens[0].hasTts, isTrue);
       expect(song.lines.first.tokens[1].vocabId, isNull);
+      expect(song.lines.first.tokens[1].ttsFile, 'tts/t_002.opus');
+      expect(song.lines.first.tokens[1].hasTts, isTrue);
       expect(song.lines.first.tokens[1].isAteji, isTrue);
       expect(song.lines.first.tokens[1].hasChouon, isTrue);
       expect(song.lines.first.tokens[1].hasSokuon, isTrue);

@@ -39,6 +39,7 @@ from core.aligner import (
     align_lines,
     align_tokens_for_line,
     create_alignment_backend,
+    detect_lyrics_duration_mismatch,
     infer_alignment_quality,
 )
 from core.config import load_engine_config
@@ -229,21 +230,31 @@ async def process_single_job(
 
         line_drafts, offset_ms = align_lines(fetched_lyrics.lines, whisper_words, duration_ms)
         alignment_quality = infer_alignment_quality(fetched_lyrics.lines, whisper_words)
+        duration_check = detect_lyrics_duration_mismatch(line_drafts, duration_ms)
 
         logger.info(
-            "歌词来源=%s (%s), 句数=%d, Whisper词数=%d, MV片头偏移=%dms, 对齐质量=%s",
+            "歌词来源=%s (%s), 句数=%d, Whisper词数=%d, MV片头偏移=%dms, 对齐质量=%s, 歌词跨度=%dms, 音频时长=%dms, 时长不一致=%s",
             fetched_lyrics.lyrics_source,
             fetched_lyrics.source,
             len(line_drafts),
             len(whisper_words),
             offset_ms,
             alignment_quality,
+            duration_check.lyrics_span_ms,
+            duration_check.audio_duration_ms,
+            duration_check.lyrics_duration_mismatch,
         )
+        align_msg = f"歌词对齐完成（{len(line_drafts)} 句，偏移修正 {offset_ms}ms，质量：{alignment_quality}）"
+        if duration_check.lyrics_duration_mismatch:
+            align_msg += "；提示：歌词总跨度明显短于音频时长，疑似片段版（Game size）歌词"
         reporter.emit(
             job_id,
             "aligning",
             0.65,
-            f"歌词对齐完成（{len(line_drafts)} 句，偏移修正 {offset_ms}ms，质量：{alignment_quality}）",
+            align_msg,
+            lyrics_duration_mismatch=True if duration_check.lyrics_duration_mismatch else None,
+            lyrics_span_ms=duration_check.lyrics_span_ms if duration_check.lyrics_duration_mismatch else None,
+            audio_duration_ms=duration_check.audio_duration_ms if duration_check.lyrics_duration_mismatch else None,
         )
 
         # ------------------------------------------------------------------
@@ -313,6 +324,8 @@ async def process_single_job(
                 audio_profile=eff_audio_profile,
                 analysis_profile=eff_analysis_profile,
                 alignment_quality=alignment_quality,
+                lyrics_duration_mismatch=duration_check.lyrics_duration_mismatch,
+                lyrics_span_ms=duration_check.lyrics_span_ms,
             ),
             lines=lines,
             vocab=vocab,

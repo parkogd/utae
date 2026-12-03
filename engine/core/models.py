@@ -120,6 +120,8 @@ class SongMeta(BaseModel):
     audio_profile: AudioProfile = "local_cuda"
     analysis_profile: AnalysisProfile = "cloud_llm"
     alignment_quality: AlignmentQuality = "aligned"
+    lyrics_duration_mismatch: bool = False
+    lyrics_span_ms: int = Field(default=0, ge=0)
     created_at: str = Field(default_factory=_utc_now_iso)
 
 
@@ -132,6 +134,7 @@ class TokenItem(BaseModel):
     start_ms: int = Field(ge=0)
     end_ms: int = Field(ge=0)
     vocab_id: str | None = None
+    tts_file: str = ""
     is_ateji: bool = False
     rhythm_tags: list[RhythmTag] = Field(default_factory=list)
 
@@ -368,8 +371,8 @@ class TTSConfig(BaseModel):
 
     provider: TTSProvider = "auto"
     voice: str = "ja-JP-NanamiNeural"
-    line_rate: str = "-15%"
-    vocab_rate: str = "+0%"
+    line_rate: str = "-18%"
+    vocab_rate: str = "-5%"
     max_concurrency: int = 5
     enabled: bool = True
     onnx_model_dir: str = ""
@@ -432,3 +435,7 @@ class ProgressEvent(BaseModel):
     error: str | None = None
     # 升级完成事件附带：提示客户端 user_data/notes 中的绝对时间/token 下标覆写可能已过期
     notes_may_be_stale: bool | None = None
+    # 歌词时长与音频时长显著不一致提示（如 Game size 歌词配全曲音频）
+    lyrics_duration_mismatch: bool | None = None
+    lyrics_span_ms: int | None = None
+    audio_duration_ms: int | None = None
