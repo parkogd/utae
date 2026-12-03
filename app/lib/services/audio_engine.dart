@@ -47,9 +47,13 @@ abstract class AudioTrackDriver {
   Future<void> setRate(double rate); // 0.5 ~ 1.5
   Future<void> setPitch(double pitch); // 2^(semitones/12)
 
+  /// 当前是否正成功运行在 rubberband 保真滤镜模式（供 UI 展示「原声保真」或「基础变调」）。
+  bool get isRubberbandActive;
+
   /// 统一应用变速与升降调：
   /// - `speed == 1.0 && pitchSemitones == 0`：直通原声，清空多余滤镜；
-  /// - `preserveFormant == true` 时优先尝试 `rubberband` 保留共振峰，不支持则安全回退 `scaletempo2` + `setPitch`。
+  /// - 优先尝试 `rubberband`（人声轨 `formant=preserved:engine=finer`，伴奏轨 `formant=shifted:engine=finer`），
+  ///   不支持时自动安全回退到 `scaletempo2` + `setPitch`。
   Future<void> setTimePitch({
     required double speed,
     required int pitchSemitones,
@@ -67,14 +71,26 @@ class MediaKitTrackDriver implements AudioTrackDriver {
   StreamSubscription<String>? _errorSub;
 
   bool _rubberbandUnsupported = false;
+  bool _rubberbandFinerUnsupported = false;
   bool _rubberbandActive = false;
   bool _fallingBack = false;
   double _lastSpeed = 1.0;
   int _lastPitchSemitones = 0;
+  bool _lastPreserveFormant = false;
 
-  /// 构造保留共振峰的 libmpv rubberband 滤镜参数。
-  static String buildRubberbandFilter(double pitchFactor) {
-    return 'rubberband=pitch-scale=${pitchFactor.toStringAsFixed(6)}:formant=preserved';
+  /// 构造 libmpv rubberband 滤镜参数：
+  /// - 人声轨（`preserveFormant == true`）：`formant=preserved` 保留共振峰避免变男声/娃娃音；
+  /// - 伴奏轨（`preserveFormant == false`）：`formant=shifted` 保持乐器清脆自然且与人声轨滤镜延迟一致；
+  /// - `useFinerEngine == true`：启用 Rubber Band R3 的 `engine=finer` 高精引擎，旧版不支持时自动降级。
+  static String buildRubberbandFilter(
+    double pitchFactor, {
+    bool preserveFormant = true,
+    bool useFinerEngine = true,
+  }) {
+    final formant = preserveFormant ? 'preserved' : 'shifted';
+    final base =
+        'rubberband=pitch-scale=${pitchFactor.toStringAsFixed(6)}:formant=$formant';
+    return useFinerEngine ? '$base:engine=finer' : base;
   }
 
   MediaKitTrackDriver({
@@ -89,19 +105,40 @@ class MediaKitTrackDriver implements AudioTrackDriver {
     _errorSub = _player.stream.error.listen(_handlePlayerError);
   }
 
+  @override
+  bool get isRubberbandActive => _rubberbandActive && !_rubberbandUnsupported;
+
   void _handlePlayerLog(PlayerLog log) {
     if (!_rubberbandActive || _rubberbandUnsupported) return;
     final text = '${log.prefix} ${log.text}'.toLowerCase();
-    final isFilterError = text.contains('rubberband') &&
-        (log.level == 'error' ||
-            log.level == 'fatal' ||
-            log.level == 'warn' ||
-            text.contains('not found') ||
-            text.contains('no such') ||
-            text.contains('cannot') ||
-            text.contains('failed') ||
-            text.contains("couldn't") ||
-            text.contains('disabling'));
+    if (!text.contains('rubberband')) return;
+
+    // 若仅是旧版 librubberband 不识别 engine=finer 参数，降级到基础 rubberband 仍保留 formant=preserved
+    if (!_rubberbandFinerUnsupported &&
+        (text.contains('engine') || text.contains('finer') || text.contains('option'))) {
+      _rubberbandFinerUnsupported = true;
+      debugPrint(
+        '[UtaeAudio] 当前 libmpv rubberband 不支持 engine=finer，降级为标准 rubberband: ${log.text}',
+      );
+      unawaited(
+        setTimePitch(
+          speed: _lastSpeed,
+          pitchSemitones: _lastPitchSemitones,
+          preserveFormant: _lastPreserveFormant,
+        ),
+      );
+      return;
+    }
+
+    final isFilterError = log.level == 'error' ||
+        log.level == 'fatal' ||
+        log.level == 'warn' ||
+        text.contains('not found') ||
+        text.contains('no such') ||
+        text.contains('cannot') ||
+        text.contains('failed') ||
+        text.contains("couldn't") ||
+        text.contains('disabling');
     if (isFilterError) {
       _triggerRubberbandFallback('${log.level}: ${log.prefix} ${log.text}');
     }
@@ -215,14 +252,15 @@ class MediaKitTrackDriver implements AudioTrackDriver {
   }) async {
     _lastSpeed = speed;
     _lastPitchSemitones = pitchSemitones;
+    _lastPreserveFormant = preserveFormant;
     final isPassthrough =
         (speed - 1.0).abs() < 0.001 && pitchSemitones == 0;
 
     // 1. 原速原调：保持直通原声，不叠加多余音频滤镜
     if (isPassthrough) {
       _rubberbandActive = false;
-      await _player.setRate(1.0);
       await _player.setPitch(1.0);
+      await _player.setRate(1.0);
       try {
         await _setNativePropertySafe('af', '');
         await _setNativePropertySafe('audio-pitch-correction', 'no');
@@ -234,14 +272,38 @@ class MediaKitTrackDriver implements AudioTrackDriver {
 
     final pitchFactor = AudioEngine.semitonesToPitchFactor(pitchSemitones);
 
-    // 2. 人声轨（或单轨原曲）在变速/变调时优先使用 rubberband 保留共振峰
-    if (preserveFormant &&
-        !_rubberbandUnsupported &&
-        _player.platform is NativePlayer) {
+    // 2. 人声轨与伴奏轨同步使用 rubberband（人声 formant=preserved，伴奏 formant=shifted），
+    //    保证双轨滤镜延迟一致、不产生重音，且明确 setPitch(1.0) 防止二次叠加变调。
+    if (!_rubberbandUnsupported && _player.platform is NativePlayer) {
+      final native = _player.platform as NativePlayer;
       try {
-        final native = _player.platform as NativePlayer;
+        await _player.setPitch(1.0);
         await native.setProperty('audio-pitch-correction', 'yes');
-        await native.setProperty('af', buildRubberbandFilter(pitchFactor));
+        final filter = buildRubberbandFilter(
+          pitchFactor,
+          preserveFormant: preserveFormant,
+          useFinerEngine: !_rubberbandFinerUnsupported,
+        );
+        try {
+          await native.setProperty('af', filter);
+        } catch (e) {
+          if (!_rubberbandFinerUnsupported) {
+            _rubberbandFinerUnsupported = true;
+            debugPrint(
+              '[UtaeAudio] rubberband engine=finer 不可用，自动降级为标准 rubberband: $e',
+            );
+            await native.setProperty(
+              'af',
+              buildRubberbandFilter(
+                pitchFactor,
+                preserveFormant: preserveFormant,
+                useFinerEngine: false,
+              ),
+            );
+          } else {
+            rethrow;
+          }
+        }
         await _player.setRate(speed);
         _rubberbandActive = true;
         return;
@@ -254,7 +316,7 @@ class MediaKitTrackDriver implements AudioTrackDriver {
       }
     }
 
-    // 3. 伴奏轨或不支持 rubberband 的平台：安全回退到 scaletempo2 + setPitch
+    // 3. 不支持 rubberband 的平台（如 Android 默认 LGPL libmpv）：安全回退到 scaletempo2 + setPitch
     await _applyScaletempoFallback(speed: speed, pitchFactor: pitchFactor);
   }
 
@@ -281,6 +343,8 @@ class AudioEngineState {
 
   final double speed; // 0.5..1.5
   final int pitchSemitones; // -6..+6
+  final bool isFormantPreservedActive; // 当前是否成功跑在 rubberband 共振峰保真模式
+  final bool pitchInstrumentalOnly; // 仅升降伴奏轨（双轨 KTV 练唱时避开人声变色）
 
   final LoopMode loopMode;
   final int preRollMs; // 默认 400ms
@@ -305,6 +369,8 @@ class AudioEngineState {
     this.mixPreset = MixPreset.original,
     this.speed = 1.0,
     this.pitchSemitones = 0,
+    this.isFormantPreservedActive = false,
+    this.pitchInstrumentalOnly = false,
     this.loopMode = LoopMode.none,
     this.preRollMs = 400,
     this.loopStartMs,
@@ -330,6 +396,8 @@ class AudioEngineState {
     MixPreset? mixPreset,
     double? speed,
     int? pitchSemitones,
+    bool? isFormantPreservedActive,
+    bool? pitchInstrumentalOnly,
     LoopMode? loopMode,
     int? preRollMs,
     int? loopStartMs,
@@ -355,6 +423,10 @@ class AudioEngineState {
       mixPreset: mixPreset ?? this.mixPreset,
       speed: speed ?? this.speed,
       pitchSemitones: pitchSemitones ?? this.pitchSemitones,
+      isFormantPreservedActive:
+          isFormantPreservedActive ?? this.isFormantPreservedActive,
+      pitchInstrumentalOnly:
+          pitchInstrumentalOnly ?? this.pitchInstrumentalOnly,
       loopMode: loopMode ?? this.loopMode,
       preRollMs: preRollMs ?? this.preRollMs,
       loopStartMs: clearLoopBounds ? null : (loopStartMs ?? this.loopStartMs),
@@ -399,6 +471,9 @@ class AudioEngine extends ChangeNotifier {
   AudioEngineState _state = const AudioEngineState();
   AudioEngineState get state => _state;
 
+  /// 只读保真状态：当前是否正成功运行在 rubberband 共振峰保真模式。
+  bool get isFormantPreservedActive => _state.isFormantPreservedActive;
+
   StreamSubscription<Duration>? _posSub;
   StreamSubscription<Duration>? _durSub;
   StreamSubscription<bool>? _playingSub;
@@ -429,7 +504,11 @@ class AudioEngine extends ChangeNotifier {
     AudioTrackDriver? ttsDriver,
     Duration filterSwitchSettleDelay = defaultFilterSwitchSettleDelay,
   }) : _filterSwitchSettleDelay = filterSwitchSettleDelay {
-    _instDriver = instDriver ?? MediaKitTrackDriver(enablePitch: true);
+    _instDriver = instDriver ??
+        MediaKitTrackDriver(
+          enablePitch: true,
+          onFilterFallback: _handleVocalsFilterFallback,
+        );
     _vocalsDriver = vocalsDriver ??
         MediaKitTrackDriver(
           enablePitch: true,
@@ -440,8 +519,10 @@ class AudioEngine extends ChangeNotifier {
   }
 
   void _handleVocalsFilterFallback() {
-    if (_disposed || !_state.isReady || !_state.isDualTrack) return;
-    if (_state.isPlaying && !_isSeeking) {
+    if (_disposed || !_state.isReady) return;
+    _state = _state.copyWith(isFormantPreservedActive: false);
+    notifyListeners();
+    if (_state.isDualTrack && _state.isPlaying && !_isSeeking) {
       unawaited(_resyncDualTracksAtomically());
     }
   }
@@ -557,6 +638,7 @@ class AudioEngine extends ChangeNotifier {
       isReady: true,
       duration: _instDriver.duration,
       position: Duration.zero,
+      isFormantPreservedActive: _computeFormantPreservedActive(),
     );
     _startWatchdogs();
     notifyListeners();
@@ -834,9 +916,18 @@ class AudioEngine extends ChangeNotifier {
     }
   }
 
+  bool _computeFormantPreservedActive() {
+    if (_state.isDualTrack) {
+      return _vocalsDriver.isRubberbandActive;
+    }
+    return _instDriver.isRubberbandActive;
+  }
+
   Future<void> _applyTimePitchToDrivers(double speed, int pitchSemitones) async {
     if (_disposed || !_state.isReady) return;
     if (_state.isDualTrack) {
+      final vocalsSemitones =
+          _state.pitchInstrumentalOnly ? 0 : pitchSemitones;
       await _resyncDualTracksAtomically(
         beforeResync: () => Future.wait([
           _instDriver.setTimePitch(
@@ -846,7 +937,7 @@ class AudioEngine extends ChangeNotifier {
           ),
           _vocalsDriver.setTimePitch(
             speed: speed,
-            pitchSemitones: pitchSemitones,
+            pitchSemitones: vocalsSemitones,
             preserveFormant: true,
           ),
         ]),
@@ -857,6 +948,22 @@ class AudioEngine extends ChangeNotifier {
         pitchSemitones: pitchSemitones,
         preserveFormant: true,
       );
+    }
+    if (!_disposed) {
+      _state = _state.copyWith(
+        isFormantPreservedActive: _computeFormantPreservedActive(),
+      );
+      notifyListeners();
+    }
+  }
+
+  /// 开启或关闭「仅升降伴奏」模式（双轨 KTV 练唱时避开基础变调下的人声变色）。
+  Future<void> setPitchInstrumentalOnly(bool value) async {
+    if (_state.pitchInstrumentalOnly == value) return;
+    _state = _state.copyWith(pitchInstrumentalOnly: value);
+    notifyListeners();
+    if (_state.isReady && _state.isDualTrack) {
+      await _applyTimePitchToDrivers(_state.speed, _state.pitchSemitones);
     }
   }
 

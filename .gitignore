@@ -30,3 +30,6 @@ build/
 *.log
 .DS_Store
 Thumbs.db
+
+# === CI 自动下载的大体积字体缓存 ===
+app/assets/fonts/NotoSansJP.ttf

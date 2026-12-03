@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+import 'dart:ui' show FontVariation;
 
 import 'package:flutter/material.dart';
 
@@ -97,6 +98,12 @@ class LyricsView extends StatefulWidget {
 
 class _LyricsViewState extends State<LyricsView> {
   static final RegExp _kanjiRe = RegExp(r'[\u4e00-\u9fff\u3400-\u4dbf々]');
+  static const List<String> _jpFontFallback = [
+    'Yu Gothic UI',
+    'Meiryo',
+    'Microsoft YaHei UI',
+    'Noto Sans CJK SC',
+  ];
   final List<GlobalKey> _lineKeys = [];
 
   @override
@@ -326,25 +333,39 @@ class _LyricsViewState extends State<LyricsView> {
                     line.original,
                     textAlign: TextAlign.center,
                     style: TextStyle(
-                      fontSize: isActive ? 20 : 17,
-                      fontWeight: isActive ? FontWeight.w700 : FontWeight.w500,
+                      fontFamily: 'NotoSansJP',
+                      fontFamilyFallback: _jpFontFallback,
+                      fontSize: isActive ? 25 : 18.5,
+                      fontWeight: isActive ? FontWeight.w600 : FontWeight.w500,
+                      fontVariations: [
+                        FontVariation('wght', isActive ? 600 : 500),
+                      ],
+                      letterSpacing: isActive ? 1.1 : 0.8,
+                      color: isActive
+                          ? Colors.white
+                          : Colors.white.withValues(alpha: 0.82),
+                      height: 1.35,
                     ),
                   ),
                 ),
               if (widget.layerConfig.showTranslation &&
                   line.translationNatural.isNotEmpty) ...[
-                const SizedBox(height: 10),
+                const SizedBox(height: 12),
                 SizedBox(
                   width: double.infinity,
                   child: Text(
                     line.translationNatural,
                     textAlign: TextAlign.center,
                     style: TextStyle(
-                      fontSize: 13.5,
+                      fontFamily: 'NotoSansJP',
+                      fontFamilyFallback: _jpFontFallback,
+                      fontSize: 15,
+                      fontWeight: FontWeight.w400,
+                      fontVariations: const [FontVariation('wght', 400)],
                       color: isActive
-                          ? Colors.white.withValues(alpha: 0.9)
+                          ? Colors.white.withValues(alpha: 0.92)
                           : Colors.white60,
-                      height: 1.4,
+                      height: 1.55,
                     ),
                   ),
                 ),
@@ -356,7 +377,7 @@ class _LyricsViewState extends State<LyricsView> {
     );
   }
 
-  /// 四层对齐同行排版 + 逐词卡拉 OK 同步高亮。
+  /// 四层对齐舒展排版 + 逐词卡拉 OK 同步高亮（严禁使用 FittedBox / Transform.scale 压缩字形）。
   Widget _buildAlignedTokenRow({
     required BuildContext context,
     required int index,
@@ -365,12 +386,8 @@ class _LyricsViewState extends State<LyricsView> {
     required bool isActive,
   }) {
     final posMs = widget.engineState.position.inMilliseconds;
-    final totalChars =
-        line.tokens.fold<int>(0, (sum, tok) => sum + tok.surface.length);
-    // 根据句长自适应字号，确保常规长度句子横向整齐排布在同一基线上
-    final baseSurfaceFontSize = isActive
-        ? (totalChars > 24 ? 17.5 : (totalChars > 16 ? 19.0 : 21.0))
-        : (totalChars > 24 ? 15.5 : (totalChars > 16 ? 16.5 : 17.5));
+    // 固定清晰字号（高亮句 25px / 非高亮句 18.5px），自然换行绝不横向挤压字形
+    final baseSurfaceFontSize = isActive ? 25.0 : 18.5;
 
     // 统一计算本行是否需要预留振假名/罗马音槽位，确保所有 Token 基线严格水平对齐
     var lineHasFurigana = false;
@@ -397,8 +414,8 @@ class _LyricsViewState extends State<LyricsView> {
       child: Wrap(
         alignment: WrapAlignment.center,
         runAlignment: WrapAlignment.center,
-        spacing: 3,
-        runSpacing: 8,
+        spacing: 8,
+        runSpacing: 12,
         crossAxisAlignment: WrapCrossAlignment.center,
         children: [
           for (var tIdx = 0; tIdx < line.tokens.length; tIdx++) ...[
@@ -423,7 +440,7 @@ class _LyricsViewState extends State<LyricsView> {
                 child: Text(
                   'V',
                   style: TextStyle(
-                    fontSize: 12,
+                    fontSize: 13,
                     fontWeight: FontWeight.w800,
                     color: Colors.lightGreenAccent,
                   ),
@@ -511,18 +528,18 @@ class _LyricsViewState extends State<LyricsView> {
     }
 
     final primary = Theme.of(context).colorScheme.primary;
-    final sungColor = Color.lerp(primary, Colors.cyanAccent, 0.25) ?? primary;
+    final sungColor = Color.lerp(primary, Colors.cyanAccent, 0.35) ?? primary;
     final unsungSurfaceColor = isActiveLine
-        ? Colors.white.withValues(alpha: 0.9)
-        : Colors.white.withValues(alpha: 0.72);
+        ? Colors.white
+        : Colors.white.withValues(alpha: 0.80);
     final furiganaColor = token.isAteji
         ? Colors.pinkAccent
         : (karaokeProgress > 0.0
-            ? sungColor.withValues(alpha: 0.95)
-            : (isActiveLine ? Colors.white70 : Colors.white54));
+            ? sungColor.withValues(alpha: 0.96)
+            : (isActiveLine ? Colors.white.withValues(alpha: 0.82) : Colors.white60));
     final romajiColor = karaokeProgress > 0.0
-        ? sungColor.withValues(alpha: 0.88)
-        : (isActiveLine ? Colors.white60 : Colors.white38);
+        ? sungColor.withValues(alpha: 0.90)
+        : (isActiveLine ? Colors.white70 : Colors.white54);
 
     return Material(
       color: Colors.transparent,
@@ -530,7 +547,7 @@ class _LyricsViewState extends State<LyricsView> {
         borderRadius: BorderRadius.circular(8),
         onTap: () => widget.onTokenTap(lineIndex, token),
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 3),
           decoration: BoxDecoration(
             color: isCurrentlySinging
                 ? primary.withValues(alpha: 0.18)
@@ -543,9 +560,9 @@ class _LyricsViewState extends State<LyricsView> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.center,
             children: [
-              if (reserveFuriganaSlot)
+              if (reserveFuriganaSlot) ...[
                 SizedBox(
-                  height: 15,
+                  height: 17,
                   child: showFuriganaText
                       ? Row(
                           mainAxisSize: MainAxisSize.min,
@@ -553,21 +570,31 @@ class _LyricsViewState extends State<LyricsView> {
                             Text(
                               reading,
                               style: TextStyle(
-                                fontSize: 10.5,
-                                height: 1.2,
+                                fontFamily: 'NotoSansJP',
+                                fontFamilyFallback: _jpFontFallback,
+                                fontSize: 12,
+                                height: 1.25,
                                 color: furiganaColor,
                                 fontWeight: token.isAteji || isCurrentlySinging
-                                    ? FontWeight.w700
+                                    ? FontWeight.w600
                                     : FontWeight.w500,
+                                fontVariations: [
+                                  FontVariation(
+                                    'wght',
+                                    token.isAteji || isCurrentlySinging
+                                        ? 600
+                                        : 500,
+                                  ),
+                                ],
                               ),
                             ),
                             if (token.isAteji)
                               const Padding(
-                                padding: EdgeInsets.only(left: 1.5),
+                                padding: EdgeInsets.only(left: 2),
                                 child: Text(
                                   '★',
                                   style: TextStyle(
-                                    fontSize: 9,
+                                    fontSize: 9.5,
                                     color: Colors.pinkAccent,
                                   ),
                                 ),
@@ -576,35 +603,54 @@ class _LyricsViewState extends State<LyricsView> {
                         )
                       : null,
                 ),
+                const SizedBox(height: 3.5),
+              ],
               if (widget.layerConfig.showOriginal)
                 _buildKaraokeText(
                   text: token.surface,
                   baseStyle: TextStyle(
+                    fontFamily: 'NotoSansJP',
+                    fontFamilyFallback: _jpFontFallback,
                     fontSize: surfaceFontSize,
                     height: 1.25,
-                    fontWeight: isActiveLine ? FontWeight.w700 : FontWeight.w500,
+                    letterSpacing: isActiveLine ? 1.1 : 0.8,
+                    fontWeight: isActiveLine ? FontWeight.w600 : FontWeight.w500,
+                    fontVariations: [
+                      FontVariation('wght', isActiveLine ? 600 : 500),
+                    ],
                   ),
                   sungColor: sungColor,
                   unsungColor: unsungSurfaceColor,
                   progress: karaokeProgress,
                 ),
-              if (reserveRomajiSlot)
+              if (reserveRomajiSlot) ...[
+                const SizedBox(height: 2.5),
                 SizedBox(
-                  height: 14,
+                  height: 17,
                   child: showRomajiText
                       ? Text(
                           romaji,
                           style: TextStyle(
-                            fontSize: 10,
-                            height: 1.2,
+                            fontFamily: 'NotoSansJP',
+                            fontFamilyFallback: _jpFontFallback,
+                            fontSize: 13,
+                            height: 1.25,
+                            letterSpacing: 0.4,
                             color: romajiColor,
                             fontWeight: isCurrentlySinging
                                 ? FontWeight.w600
                                 : FontWeight.w400,
+                            fontVariations: [
+                              FontVariation(
+                                'wght',
+                                isCurrentlySinging ? 600 : 400,
+                              ),
+                            ],
                           ),
                         )
                       : null,
                 ),
+              ],
             ],
           ),
         ),

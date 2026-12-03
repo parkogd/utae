@@ -225,7 +225,7 @@ class MixerPanel extends StatelessWidget {
             ),
             const SizedBox(height: 14),
 
-            // 4. 升降调（±6 半音）
+            // 4. 升降调（±6 半音）与保真状态提示
             Row(
               children: [
                 const Text(
@@ -236,6 +236,10 @@ class MixerPanel extends StatelessWidget {
                     color: Colors.white70,
                   ),
                 ),
+                if (st.pitchSemitones != 0 || (st.speed - 1.0).abs() >= 0.01) ...[
+                  const SizedBox(width: 6),
+                  _fidelityBadge(st.isFormantPreservedActive),
+                ],
                 const Spacer(),
                 IconButton(
                   tooltip: '降半音',
@@ -281,6 +285,23 @@ class MixerPanel extends StatelessWidget {
                   ),
               ],
             ),
+            if (st.isDualTrack &&
+                (!st.isFormantPreservedActive && st.pitchSemitones != 0 ||
+                    st.pitchInstrumentalOnly))
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                title: const Text(
+                  '仅升降伴奏',
+                  style: TextStyle(fontSize: 12.5, color: Colors.white70),
+                ),
+                subtitle: const Text(
+                  '基础变调下仅调伴奏轨，方便 KTV 练唱避开人声变色',
+                  style: TextStyle(fontSize: 11, color: Colors.white38),
+                ),
+                value: st.pitchInstrumentalOnly,
+                onChanged: engine.setPitchInstrumentalOnly,
+              ),
             const SizedBox(height: 12),
             const Divider(height: 1),
             const SizedBox(height: 12),
@@ -365,6 +386,27 @@ class MixerPanel extends StatelessWidget {
           ],
         );
       },
+    );
+  }
+
+  Widget _fidelityBadge(bool isPreserved) {
+    final color = isPreserved ? Colors.greenAccent : Colors.amber;
+    final label = isPreserved ? '原声保真' : '基础变调';
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.16),
+        borderRadius: BorderRadius.circular(5),
+        border: Border.all(color: color.withValues(alpha: 0.45), width: 0.8),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          fontSize: 10,
+          fontWeight: FontWeight.w700,
+          color: color,
+        ),
+      ),
     );
   }
 

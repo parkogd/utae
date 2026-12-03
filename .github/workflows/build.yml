@@ -24,6 +24,14 @@ jobs:
           channel: 'stable'
           cache: true
 
+      - name: Download Noto Sans JP variable font
+        run: |
+          mkdir -p assets/fonts
+          curl -fSL --retry 3 --retry-delay 2 \
+            "https://raw.githubusercontent.com/google/fonts/main/ofl/notosansjp/NotoSansJP%5Bwght%5D.ttf" \
+            -o assets/fonts/NotoSansJP.ttf
+          ls -lh assets/fonts/NotoSansJP.ttf
+
       - name: Install Dart/Flutter dependencies
         run: flutter pub get
 
@@ -47,6 +55,16 @@ jobs:
           channel: 'stable'
           cache: true
 
+      - name: Download Noto Sans JP variable font
+        working-directory: app
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "assets/fonts" | Out-Null
+          Invoke-WebRequest `
+            -Uri "https://raw.githubusercontent.com/google/fonts/main/ofl/notosansjp/NotoSansJP%5Bwght%5D.ttf" `
+            -OutFile "assets/fonts/NotoSansJP.ttf"
+          Get-Item "assets/fonts/NotoSansJP.ttf" | Select-Object Name, Length
+
       - name: Generate Windows platform scaffold & apply Utae overrides
         working-directory: app
         shell: pwsh
@@ -64,6 +82,67 @@ jobs:
         working-directory: app
         shell: pwsh
         run: flutter build windows --release
+
+      - name: Replace libmpv-2.dll with full Rubber Band R3 build (zhongfly/mpv-winbuild)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $releaseDir = Join-Path $PWD "app/build/windows/x64/runner/Release"
+          $targetDll = Join-Path $releaseDir "libmpv-2.dll"
+          if (Test-Path $targetDll) {
+            $oldSize = (Get-Item $targetDll).Length
+            Write-Host "Original libmpv-2.dll size: $oldSize bytes ($([math]::Round($oldSize / 1MB, 2)) MB)"
+          }
+
+          $headers = @{ "User-Agent" = "Utae-CI" }
+          if ($env:GH_TOKEN) {
+            $headers["Authorization"] = "Bearer $($env:GH_TOKEN)"
+          }
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/zhongfly/mpv-winbuild/releases/latest" -Headers $headers
+          $asset = $release.assets | Where-Object {
+            $_.name -like "mpv-dev-x86_64-*.7z" -and
+            $_.name -notmatch "lgpl" -and
+            $_.name -notmatch "v3"
+          } | Select-Object -First 1
+
+          if (-not $asset) {
+            $names = ($release.assets | ForEach-Object { $_.name }) -join ", "
+            throw "No matching full mpv-dev-x86_64-*.7z (non-lgpl, non-v3) asset found in release $($release.tag_name). Available: $names"
+          }
+
+          Write-Host "Selected mpv-winbuild asset: $($asset.name) ($($asset.browser_download_url))"
+          $tmpDir = Join-Path $env:RUNNER_TEMP "mpv_full"
+          if (Test-Path $tmpDir) { Remove-Item $tmpDir -Recurse -Force }
+          New-Item -ItemType Directory -Path $tmpDir | Out-Null
+          $archivePath = Join-Path $tmpDir $asset.name
+          $extractDir = Join-Path $tmpDir "extracted"
+
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archivePath -Headers $headers
+          & 7z x $archivePath "-o$extractDir" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            throw "7z extraction failed with exit code $LASTEXITCODE"
+          }
+
+          $newDll = Get-ChildItem -Path $extractDir -Recurse -File -Filter "libmpv-2.dll" | Select-Object -First 1
+          if (-not $newDll) {
+            throw "libmpv-2.dll not found inside $($asset.name)"
+          }
+
+          # 覆盖 libmpv-2.dll，并同步检查同级可能存在的额外运行时 DLL 依赖
+          Copy-Item -Path $newDll.FullName -Destination $targetDll -Force
+          $siblingDlls = Get-ChildItem -Path $newDll.DirectoryName -File -Filter "*.dll" | Where-Object { $_.Name -ne "libmpv-2.dll" }
+          foreach ($dep in $siblingDlls) {
+            Write-Host "Copying sibling runtime DLL: $($dep.Name)"
+            Copy-Item -Path $dep.FullName -Destination (Join-Path $releaseDir $dep.Name) -Force
+          }
+
+          $newSize = (Get-Item $targetDll).Length
+          Write-Host "Replaced libmpv-2.dll size: $newSize bytes ($([math]::Round($newSize / 1MB, 2)) MB)"
+          if ($newSize -lt 10MB) {
+            throw "Replaced libmpv-2.dll looks unexpectedly small ($newSize bytes)"
+          }
 
       - name: Assemble Utae-Windows-Portable.zip
         shell: pwsh
@@ -120,6 +199,15 @@ jobs:
         with:
           channel: 'stable'
           cache: true
+
+      - name: Download Noto Sans JP variable font
+        working-directory: app
+        run: |
+          mkdir -p assets/fonts
+          curl -fSL --retry 3 --retry-delay 2 \
+            "https://raw.githubusercontent.com/google/fonts/main/ofl/notosansjp/NotoSansJP%5Bwght%5D.ttf" \
+            -o assets/fonts/NotoSansJP.ttf
+          ls -lh assets/fonts/NotoSansJP.ttf
 
       - name: Generate Android platform scaffold & apply Utae overrides
         working-directory: app

@@ -12,6 +12,8 @@ class _MockTrackDriver implements AudioTrackDriver {
   double lastRate = 1.0;
   double lastPitch = 1.0;
   bool lastPreserveFormant = false;
+  bool simulateRubberbandSupported = true;
+  bool _rubberbandActive = false;
   int setRateCallCount = 0;
   int setTimePitchCallCount = 0;
   int pauseCount = 0;
@@ -101,6 +103,9 @@ class _MockTrackDriver implements AudioTrackDriver {
   }
 
   @override
+  bool get isRubberbandActive => _rubberbandActive;
+
+  @override
   Future<void> setTimePitch({
     required double speed,
     required int pitchSemitones,
@@ -110,6 +115,9 @@ class _MockTrackDriver implements AudioTrackDriver {
     lastRate = speed;
     lastPitch = AudioEngine.semitonesToPitchFactor(pitchSemitones);
     lastPreserveFormant = preserveFormant;
+    final isPassthrough =
+        (speed - 1.0).abs() < 0.001 && pitchSemitones == 0;
+    _rubberbandActive = !isPassthrough && simulateRubberbandSupported;
   }
 
   @override
@@ -252,9 +260,28 @@ void main() {
       expect(
         MediaKitTrackDriver.buildRubberbandFilter(
           AudioEngine.semitonesToPitchFactor(-2),
+          preserveFormant: true,
+          useFinerEngine: true,
         ),
-        contains('formant=preserved'),
+        allOf(contains('formant=preserved'), contains('engine=finer')),
       );
+      expect(
+        MediaKitTrackDriver.buildRubberbandFilter(
+          AudioEngine.semitonesToPitchFactor(-2),
+          preserveFormant: false,
+          useFinerEngine: true,
+        ),
+        allOf(contains('formant=shifted'), contains('engine=finer')),
+      );
+      expect(
+        MediaKitTrackDriver.buildRubberbandFilter(
+          AudioEngine.semitonesToPitchFactor(-2),
+          preserveFormant: true,
+          useFinerEngine: false,
+        ),
+        isNot(contains('engine=finer')),
+      );
+      expect(engine.isFormantPreservedActive, isTrue);
 
       await engine.play();
       final baseVocalsSeek = vocals.seekCount;
@@ -323,6 +350,39 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 260));
       expect(vocals.setTimePitchCallCount, callsBeforeDrag + 1);
       expect(vocals.lastRate, closeTo(0.75, 0.001));
+    });
+
+    test('基础变调回退时暴露 isFormantPreservedActive=false，且「仅升降伴奏」开关保持人声原调', () async {
+      vocals.simulateRubberbandSupported = false;
+      inst.simulateRubberbandSupported = false;
+
+      await engine.loadSong(
+        audioMode: 'dual',
+        vocalsPath: '/tmp/v.opus',
+        instrumentalPath: '/tmp/i.opus',
+        originalPath: null,
+        initialSpeed: 1.0,
+        initialPitchSemitones: -3,
+      );
+
+      expect(engine.isFormantPreservedActive, isFalse);
+      expect(
+        vocals.lastPitch,
+        closeTo(AudioEngine.semitonesToPitchFactor(-3), 0.0001),
+      );
+      expect(
+        inst.lastPitch,
+        closeTo(AudioEngine.semitonesToPitchFactor(-3), 0.0001),
+      );
+
+      // 开启「仅升降伴奏」：伴奏轨保持 -3 半音，人声轨回归原调 0 半音（1.0）
+      await engine.setPitchInstrumentalOnly(true);
+      expect(engine.state.pitchInstrumentalOnly, isTrue);
+      expect(
+        inst.lastPitch,
+        closeTo(AudioEngine.semitonesToPitchFactor(-3), 0.0001),
+      );
+      expect(vocals.lastPitch, closeTo(1.0, 0.0001));
     });
   });
 }

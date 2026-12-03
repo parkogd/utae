@@ -4,6 +4,13 @@ import 'package:media_kit/media_kit.dart';
 import 'services/storage.dart';
 import 'ui/library_page.dart';
 
+const List<String> kUtaeFontFallback = [
+  'Yu Gothic UI',
+  'Meiryo',
+  'Microsoft YaHei UI',
+  'Noto Sans CJK SC',
+];
+
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   MediaKit.ensureInitialized();
@@ -20,13 +27,18 @@ class UtaeApp extends StatelessWidget {
       brightness: Brightness.dark,
     );
 
+    final baseTheme = ThemeData(
+      useMaterial3: true,
+      colorScheme: colorScheme,
+      fontFamily: 'NotoSansJP',
+      fontFamilyFallback: kUtaeFontFallback,
+      scaffoldBackgroundColor: const Color(0xFF0F1117),
+    );
+
     return MaterialApp(
       title: 'Utae（歌え）',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        useMaterial3: true,
-        colorScheme: colorScheme,
-        scaffoldBackgroundColor: const Color(0xFF0F1117),
+      theme: baseTheme.copyWith(
         cardTheme: CardThemeData(
           color: const Color(0xFF171A23),
           elevation: 0,
