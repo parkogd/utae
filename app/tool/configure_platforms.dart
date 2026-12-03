@@ -40,7 +40,7 @@ void _configureAndroid(Directory root) {
     }
   }
 
-  // 3. 兼容 Kotlin DSL (build.gradle.kts) 与 Groovy (build.gradle)
+  // 3. 补丁 :app 模块（兼容 Kotlin DSL 与 Groovy）
   final ktsFile = File('${root.path}/android/app/build.gradle.kts');
   final groovyFile = File('${root.path}/android/app/build.gradle');
   if (ktsFile.existsSync()) {
@@ -48,10 +48,25 @@ void _configureAndroid(Directory root) {
   } else if (groovyFile.existsSync()) {
     _patchGradleGroovy(groovyFile);
   }
+
+  // 4. 补丁根 android/build.gradle(.kts)，强制所有第三方 Android Library 插件统一 compileSdk 36
+  final rootKts = File('${root.path}/android/build.gradle.kts');
+  final rootGroovy = File('${root.path}/android/build.gradle');
+  if (rootKts.existsSync()) {
+    _patchRootGradleKts(rootKts);
+  } else if (rootGroovy.existsSync()) {
+    _patchRootGradleGroovy(rootGroovy);
+  }
 }
 
 void _patchGradleKts(File file) {
   var content = file.readAsStringSync();
+
+  // 确保 :app compileSdk 至少为 36（满足新版 flutter_plugin_android_lifecycle 要求）
+  content = content.replaceFirst(
+    RegExp(r'compileSdk\s*=\s*flutter\.compileSdkVersion'),
+    'compileSdk = maxOf(flutter.compileSdkVersion, 36)',
+  );
 
   // 确保 minSdk 至少为 21（media_kit + file_picker 要求）
   content = content.replaceFirst(
@@ -86,6 +101,11 @@ void _patchGradleGroovy(File file) {
   var content = file.readAsStringSync();
 
   content = content.replaceFirst(
+    RegExp(r'compileSdk\s*=?\s*flutter\.compileSdkVersion'),
+    'compileSdk = Math.max(flutter.compileSdkVersion, 36)',
+  );
+
+  content = content.replaceFirst(
     RegExp(r'minSdk\s*=?\s*flutter\.minSdkVersion'),
     'minSdk = Math.max(flutter.minSdkVersion, 21)',
   );
@@ -107,6 +127,78 @@ void _patchGradleGroovy(File file) {
 
   file.writeAsStringSync(content);
   print('[configure_platforms] Patched android/app/build.gradle');
+}
+
+void _patchRootGradleKts(File file) {
+  const marker = '// Utae: force Android library plugins compileSdk 36';
+  var content = file.readAsStringSync();
+  if (content.contains(marker)) return;
+
+  // 必须插在 `subprojects { project.evaluationDependsOn(":app") }` 之前，
+  // 否则 afterEvaluate 会在已评估子项目上触发 `Cannot run Project.afterEvaluate` 错误。
+  const snippet = '''
+$marker
+subprojects {
+    afterEvaluate {
+        plugins.withId("com.android.library") {
+            extensions.findByType(com.android.build.gradle.BaseExtension::class.java)?.compileSdkVersion(36)
+        }
+    }
+}
+
+''';
+
+  final evalDependsPattern = RegExp(
+    r'subprojects\s*\{\s*project\.evaluationDependsOn\(":app"\)\s*\}',
+    multiLine: true,
+  );
+  if (evalDependsPattern.hasMatch(content)) {
+    content = content.replaceFirstMapped(
+      evalDependsPattern,
+      (m) => '$snippet${m.group(0)}',
+    );
+  } else {
+    content = '$content\n$snippet';
+  }
+
+  file.writeAsStringSync(content);
+  print('[configure_platforms] Patched android/build.gradle.kts (subprojects compileSdk=36)');
+}
+
+void _patchRootGradleGroovy(File file) {
+  const marker = '// Utae: force Android library plugins compileSdk 36';
+  var content = file.readAsStringSync();
+  if (content.contains(marker)) return;
+
+  const snippet = '''
+$marker
+subprojects {
+    afterEvaluate { project ->
+        project.plugins.withId('com.android.library') {
+            if (project.hasProperty('android')) {
+                project.android.compileSdkVersion 36
+            }
+        }
+    }
+}
+
+''';
+
+  final evalDependsPattern = RegExp(
+    r'''subprojects\s*\{\s*project\.evaluationDependsOn\(['"]:app['"]\)\s*\}''',
+    multiLine: true,
+  );
+  if (evalDependsPattern.hasMatch(content)) {
+    content = content.replaceFirstMapped(
+      evalDependsPattern,
+      (m) => '$snippet${m.group(0)}',
+    );
+  } else {
+    content = '$content\n$snippet';
+  }
+
+  file.writeAsStringSync(content);
+  print('[configure_platforms] Patched android/build.gradle (subprojects compileSdk=36)');
 }
 
 void _configureWindows(Directory root) {
