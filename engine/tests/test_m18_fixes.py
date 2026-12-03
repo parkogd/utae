@@ -1,0 +1,832 @@
+﻿"""M1.8 复核修复项专项测试：stdout 纯净、DEEPSEEK_* 隔离、TTS 回写、升级词条 TTS 不串台等。"""
+
+from __future__ import annotations
+
+import io
+import json
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import numpy as np
+import pytest
+
+import main as main_module
+from core import audio_utils
+from core.config import load_engine_config
+from core.llm_analyzer import (
+    _analyze_chunk,
+    _is_response_format_unsupported_error,
+    strip_think_and_fences,
+)
+from core.models import (
+    DemucsConfig,
+    DeepSeekConfig,
+    EngineConfig,
+    LineItem,
+    TTSConfig,
+    TokenItem,
+    VocabItem,
+    SongData,
+    SongMeta,
+)
+from core.packager import package_song
+from core.progress import ProgressReporter
+from core.separator import LocalONNXDirectMLSeparator
+from core.tts_generator import (
+    LocalONNXTTSBackend,
+    generate_tts_assets,
+    sync_tts_file_fields,
+)
+from core.upgrader import collect_reusable_tts, upgrade_song_analysis
+
+ENGINE_DIR = Path(__file__).resolve().parents[1]
+
+
+# ---------------------------------------------------------------------------
+# 1. stdout 绝对纯净
+# ---------------------------------------------------------------------------
+
+
+def test_main_redirects_third_party_prints_to_stderr(tmp_path, monkeypatch, capsys) -> None:
+    """工具模式下第三方库的 print() 只能出现在 stderr，stdout 必须是纯 JSON。"""
+
+    def _noisy_clean(data_dir):
+        print("THIRD-PARTY-NOISE: downloading something...")
+        return {"models_dir": str(data_dir), "freed_bytes": 0}
+
+    monkeypatch.setattr(main_module, "clean_model_cache", _noisy_clean)
+    rc = main_module.main(["--clean-models", "--data-dir", str(tmp_path / "d")])
+    captured = capsys.readouterr()
+
+    assert rc == 0
+    assert "THIRD-PARTY-NOISE" not in captured.out
+    assert "THIRD-PARTY-NOISE" in captured.err
+    assert json.loads(captured.out)["freed_bytes"] == 0
+    # main() 返回后 sys.stdout 必须恢复
+    assert sys.stdout is not sys.stderr
+
+
+def test_static_ffmpeg_download_logs_go_to_stderr(monkeypatch, capsys) -> None:
+    """static_ffmpeg.add_paths() 首次下载时的 print / stdout.write 不得污染 stdout。"""
+    state = {"added": False}
+
+    def _fake_add_paths():
+        print("Downloading https://example/ffmpeg.zip -> C:/x")
+        sys.stdout.write("Download completed.\n")
+        state["added"] = True
+
+    monkeypatch.setitem(sys.modules, "static_ffmpeg", SimpleNamespace(add_paths=_fake_add_paths))
+
+    def _fake_which(name, *a, **k):
+        if not state["added"]:
+            return None
+        return f"C:/fake/{name}.exe"
+
+    monkeypatch.setattr(audio_utils.shutil, "which", _fake_which)
+    monkeypatch.setattr(audio_utils, "_CACHED_FFMPEG", None)
+
+    ff, fp = audio_utils.resolve_ffmpeg_binaries("")
+    captured = capsys.readouterr()
+    assert ff.endswith("ffmpeg.exe") and fp.endswith("ffprobe.exe")
+    assert captured.out == ""
+    assert "Downloading" in captured.err
+    audio_utils._CACHED_FFMPEG = None
+
+
+def test_cli_native_fd_noise_is_redirected_to_stderr(tmp_path) -> None:
+    """真实 CLI（argv=None 启用 OS 级 fd 隔离）：C 层直接写 fd 1 的杂讯只能落到 stderr。"""
+    code = (
+        "import os, sys;"
+        "sys.path.insert(0, '.');"
+        "import main;"
+        "orig = main.clean_model_cache;"
+        "main.clean_model_cache = lambda d: (os.write(1, b'NATIVE-NOISE\\n'), orig(d))[1];"
+        "sys.argv = ['main.py', '--clean-models', '--data-dir', sys.argv[1]];"
+        "sys.exit(main.main())"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path / "d")],
+        cwd=ENGINE_DIR,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=120,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "NATIVE-NOISE" not in proc.stdout
+    assert "NATIVE-NOISE" in proc.stderr
+    assert "existed" in json.loads(proc.stdout)
+
+# ---------------------------------------------------------------------------
+# 2. 统一失败事件与升级完成事件
+# ---------------------------------------------------------------------------
+
+
+def test_tool_commands_emit_jsonl_failed_event(tmp_path, capsys) -> None:
+    rc = main_module.main(["--export", "no_such_song", "--data-dir", str(tmp_path / "d")])
+    out_lines = [ln for ln in capsys.readouterr().out.splitlines() if ln.strip()]
+    assert rc == 1
+    event = json.loads(out_lines[-1])
+    assert event["stage"] == "failed" and event["progress"] == 1.0 and event["error"]
+
+    rc = main_module.main(["--upgrade-analysis", "ghost", "--data-dir", str(tmp_path / "d")])
+    event = json.loads([ln for ln in capsys.readouterr().out.splitlines() if ln.strip()][-1])
+    assert rc == 1 and event["stage"] == "failed"
+
+    rc = main_module.main(["--import-utae", str(tmp_path / "nope.utae"), "--data-dir", str(tmp_path / "d")])
+    event = json.loads([ln for ln in capsys.readouterr().out.splitlines() if ln.strip()][-1])
+    assert rc == 1 and event["stage"] == "failed"
+
+    rc = main_module.main(["--jobs", str(tmp_path / "missing_jobs.json"), "--data-dir", str(tmp_path / "d")])
+    event = json.loads([ln for ln in capsys.readouterr().out.splitlines() if ln.strip()][-1])
+    assert rc == 1 and event["stage"] == "failed" and event["job_id"] == "jobs"
+
+
+def test_clean_models_error_emits_jsonl_failed_event(tmp_path, monkeypatch, capsys) -> None:
+    def _boom(_d):
+        raise PermissionError("disk locked")
+
+    monkeypatch.setattr(main_module, "clean_model_cache", _boom)
+    rc = main_module.main(["--clean-models", "--data-dir", str(tmp_path / "d")])
+    event = json.loads([ln for ln in capsys.readouterr().out.splitlines() if ln.strip()][-1])
+    assert rc == 1 and event["stage"] == "failed" and event["job_id"] == "clean_models"
+
+
+# ---------------------------------------------------------------------------
+# 3. DEEPSEEK_* 环境变量隔离
+# ---------------------------------------------------------------------------
+
+_LLM_ENV = [
+    "UTAE_LLM_PROVIDER",
+    "UTAE_LLM_API_KEY",
+    "UTAE_LLM_BASE_URL",
+    "UTAE_LLM_MODEL",
+    "UTAE_LLM_MAX_TOKENS",
+    "DEEPSEEK_API_KEY",
+    "DEEPSEEK_BASE_URL",
+    "DEEPSEEK_MODEL",
+]
+
+
+def _clean_env(monkeypatch) -> None:
+    for k in _LLM_ENV:
+        monkeypatch.delenv(k, raising=False)
+
+
+def test_deepseek_env_never_leaks_to_other_providers(tmp_path, monkeypatch) -> None:
+    _clean_env(monkeypatch)
+    monkeypatch.setenv("UTAE_LLM_PROVIDER", "glm")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-deepseek-SECRET")
+    monkeypatch.setenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
+    monkeypatch.setenv("DEEPSEEK_MODEL", "deepseek-reasoner")
+
+    cfg = load_engine_config(data_dir=tmp_path, env_file=tmp_path / "none.env")
+    assert cfg.deepseek.provider == "glm"
+    assert cfg.deepseek.api_key == ""  # DeepSeek Key 严禁发往 GLM
+    assert "bigmodel.cn" in cfg.deepseek.base_url
+    assert cfg.deepseek.model == "glm-4-flash"
+
+    # 通用 UTAE_LLM_* 对任何厂商生效
+    monkeypatch.setenv("UTAE_LLM_API_KEY", "glm-key-1")
+    cfg2 = load_engine_config(data_dir=tmp_path, env_file=tmp_path / "none.env")
+    assert cfg2.deepseek.api_key == "glm-key-1"
+
+
+def test_deepseek_env_still_works_for_deepseek_provider(tmp_path, monkeypatch) -> None:
+    _clean_env(monkeypatch)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-ds-1")
+    monkeypatch.setenv("DEEPSEEK_MODEL", "deepseek-reasoner")
+    cfg = load_engine_config(data_dir=tmp_path, env_file=tmp_path / "none.env")
+    assert cfg.deepseek.provider == "deepseek"
+    assert cfg.deepseek.api_key == "sk-ds-1"
+    assert cfg.deepseek.model == "deepseek-reasoner"
+
+
+def test_deepseek_env_ignored_when_config_json_selects_glm(tmp_path, monkeypatch) -> None:
+    _clean_env(monkeypatch)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-ds-LEAK")
+    (tmp_path / "config.json").write_text(
+        json.dumps({"deepseek": {"provider": "glm", "api_key": ""}}), encoding="utf-8"
+    )
+    cfg = load_engine_config(data_dir=tmp_path, env_file=tmp_path / "none.env")
+    assert cfg.deepseek.provider == "glm"
+    assert cfg.deepseek.api_key == ""
+
+
+def test_unknown_llm_provider_raises_clear_error(tmp_path, monkeypatch) -> None:
+    _clean_env(monkeypatch)
+    monkeypatch.setenv("UTAE_LLM_PROVIDER", "zhipu")
+    with pytest.raises(ValueError, match="UTAE_LLM_PROVIDER"):
+        load_engine_config(data_dir=tmp_path, env_file=tmp_path / "none.env")
+
+
+def test_per_provider_max_tokens_and_override(tmp_path, monkeypatch) -> None:
+    _clean_env(monkeypatch)
+    assert DeepSeekConfig(provider="glm").effective_max_tokens == 4095
+    assert DeepSeekConfig(provider="kimi").effective_max_tokens < 8192
+    assert DeepSeekConfig(provider="deepseek").effective_max_tokens == 8192
+    assert DeepSeekConfig(provider="glm", max_tokens=2000).effective_max_tokens == 2000
+
+    monkeypatch.setenv("UTAE_LLM_MAX_TOKENS", "1234")
+    cfg = load_engine_config(data_dir=tmp_path, env_file=tmp_path / "none.env")
+    assert cfg.deepseek.effective_max_tokens == 1234
+
+
+# ---------------------------------------------------------------------------
+# 4. response_format 降级判定 / 重试计数 / strip_think
+# ---------------------------------------------------------------------------
+
+
+class _HTTPErr(Exception):
+    def __init__(self, status_code: int, msg: str) -> None:
+        super().__init__(msg)
+        self.status_code = status_code
+
+
+def test_response_format_downgrade_is_strict() -> None:
+    assert _is_response_format_unsupported_error(_HTTPErr(400, "response_format is not supported"))
+    assert _is_response_format_unsupported_error(_HTTPErr(400, "'json_object' unavailable"))
+    # 非 400、或 400 但与 response_format 无关，一律不降级
+    assert not _is_response_format_unsupported_error(_HTTPErr(401, "response_format"))
+    assert not _is_response_format_unsupported_error(_HTTPErr(400, "max_tokens must be <= 4095"))
+    assert not _is_response_format_unsupported_error(_HTTPErr(400, "model not supported"))
+    assert not _is_response_format_unsupported_error(ValueError("Expecting value"))
+
+
+@pytest.mark.asyncio
+async def test_downgrade_retry_does_not_consume_retry_budget() -> None:
+    """max_retries=1 时：json 模式 400 降级后仍应获得 1 次正常请求机会。"""
+    import asyncio
+
+    from core.aligner import AlignedLineDraft
+
+    calls: list[dict] = []
+    ok_payload = json.dumps(
+        {"lines": [{"id": "l_001", "translation_natural": "你好", "tokens": []}], "vocab": {}}
+    )
+
+    class _Completions:
+        async def create(self, **kwargs):
+            calls.append(kwargs)
+            if "response_format" in kwargs:
+                raise _HTTPErr(400, "Unsupported response_format json_object")
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=ok_payload))]
+            )
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=_Completions()))
+    chunk = [AlignedLineDraft(id="l_001", start_ms=0, end_ms=1000, original="こんにちは")]
+    state = {"use_json_mode": True}
+    res = await _analyze_chunk(
+        client,  # type: ignore[arg-type]
+        model="m",
+        max_retries=1,
+        provider_label="T",
+        song_title="t",
+        song_artist="a",
+        chunk=chunk,
+        semaphore=asyncio.Semaphore(1),
+        state=state,
+        max_tokens=4095,
+    )
+    assert res.lines[0].id == "l_001"
+    assert len(calls) == 2 and "response_format" not in calls[1]
+    assert calls[0]["max_tokens"] == 4095
+    assert state["use_json_mode"] is False
+
+
+def test_strip_think_tolerates_trailing_text_and_braces_in_think() -> None:
+    raw = '<think>草稿 {"a": 1}</think>\n```json\n{"lines": [], "vocab": {}}\n```\n以上是结果'
+    assert json.loads(strip_think_and_fences(raw)) == {"lines": [], "vocab": {}}
+    raw2 = '前置说明 {"lines": [{"id": "l_1"}]} 后置说明 {不是json}'
+    assert json.loads(strip_think_and_fences(raw2)) == {"lines": [{"id": "l_1"}]}
+
+
+# ---------------------------------------------------------------------------
+# 5. TTS：缺失回写空串 / 竞态预加载 / 报错信息
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_tts_missing_files_write_back_empty_string(tmp_path: Path) -> None:
+    """local_onnx 缺模型被跳过时，tts_file 必须为 ""，不得指向不存在的文件。"""
+    lines = [LineItem(id="l_001", start_ms=0, end_ms=1, original="夜", tts_file="tts/l_001.opus")]
+    vocab = {"v_001": VocabItem(lemma="夜", reading="よる", tts_file="tts/v_001.opus")}
+    cfg = TTSConfig(provider="local_onnx", enabled=True)
+
+    stats = await generate_tts_assets(lines, vocab, tmp_path / "tts", cfg, data_dir=tmp_path)
+    assert stats["failed"] == 2
+    assert lines[0].tts_file == "" and vocab["v_001"].tts_file == ""
+
+
+@pytest.mark.asyncio
+async def test_tts_partial_failure_only_blanks_missing(tmp_path: Path) -> None:
+    from tests.conftest import write_sine_wav
+
+    wav = write_sine_wav(tmp_path / "v.wav", duration_sec=0.3, sample_rate=22050)
+
+    async def _synth(text, voice, rate, out_path: Path):
+        if text == "BAD":
+            raise RuntimeError("boom")
+        out_path.write_bytes(wav.read_bytes())
+
+    lines = [
+        LineItem(id="l_001", start_ms=0, end_ms=1, original="OK"),
+        LineItem(id="l_002", start_ms=1, end_ms=2, original="BAD"),
+    ]
+    cfg = TTSConfig(provider="edge_tts", enabled=True)
+    await generate_tts_assets(lines, {}, tmp_path / "tts", cfg, synthesize_fn=_synth)
+    assert lines[0].tts_file == "tts/l_001.opus"
+    assert lines[1].tts_file == ""
+
+
+@pytest.mark.asyncio
+async def test_tts_disabled_blanks_stale_references(tmp_path: Path) -> None:
+    lines = [LineItem(id="l_001", start_ms=0, end_ms=1, original="夜", tts_file="tts/l_001.opus")]
+    await generate_tts_assets(lines, {}, tmp_path / "tts", TTSConfig(enabled=False))
+    assert lines[0].tts_file == ""
+
+
+def test_local_onnx_error_message_has_real_path_and_model_hint(tmp_path: Path) -> None:
+    backend = LocalONNXTTSBackend(TTSConfig(provider="local_onnx"), data_dir=tmp_path)
+    sys.modules.setdefault("sherpa_onnx", SimpleNamespace())
+    try:
+        with pytest.raises(FileNotFoundError) as ei:
+            backend._load_model_locked()
+    finally:
+        if isinstance(sys.modules.get("sherpa_onnx"), SimpleNamespace):
+            del sys.modules["sherpa_onnx"]
+    msg = str(ei.value)
+    assert "{data_dir}" not in msg
+    assert str(tmp_path) in msg
+    assert "sherpa-onnx" in msg and "VITS" in msg
+
+
+@pytest.mark.asyncio
+async def test_local_onnx_preloaded_once_before_concurrent_synthesis(tmp_path: Path, monkeypatch) -> None:
+    from tests.conftest import write_sine_wav
+
+    wav = write_sine_wav(tmp_path / "v.wav", duration_sec=0.2, sample_rate=22050)
+    backend = LocalONNXTTSBackend(TTSConfig(provider="local_onnx"), data_dir=tmp_path)
+    events: list[str] = []
+
+    monkeypatch.setattr(backend, "is_available", lambda: True)
+    monkeypatch.setattr(backend, "preload", lambda: events.append("preload"))
+
+    def _sync(text, speed, wav_path):
+        events.append("synth")
+        wav_path.write_bytes(wav.read_bytes())
+
+    monkeypatch.setattr(backend, "_synthesize_sync", _sync)
+    lines = [LineItem(id=f"l_{i:03d}", start_ms=0, end_ms=1, original=f"文{i}") for i in range(4)]
+    await generate_tts_assets(
+        lines, {}, tmp_path / "tts", TTSConfig(provider="local_onnx"), local_onnx_backend=backend, data_dir=tmp_path
+    )
+    assert events[0] == "preload" and events.count("preload") == 1
+    assert events.count("synth") == 4
+
+
+def test_sync_tts_file_fields_helper(tmp_path: Path) -> None:
+    (tmp_path / "l_001.opus").write_bytes(b"x")
+    (tmp_path / "l_002.opus").write_bytes(b"")  # 空文件视为缺失
+    lines = [LineItem(id="l_001", start_ms=0, end_ms=1, original="a"), LineItem(id="l_002", start_ms=0, end_ms=1, original="b")]
+    stats = sync_tts_file_fields(lines, {}, tmp_path)
+    assert stats == {"present": 1, "missing": 1}
+    assert lines[0].tts_file == "tts/l_001.opus" and lines[1].tts_file == ""
+
+
+@pytest.mark.asyncio
+async def test_tts_auto_fallback_works_even_when_first_clip_was_reused(tmp_path: Path) -> None:
+    """升级复用场景下首个音频已存在磁盘时，auto 模式仍必须对后续缺失条目探测网络并回退 local_onnx。"""
+    from tests.conftest import write_sine_wav
+
+    sample_wav = write_sine_wav(tmp_path / "v.wav", duration_sec=0.3, sample_rate=22050)
+    tts_dir = tmp_path / "tts"
+    tts_dir.mkdir(parents=True)
+    # 模拟 v_001.opus 已被复用存在于磁盘，而 l_001.opus 需要新合成
+    (tts_dir / "v_001.opus").write_bytes(b"REUSED-OPUS")
+
+    async def _failing_edge(text: str, voice: str, rate: str, out_path: Path) -> None:
+        raise RuntimeError("offline")
+
+    onnx_rendered: list[str] = []
+
+    def _fake_onnx(text: str, speed: float, wav_path: Path) -> None:
+        onnx_rendered.append(text)
+        wav_path.write_bytes(sample_wav.read_bytes())
+
+    cfg = TTSConfig(provider="auto", enabled=True)
+    onnx_backend = LocalONNXTTSBackend(cfg, onnx_synth_fn=_fake_onnx)
+    lines = [LineItem(id="l_001", start_ms=0, end_ms=1000, original="新しい歌詞")]
+    vocab = {"v_001": VocabItem(lemma="夜", reading="よる")}
+
+    stats = await generate_tts_assets(
+        lines, vocab, tts_dir, cfg, synthesize_fn=_failing_edge, local_onnx_backend=onnx_backend
+    )
+    assert stats == {"total": 2, "succeeded": 2, "failed": 0}
+    assert onnx_rendered == ["新しい歌詞"]
+    assert (tts_dir / "v_001.opus").read_bytes() == b"REUSED-OPUS"
+    assert lines[0].tts_file == "tts/l_001.opus"
+
+
+# ---------------------------------------------------------------------------
+# 6. upgrade-analysis 词条 TTS 不串台
+# ---------------------------------------------------------------------------
+
+
+def test_collect_reusable_tts_maps_by_lemma_reading_and_line_text(tmp_path: Path) -> None:
+    old_tts = tmp_path / "old_tts"
+    old_tts.mkdir()
+    for name in ("l_001", "l_002", "v_001", "v_002"):
+        (old_tts / f"{name}.opus").write_bytes(name.encode())
+
+    old_lines = [
+        LineItem(id="l_001", start_ms=0, end_ms=1, original="沈むように"),
+        LineItem(id="l_002", start_ms=1, end_ms=2, original="溶けてゆく"),
+    ]
+    old_vocab = {
+        "v_001": VocabItem(lemma="沈む", reading="しずむ"),
+        "v_002": VocabItem(lemma="溶ける", reading="とける"),
+    }
+    # 新分析：词条重新编号，且 l_002 原文被修改
+    new_lines = [
+        LineItem(id="l_001", start_ms=0, end_ms=1, original="沈むように"),
+        LineItem(id="l_002", start_ms=1, end_ms=2, original="溶けていく"),
+    ]
+    new_vocab = {
+        "v_001": VocabItem(lemma="溶ける", reading="とける"),  # 原 v_002
+        "v_002": VocabItem(lemma="夜", reading="よる"),  # 全新词条
+        "v_003": VocabItem(lemma="沈む", reading="しずむ"),  # 原 v_001
+    }
+    dest = tmp_path / "dest"
+    stats = collect_reusable_tts(
+        old_tts, old_lines=old_lines, old_vocab=old_vocab, new_lines=new_lines, new_vocab=new_vocab, dest_dir=dest
+    )
+    assert stats == {"lines": 1, "vocab": 2}
+    assert (dest / "l_001.opus").read_bytes() == b"l_001"
+    assert not (dest / "l_002.opus").exists()  # 原文已变，必须重渲染
+    assert (dest / "v_001.opus").read_bytes() == b"v_002"  # 按 (lemma, reading) 映射到新 id
+    assert (dest / "v_003.opus").read_bytes() == b"v_001"
+    assert not (dest / "v_002.opus").exists()  # 全新词条不得复用旧 v_002
+
+
+@pytest.mark.asyncio
+async def test_upgrade_analysis_does_not_mix_vocab_tts(tmp_path: Path) -> None:
+    """集成：旧包 v_001=沈む；升级后 v_001 变成别的词，旧 v_001.opus 不得被带入，且残留文件被清理。"""
+    from tests.conftest import write_sine_wav
+
+    data_dir = tmp_path / "Utae_Data"
+    wav = write_sine_wav(tmp_path / "x.wav", duration_sec=0.3, sample_rate=22050)
+    orig_opus = tmp_path / "original.opus"
+    orig_opus.write_bytes(b"OggS-single")
+    old_tts = tmp_path / "old_tts"
+    old_tts.mkdir()
+    (old_tts / "v_001.opus").write_bytes(b"OLD-SHIZUMU")
+    (old_tts / "v_099.opus").write_bytes(b"STALE-LEFTOVER")
+    (old_tts / "l_001.opus").write_bytes(b"OLD-LINE")
+
+    song = SongData(
+        song_id="song_x",
+        meta=SongMeta(title="t", duration_ms=1000, audio_mode="single", analysis_profile="local_nlp", audio_profile="lite_single"),
+        lines=[LineItem(id="l_001", start_ms=0, end_ms=900, original="沈むように", tts_file="tts/l_001.opus")],
+        vocab={"v_001": VocabItem(lemma="沈む", reading="しずむ", tts_file="tts/v_001.opus")},
+    )
+    package_song(data_dir=data_dir, song_data=song, original_opus=orig_opus, tts_dir=old_tts)
+
+    class _NewAnalyzer:
+        uses_gpu_vram = False
+
+        async def analyze(self, drafts, **kwargs):
+            d = drafts[0]
+            line = LineItem(
+                id=d.id, start_ms=d.start_ms, end_ms=d.end_ms, original=d.original,
+                tokens=[TokenItem(surface="夜", reading="よる", start_ms=0, end_ms=10, vocab_id="v_001")],
+            )
+            return [line], {"v_001": VocabItem(lemma="夜", reading="よる")}
+
+        def unload(self):
+            pass
+
+    synthesized: list[str] = []
+
+    async def _synth(text, voice, rate, out_path: Path):
+        synthesized.append(text)
+        out_path.write_bytes(wav.read_bytes())
+
+    import core.upgrader as upgrader_mod
+
+    real_generate = upgrader_mod.generate_tts_assets
+
+    async def _gen(*args, **kwargs):
+        kwargs["synthesize_fn"] = _synth
+        return await real_generate(*args, **kwargs)
+
+    upgrader_mod.generate_tts_assets = _gen  # type: ignore[assignment]
+    try:
+        cfg = EngineConfig(
+            audio_profile="local_cuda", analysis_profile="cloud_llm", tts=TTSConfig(provider="edge_tts", enabled=True)
+        )
+        out_dir = await upgrade_song_analysis(
+            "song_x", data_dir=data_dir, config=cfg, analyzer=_NewAnalyzer(),
+            reporter=ProgressReporter(stream=io.StringIO()),
+        )
+    finally:
+        upgrader_mod.generate_tts_assets = real_generate  # type: ignore[assignment]
+
+    assert "よる" in synthesized  # 新词条 v_001 被重新渲染
+    assert (out_dir / "tts" / "v_001.opus").read_bytes() != b"OLD-SHIZUMU"
+    assert not (out_dir / "tts" / "v_099.opus").exists()  # 残留无效文件被清理
+    assert (out_dir / "tts" / "l_001.opus").read_bytes() == b"OLD-LINE"  # 原文未变句子音频复用
+    after = SongData.model_validate_json((out_dir / "song_data.json").read_text(encoding="utf-8"))
+    assert after.vocab["v_001"].tts_file == "tts/v_001.opus"
+
+
+@pytest.mark.asyncio
+async def test_upgrade_completed_event_carries_notes_may_be_stale(tmp_path: Path) -> None:
+    data_dir = tmp_path / "Utae_Data"
+    orig = tmp_path / "o.opus"
+    orig.write_bytes(b"OggS")
+    song = SongData(
+        song_id="s1",
+        meta=SongMeta(title="t", duration_ms=1000, audio_mode="single", audio_profile="lite_single", analysis_profile="local_nlp"),
+        lines=[LineItem(id="l_001", start_ms=0, end_ms=900, original="あ")],
+    )
+    package_song(data_dir=data_dir, song_data=song, original_opus=orig)
+
+    class _A:
+        uses_gpu_vram = False
+
+        async def analyze(self, drafts, **kw):
+            d = drafts[0]
+            return [LineItem(id=d.id, start_ms=d.start_ms, end_ms=d.end_ms, original=d.original)], {}
+
+        def unload(self):
+            pass
+
+    buf = io.StringIO()
+    cfg = EngineConfig(analysis_profile="cloud_llm", tts=TTSConfig(enabled=False))
+    await upgrade_song_analysis("s1", data_dir=data_dir, config=cfg, analyzer=_A(), reporter=ProgressReporter(stream=buf))
+    events = [json.loads(ln) for ln in buf.getvalue().splitlines() if ln.strip()]
+    assert events[-1]["stage"] == "completed" and events[-1]["notes_may_be_stale"] is True
+
+
+# ---------------------------------------------------------------------------
+# 7. DirectML：禁止静默回退 / 契约校验 / chunk - vocals
+# ---------------------------------------------------------------------------
+
+
+def _make_dml_sep(tmp_path: Path, session) -> LocalONNXDirectMLSeparator:
+    data_dir = tmp_path / "d"
+    onnx_dir = data_dir / "models" / "onnx"
+    onnx_dir.mkdir(parents=True)
+    (onnx_dir / "htdemucs_mock.onnx").write_bytes(b"x")
+    return LocalONNXDirectMLSeparator(
+        DemucsConfig(), data_dir=data_dir, chunk_samples=44100, session_factory=lambda p, prov: session
+    )
+
+
+def test_directml_rejects_multi_input_models(tmp_path: Path) -> None:
+    session = SimpleNamespace(
+        get_inputs=lambda: [
+            SimpleNamespace(name="mix", shape=[1, 2, 343980]),
+            SimpleNamespace(name="spec", shape=[1, 4, 2048, 336]),
+        ]
+    )
+    sep = _make_dml_sep(tmp_path, session)
+    with pytest.raises(RuntimeError, match="单波形输入"):
+        sep._ensure_loaded()
+    assert sep._session is None
+
+
+def test_directml_fixed_length_model_aligns_chunk_size(tmp_path: Path) -> None:
+    session = SimpleNamespace(get_inputs=lambda: [SimpleNamespace(name="x", shape=[1, 2, 22050])])
+    sep = _make_dml_sep(tmp_path, session)
+    sep._ensure_loaded()
+    assert sep._chunk_samples == 22050
+
+
+def test_directml_rejects_bad_shape(tmp_path: Path) -> None:
+    session = SimpleNamespace(get_inputs=lambda: [SimpleNamespace(name="x", shape=[1, 1, "N"])])
+    sep = _make_dml_sep(tmp_path, session)
+    with pytest.raises(RuntimeError, match="声道"):
+        sep._ensure_loaded()
+
+
+def test_directml_instrumental_is_chunk_minus_vocals_even_for_6_stems(tmp_path: Path) -> None:
+    class _Sess:
+        def get_inputs(self):
+            return [SimpleNamespace(name="input", shape=None)]
+
+        def run(self, _o, feeds):
+            x = feeds["input"]
+            # 6 轨（drums,bass,other,vocals,guitar,piano）：各轨 0.1x，vocals 0.4x
+            out = np.stack([x * 0.1, x * 0.1, x * 0.1, x * 0.4, x * 0.15, x * 0.15], axis=1)
+            return [out.astype(np.float32)]
+
+    sep = _make_dml_sep(tmp_path, _Sess())
+    sep._ensure_loaded()
+    chunk = np.random.default_rng(0).standard_normal((2, 1000)).astype(np.float32)
+    v, i = sep._run_chunk(chunk)
+    np.testing.assert_allclose(v + i, chunk, atol=1e-5)  # 相位对齐且不丢吉他/钢琴
+    np.testing.assert_allclose(v, chunk * 0.4, atol=1e-5)
+
+
+def test_directml_refuses_silent_cpu_fallback(tmp_path: Path, monkeypatch) -> None:
+    """没有 DmlExecutionProvider 时必须明确报错，而不是悄悄用 CPU 并虚报 GPU。"""
+    data_dir = tmp_path / "d"
+    onnx_dir = data_dir / "models" / "onnx"
+    onnx_dir.mkdir(parents=True)
+    (onnx_dir / "demucs.onnx").write_bytes(b"x")
+    fake_ort = SimpleNamespace(get_available_providers=lambda: ["CPUExecutionProvider"])
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+    sep = LocalONNXDirectMLSeparator(DemucsConfig(), data_dir=data_dir)
+    with pytest.raises(RuntimeError, match="DmlExecutionProvider"):
+        sep._ensure_loaded()
+
+
+# ---------------------------------------------------------------------------
+# 8. check-config 真实自检 / Replicate Files API / probe
+# ---------------------------------------------------------------------------
+
+
+def test_check_config_local_cuda_requires_real_cuda(tmp_path: Path, monkeypatch) -> None:
+    from core import probe
+
+    monkeypatch.setattr(probe, "_has_module", lambda name: True)
+    monkeypatch.setattr(probe, "_torch_cuda_status", lambda: (False, "torch 2.5.1+cpu 未检测到可用 CUDA"))
+    monkeypatch.setattr(probe, "_ffmpeg_has_libopus", lambda ff: (True, ""))
+    cfg = EngineConfig(audio_profile="local_cuda", analysis_profile="local_nlp")
+    diag = probe.check_config_and_env(tmp_path, cfg, check_network=False)
+    assert diag["ok"] is False
+    assert any("CUDA" in e for e in diag["errors"])
+
+
+def test_check_config_ffmpeg_without_libopus_is_error(tmp_path: Path, monkeypatch) -> None:
+    from core import probe
+
+    monkeypatch.setattr(probe, "_ffmpeg_has_libopus", lambda ff: (False, "no libopus"))
+    cfg = EngineConfig(audio_profile="lite_single", analysis_profile="local_nlp")
+    diag = probe.check_config_and_env(tmp_path, cfg, check_network=False)
+    assert diag["ok"] is False
+    assert any("libopus" in e for e in diag["errors"])
+
+
+def test_check_config_directml_missing_dml_is_error(tmp_path: Path, monkeypatch) -> None:
+    from core import probe
+
+    monkeypatch.setattr(probe, "_detect_directml", lambda *a, **k: {"ort_directml_installed": False})
+    monkeypatch.setattr(probe, "_ffmpeg_has_libopus", lambda ff: (True, ""))
+    cfg = EngineConfig(audio_profile="local_directml", analysis_profile="local_nlp")
+    diag = probe.check_config_and_env(tmp_path, cfg, check_network=False)
+    assert any("DmlExecutionProvider" in e for e in diag["errors"])
+
+
+def test_check_config_replicate_account_and_deep_llm_probe(tmp_path: Path, monkeypatch) -> None:
+    from core import probe
+
+    monkeypatch.setattr(probe, "_ffmpeg_has_libopus", lambda ff: (True, ""))
+    seen: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen.append(f"{request.method} {request.url.path}")
+        if request.url.path.endswith("/account"):
+            return httpx.Response(401)
+        if request.url.path.endswith("/models"):
+            return httpx.Response(404)
+        if request.url.path.endswith("/chat/completions"):
+            assert json.loads(request.content)["max_tokens"] == 1
+            return httpx.Response(401, json={"error": "bad key"})
+        return httpx.Response(200)
+
+    cfg = EngineConfig(
+        audio_profile="cloud_full",
+        analysis_profile="cloud_llm",
+        deepseek=DeepSeekConfig(provider="glm", api_key="glm-bad"),
+    )
+    cfg.cloud_audio.replicate_api_token = "r8_bad"
+    cfg.cloud_audio.whisper_api_key = "w"
+    with httpx.Client(transport=httpx.MockTransport(_handler)) as client:
+        shallow = probe.check_config_and_env(tmp_path, cfg, http_client=client)
+        assert any(c["name"] == "cloud_separation_auth" and c["status"] == "error" for c in shallow["checks"])
+        assert not any(s.endswith("/chat/completions") for s in seen)  # 非 --deep 不发 chat 探针
+        assert any(c["name"] == "cloud_llm_connectivity" and c["status"] == "warning" for c in shallow["checks"])
+
+        deep = probe.check_config_and_env(tmp_path, cfg, http_client=client, deep=True)
+    assert any(s.endswith("/chat/completions") for s in seen)
+    assert any(c["name"] == "cloud_llm_connectivity" and c["status"] == "error" for c in deep["checks"])
+
+
+def test_probe_directml_not_recommended_without_model_and_notes_contract(tmp_path: Path) -> None:
+    from core import probe
+
+    hw = {
+        "platform": "win32",
+        "disk_free_mb": 100000,
+        "disk_free_gb": 100.0,
+        "ram_total_mb": 16000,
+        "nvidia_gpu": {"detected": False, "vram_mb": 0},
+        "directml": {"ort_directml_installed": True, "separator_model_present": False},
+        "local_llm_service": {"running": False},
+    }
+    rec = probe.build_preset_recommendations(hw)
+    assert rec["recommended_preset_id"] != "directml_cloud"
+    dml = next(p for p in rec["presets"] if p["id"] == "directml_cloud")
+    assert dml["audio_profile"] == "local_cpu"  # local_cpu 100% 稳定兜底
+    assert any("模型" in lim and "local_cpu" in lim for lim in dml["limitations"])
+    pure = next(p for p in rec["presets"] if p["id"] == "pure_local")
+    assert pure["audio_profile"] == "local_cpu"
+    llm_tier = next(t for t in pure["tiers"] if t["tier_id"] == "local_llm")
+    assert any("Ollama" in lim and "零编译" in lim for lim in llm_tier["limitations"])
+
+
+def test_replicate_uses_files_api_not_base64(tmp_path: Path) -> None:
+    from core.models import CloudAudioConfig
+    from core.separator import CloudSeparationBackend
+    from tests.conftest import write_sine_wav
+
+    wav = write_sine_wav(tmp_path / "in.wav", duration_sec=0.5)
+    requests: list[httpx.Request] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        path = request.url.path
+        if path.endswith("/files"):
+            return httpx.Response(201, json={"urls": {"get": "https://api.replicate.com/v1/files/f1"}})
+        if path.endswith("/predictions") and request.method == "POST":
+            body = json.loads(request.content)
+            assert body["input"]["audio"].endswith("/files/f1")
+            assert "base64" not in request.content.decode()
+            return httpx.Response(201, json={"id": "p", "status": "failed", "error": "stop here"})
+        return httpx.Response(404)
+
+    cfg = CloudAudioConfig(replicate_api_token="r8")
+    with httpx.Client(transport=httpx.MockTransport(_handler)) as client:
+        sep = CloudSeparationBackend(cfg, http_client=client, poll_interval=0.01)
+        with pytest.raises(RuntimeError, match="stop here"):
+            sep.separate(wav, tmp_path / "out")
+    assert requests[0].url.path.endswith("/files")
+
+
+# ---------------------------------------------------------------------------
+# 9. HF_HUB_CACHE / strict_serial 异常分支卸载
+# ---------------------------------------------------------------------------
+
+
+def test_model_cache_sets_hf_hub_cache_overriding_user_value(tmp_path: Path, monkeypatch) -> None:
+    import os
+
+    from core.model_cache import configure_model_cache
+
+    monkeypatch.setenv("HF_HUB_CACHE", r"C:\Users\someone\.cache\huggingface\hub")
+    paths = configure_model_cache(tmp_path, create_dirs=False)
+    assert os.environ["HF_HUB_CACHE"] == str(paths.hf_hub_dir)
+    assert os.environ["HF_HOME"] == str(paths.hf_dir)
+
+
+@pytest.mark.asyncio
+async def test_strict_serial_unloads_gpu_backends_when_job_fails(tmp_path: Path) -> None:
+    unloaded: list[str] = []
+
+    class _Sep:
+        uses_gpu_vram = True
+
+        def separate(self, *a, **k):
+            raise RuntimeError("demucs exploded")
+
+        def unload(self):
+            unloaded.append("sep")
+
+    class _Aln:
+        uses_gpu_vram = True
+
+        def transcribe_vocals(self, *a, **k):
+            return []
+
+        def unload(self):
+            unloaded.append("aln")
+
+    wav = tmp_path / "a.wav"
+    from tests.conftest import write_sine_wav
+
+    write_sine_wav(wav, duration_sec=1.0)
+    cfg = EngineConfig(audio_profile="local_cuda", analysis_profile="local_llm", tts=TTSConfig(enabled=False))
+    cfg.local_llm.mode = "gguf"
+
+    orig_sep, orig_aln = main_module._build_separator, main_module._build_aligner
+    main_module._build_separator = lambda *a, **k: _Sep()  # type: ignore[assignment]
+    main_module._build_aligner = lambda *a, **k: _Aln()  # type: ignore[assignment]
+    try:
+        from core.models import JobSpec
+
+        job = JobSpec(job_id="1", audio_path=str(wav), lyrics_text="あいうえお")
+        rc = await main_module.run_batch_jobs(
+            [job], data_dir=tmp_path / "d", config=cfg, reporter=ProgressReporter(stream=io.StringIO())
+        )
+    finally:
+        main_module._build_separator, main_module._build_aligner = orig_sep, orig_aln
+    assert rc == 1
+    # 异常分支即时卸载（早于批处理 finally 的统一卸载）：至少出现两次 sep 卸载
+    assert unloaded.count("sep") >= 2 and unloaded.count("aln") >= 2

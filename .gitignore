@@ -1,0 +1,32 @@
+# === Utae 敏感密钥与用户数据（严禁提交到 GitHub） ===
+config.json
+**/config.json
+.env
+.env.*
+!.env.example
+cookies.txt
+**/cookies.txt
+Utae_Data/
+**/Utae_Data/
+*.utae
+jobs.json
+
+# === Python / uv 虚拟环境与缓存 ===
+.venv/
+engine/.venv/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# === 临时文件与日志 ===
+*.tmp
+*.log
+.DS_Store
+Thumbs.db

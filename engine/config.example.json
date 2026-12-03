@@ -1,0 +1,58 @@
+{
+  "audio_profile": "local_cuda",
+  "analysis_profile": "cloud_llm",
+  "use_cn_mirror": false,
+  "deepseek": {
+    "provider": "deepseek",
+    "api_key": "YOUR_DEEPSEEK_API_KEY_HERE",
+    "base_url": "https://api.deepseek.com",
+    "model": "deepseek-chat"
+  },
+  "local_llm": {
+    "mode": "openai_server",
+    "base_url": "http://127.0.0.1:11434/v1",
+    "api_key": "ollama",
+    "model": "qwen2.5:7b",
+    "gguf_path": "",
+    "n_ctx": 4096,
+    "n_gpu_layers": -1
+  },
+  "local_nlp": {
+    "dict_path": "",
+    "sudachi_mode": "C"
+  },
+  "cloud_audio": {
+    "separation_provider": "replicate",
+    "replicate_api_token": "",
+    "whisper_api_key": "",
+    "whisper_base_url": "https://api.openai.com/v1",
+    "whisper_model": "whisper-1"
+  },
+  "bilibili": {
+    "cookies_file": "",
+    "cookies_from_browser": ""
+  },
+  "whisper": {
+    "model_size": "large-v3-turbo",
+    "compute_type": "int8_float16",
+    "device": "cuda"
+  },
+  "demucs": {
+    "model_name": "htdemucs",
+    "device": "cuda",
+    "onnx_model_path": ""
+  },
+  "tts": {
+    "provider": "auto",
+    "voice": "ja-JP-NanamiNeural",
+    "line_rate": "-15%",
+    "vocab_rate": "+0%",
+    "max_concurrency": 5,
+    "onnx_model_dir": ""
+  },
+  "lyrics": {
+    "allow_whisper_fallback": false,
+    "source_timeout_seconds": 10.0
+  },
+  "ffmpeg_path": ""
+}
