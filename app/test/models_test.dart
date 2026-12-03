@@ -146,11 +146,11 @@ void main() {
   });
 
   group('UserNotes & LibraryIndex 解析测试', () {
-    test('UserNotes 全字段（含三层对轴、换气点、读音覆写）解析与钳位', () {
+    test('UserNotes 全字段（含三层对轴、换气点、读音覆写）解析并静默忽略历史升降调字段', () {
       final notes = UserNotes.fromJson({
         'song_id': 'song_001',
         'updated_at': '2026-12-02T23:10:00Z',
-        'preferred_pitch_semitones': -2,
+        'preferred_pitch_semitones': -2, // 历史遗留字段：反序列化时静默忽略
         'preferred_speed': 0.85,
         'lyrics_offset_ms': -300,
         'line_time_overrides': [
@@ -177,13 +177,13 @@ void main() {
         'line_memos': {'l_002': '这里换气'},
       });
 
-      expect(notes.preferredPitchSemitones, -2);
       expect(notes.preferredSpeed, 0.85);
       expect(notes.lyricsOffsetMs, -300);
       expect(notes.lineTimeOverrides.single.cascadeDeltaMs, 250);
       expect(notes.breathMarks.single.afterTokenIndex, 2);
       expect(notes.readingOverrides.single.customReading, 'ほし');
       expect(notes.lineMemos['l_002'], '这里换气');
+      expect(notes.toJson().containsKey('preferred_pitch_semitones'), isFalse);
     });
 
     test('LibraryIndex 兼容无 audio_mode 字段的 M1 索引', () {

@@ -73,13 +73,11 @@ void main() {
       // 写入笔记只进 user_data/notes/
       await storage.saveUserNotes(
         UserNotes.empty('song_test_dual').copyWith(
-          preferredPitchSemitones: -2,
           preferredSpeed: 0.9,
           lyricsOffsetMs: 200,
         ),
       );
       final reloadedNotes = await storage.loadUserNotes('song_test_dual');
-      expect(reloadedNotes.preferredPitchSemitones, -2);
       expect(reloadedNotes.preferredSpeed, 0.9);
       expect(reloadedNotes.lyricsOffsetMs, 200);
     });

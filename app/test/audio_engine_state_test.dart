@@ -11,11 +11,9 @@ class _MockTrackDriver implements AudioTrackDriver {
   double lastVolume = 100;
   double lastRate = 1.0;
   double lastPitch = 1.0;
-  bool lastPreserveFormant = false;
-  bool simulateRubberbandSupported = true;
-  bool _rubberbandActive = false;
+  String? lastAudioPitchCorrection;
   int setRateCallCount = 0;
-  int setTimePitchCallCount = 0;
+  int setPlaybackSpeedCallCount = 0;
   int pauseCount = 0;
   int playCount = 0;
   String? openedPath;
@@ -103,21 +101,11 @@ class _MockTrackDriver implements AudioTrackDriver {
   }
 
   @override
-  bool get isRubberbandActive => _rubberbandActive;
-
-  @override
-  Future<void> setTimePitch({
-    required double speed,
-    required int pitchSemitones,
-    bool preserveFormant = false,
-  }) async {
-    setTimePitchCallCount++;
+  Future<void> setPlaybackSpeed(double speed) async {
+    setPlaybackSpeedCallCount++;
+    lastAudioPitchCorrection = 'yes';
+    lastPitch = 1.0;
     lastRate = speed;
-    lastPitch = AudioEngine.semitonesToPitchFactor(pitchSemitones);
-    lastPreserveFormant = preserveFormant;
-    final isPassthrough =
-        (speed - 1.0).abs() < 0.001 && pitchSemitones == 0;
-    _rubberbandActive = !isPassthrough && simulateRubberbandSupported;
   }
 
   @override
@@ -151,14 +139,13 @@ void main() {
       engine.dispose();
     });
 
-    test('双轨加载严格使用 play:false 并支持四套混音预设', () async {
+    test('双轨加载严格使用 play:false、开启保调变速并支持四套混音预设', () async {
       await engine.loadSong(
         audioMode: 'dual',
         vocalsPath: '/tmp/vocals.opus',
         instrumentalPath: '/tmp/instrumental.opus',
         originalPath: null,
         initialSpeed: 0.85,
-        initialPitchSemitones: 2,
       );
 
       expect(engine.state.isReady, isTrue);
@@ -167,7 +154,10 @@ void main() {
       expect(vocals.lastOpenPlayFlag, isFalse);
       expect(inst.lastRate, closeTo(0.85, 0.001));
       expect(vocals.lastRate, closeTo(0.85, 0.001));
-      expect(inst.lastPitch, closeTo(AudioEngine.semitonesToPitchFactor(2), 0.0001));
+      expect(inst.lastAudioPitchCorrection, 'yes');
+      expect(vocals.lastAudioPitchCorrection, 'yes');
+      expect(inst.lastPitch, closeTo(1.0, 0.0001));
+      expect(vocals.lastPitch, closeTo(1.0, 0.0001));
 
       await engine.applyMixPreset(MixPreset.guide);
       expect(vocals.lastVolume, 35);
@@ -194,12 +184,14 @@ void main() {
       expect(engine.state.isDualTrack, isFalse);
       expect(inst.openedPath, '/tmp/original.opus');
       expect(vocals.openedPath, isNull);
+      expect(inst.lastAudioPitchCorrection, 'yes');
+      expect(inst.lastPitch, closeTo(1.0, 0.0001));
 
       await engine.setMasterVolume(65);
       expect(inst.lastVolume, 65);
     });
 
-    test('变速与升降调范围钳位与半音换算公式校验', () async {
+    test('保调变速范围钳位（0.5x~1.5x）、双轨同步速率且保持原调 pitch=1.0', () async {
       await engine.loadSong(
         audioMode: 'dual',
         vocalsPath: '/tmp/v.opus',
@@ -209,15 +201,17 @@ void main() {
 
       await engine.setSpeed(2.5);
       expect(engine.state.speed, 1.5);
+      expect(inst.lastRate, closeTo(1.5, 0.001));
+      expect(vocals.lastRate, closeTo(1.5, 0.001));
+      expect(inst.lastAudioPitchCorrection, 'yes');
+      expect(vocals.lastAudioPitchCorrection, 'yes');
+      expect(inst.lastPitch, closeTo(1.0, 0.0001));
+      expect(vocals.lastPitch, closeTo(1.0, 0.0001));
+
       await engine.setSpeed(0.2);
       expect(engine.state.speed, 0.5);
-
-      await engine.setPitchSemitones(10);
-      expect(engine.state.pitchSemitones, 6);
-      await engine.setPitchSemitones(-9);
-      expect(engine.state.pitchSemitones, -6);
-      expect(AudioEngine.semitonesToPitchFactor(0), closeTo(1.0, 0.0001));
-      expect(AudioEngine.semitonesToPitchFactor(6), closeTo(1.4142, 0.001));
+      expect(inst.lastRate, closeTo(0.5, 0.001));
+      expect(vocals.lastRate, closeTo(0.5, 0.001));
     });
 
     test('单句循环自动叠加 400ms Pre-roll 并在到达句末时回跳', () async {
@@ -253,35 +247,7 @@ void main() {
         instrumentalPath: '/tmp/i.opus',
         originalPath: null,
         initialSpeed: 0.7,
-        initialPitchSemitones: -2,
       );
-      expect(vocals.lastPreserveFormant, isTrue);
-      expect(inst.lastPreserveFormant, isFalse);
-      expect(
-        MediaKitTrackDriver.buildRubberbandFilter(
-          AudioEngine.semitonesToPitchFactor(-2),
-          preserveFormant: true,
-          useFinerEngine: true,
-        ),
-        allOf(contains('formant=preserved'), contains('engine=finer')),
-      );
-      expect(
-        MediaKitTrackDriver.buildRubberbandFilter(
-          AudioEngine.semitonesToPitchFactor(-2),
-          preserveFormant: false,
-          useFinerEngine: true,
-        ),
-        allOf(contains('formant=shifted'), contains('engine=finer')),
-      );
-      expect(
-        MediaKitTrackDriver.buildRubberbandFilter(
-          AudioEngine.semitonesToPitchFactor(-2),
-          preserveFormant: true,
-          useFinerEngine: false,
-        ),
-        isNot(contains('engine=finer')),
-      );
-      expect(engine.isFormantPreservedActive, isTrue);
 
       await engine.play();
       final baseVocalsSeek = vocals.seekCount;
@@ -322,7 +288,6 @@ void main() {
         instrumentalPath: '/tmp/i.opus',
         originalPath: null,
         initialSpeed: 0.7,
-        initialPitchSemitones: 0,
       );
       await engine.play();
       inst.emitPosition(const Duration(milliseconds: 12000));
@@ -331,57 +296,29 @@ void main() {
       final seekBefore = vocals.seekCount;
       final playBefore = vocals.playCount;
 
-      // 从 0.7x 切回 1.0x 原速：必须 pause -> 切滤镜 -> 双轨同步 seek -> play
+      // 从 0.7x 切回 1.0x 原速：必须 pause -> 设速率 -> 双轨同步 seek -> play
       await engine.setSpeed(1.0);
       expect(vocals.pauseCount, pauseBefore + 1);
       expect(vocals.seekCount, seekBefore + 1);
       expect(vocals.playCount, playBefore + 1);
       expect(vocals.position.inMilliseconds, 12000);
       expect(inst.position.inMilliseconds, 12000);
+      expect(inst.lastRate, closeTo(1.0, 0.001));
+      expect(vocals.lastRate, closeTo(1.0, 0.001));
 
-      // 连续拖动变速滑块防抖：150ms 内多次调用仅触发一次底层滤镜更新
-      final callsBeforeDrag = vocals.setTimePitchCallCount;
+      // 连续拖动变速滑块防抖：150ms 内多次调用仅触发一次底层速率更新
+      final callsBeforeDrag = vocals.setPlaybackSpeedCallCount;
       unawaited(engine.setSpeed(0.95, debounce: true));
       unawaited(engine.setSpeed(0.85, debounce: true));
       unawaited(engine.setSpeed(0.75, debounce: true));
       expect(engine.state.speed, 0.75);
-      expect(vocals.setTimePitchCallCount, callsBeforeDrag);
+      expect(vocals.setPlaybackSpeedCallCount, callsBeforeDrag);
 
       await Future<void>.delayed(const Duration(milliseconds: 260));
-      expect(vocals.setTimePitchCallCount, callsBeforeDrag + 1);
+      expect(vocals.setPlaybackSpeedCallCount, callsBeforeDrag + 1);
+      expect(inst.lastRate, closeTo(0.75, 0.001));
       expect(vocals.lastRate, closeTo(0.75, 0.001));
-    });
-
-    test('基础变调回退时暴露 isFormantPreservedActive=false，且「仅升降伴奏」开关保持人声原调', () async {
-      vocals.simulateRubberbandSupported = false;
-      inst.simulateRubberbandSupported = false;
-
-      await engine.loadSong(
-        audioMode: 'dual',
-        vocalsPath: '/tmp/v.opus',
-        instrumentalPath: '/tmp/i.opus',
-        originalPath: null,
-        initialSpeed: 1.0,
-        initialPitchSemitones: -3,
-      );
-
-      expect(engine.isFormantPreservedActive, isFalse);
-      expect(
-        vocals.lastPitch,
-        closeTo(AudioEngine.semitonesToPitchFactor(-3), 0.0001),
-      );
-      expect(
-        inst.lastPitch,
-        closeTo(AudioEngine.semitonesToPitchFactor(-3), 0.0001),
-      );
-
-      // 开启「仅升降伴奏」：伴奏轨保持 -3 半音，人声轨回归原调 0 半音（1.0）
-      await engine.setPitchInstrumentalOnly(true);
-      expect(engine.state.pitchInstrumentalOnly, isTrue);
-      expect(
-        inst.lastPitch,
-        closeTo(AudioEngine.semitonesToPitchFactor(-3), 0.0001),
-      );
+      expect(vocals.lastAudioPitchCorrection, 'yes');
       expect(vocals.lastPitch, closeTo(1.0, 0.0001));
     });
   });

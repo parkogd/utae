@@ -62,7 +62,6 @@ class _PracticePageState extends State<PracticePage> {
         instrumentalPath: widget.initialBundle.instrumentalPath,
         originalPath: widget.initialBundle.originalPath,
         initialSpeed: _notes.preferredSpeed,
-        initialPitchSemitones: _notes.preferredPitchSemitones,
       );
     } catch (e) {
       if (!mounted) return;
@@ -116,14 +115,6 @@ class _PracticePageState extends State<PracticePage> {
   void _onSpeedChanged(double speed) {
     unawaited(_engine.setSpeed(speed, debounce: true));
     final next = _notes.copyWith(preferredSpeed: _engine.state.speed);
-    _notes = next;
-    _scheduleSaveNotes(next);
-  }
-
-  void _onPitchChanged(int semitones) {
-    unawaited(_engine.setPitchSemitones(semitones));
-    final next =
-        _notes.copyWith(preferredPitchSemitones: _engine.state.pitchSemitones);
     _notes = next;
     _scheduleSaveNotes(next);
   }
@@ -317,7 +308,6 @@ class _PracticePageState extends State<PracticePage> {
           child: MixerPanel(
             engine: _engine,
             onSpeedChanged: _onSpeedChanged,
-            onPitchChanged: _onPitchChanged,
             onClearLoop: _engine.clearLoop,
           ),
         ),
@@ -473,7 +463,6 @@ class _PracticePageState extends State<PracticePage> {
                   child: MixerPanel(
                     engine: _engine,
                     onSpeedChanged: _onSpeedChanged,
-                    onPitchChanged: _onPitchChanged,
                     onClearLoop: _engine.clearLoop,
                   ),
                 ),
@@ -703,11 +692,6 @@ class _PracticePageState extends State<PracticePage> {
                         runSpacing: 4,
                         children: [
                           _statusPill('${st.speed.toStringAsFixed(2)}x'),
-                          _statusPill(
-                            st.pitchSemitones == 0
-                                ? '原调'
-                                : '${st.pitchSemitones > 0 ? '+' : ''}${st.pitchSemitones}Key',
-                          ),
                           if (st.isDualTrack) _statusPill(st.mixPreset.label),
                           if (st.loopMode != LoopMode.none)
                             _statusPill(

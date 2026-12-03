@@ -123,7 +123,6 @@ class LineTimeOverride {
 class UserNotes {
   final String songId;
   final String updatedAt;
-  final int preferredPitchSemitones;
   final double preferredSpeed;
   final int lyricsOffsetMs;
   final List<LineTimeOverride> lineTimeOverrides;
@@ -135,7 +134,6 @@ class UserNotes {
   const UserNotes({
     required this.songId,
     required this.updatedAt,
-    this.preferredPitchSemitones = 0,
     this.preferredSpeed = 1.0,
     this.lyricsOffsetMs = 0,
     this.lineTimeOverrides = const [],
@@ -166,7 +164,6 @@ class UserNotes {
   UserNotes copyWith({
     String? songId,
     String? updatedAt,
-    int? preferredPitchSemitones,
     double? preferredSpeed,
     int? lyricsOffsetMs,
     List<LineTimeOverride>? lineTimeOverrides,
@@ -178,8 +175,6 @@ class UserNotes {
     return UserNotes(
       songId: songId ?? this.songId,
       updatedAt: updatedAt ?? utcNowIso(),
-      preferredPitchSemitones:
-          (preferredPitchSemitones ?? this.preferredPitchSemitones).clamp(-12, 12),
       preferredSpeed:
           (preferredSpeed ?? this.preferredSpeed).clamp(0.5, 2.0),
       lyricsOffsetMs: lyricsOffsetMs ?? this.lyricsOffsetMs,
@@ -192,7 +187,7 @@ class UserNotes {
   }
 
   factory UserNotes.fromJson(Map<String, dynamic> json) {
-    final rawPitch = (json['preferred_pitch_semitones'] as num?)?.toInt() ?? 0;
+    // 历史旧 JSON 中可能存在 `preferred_pitch_semitones` 字段，此处静默忽略以保持向后兼容
     final rawSpeed = (json['preferred_speed'] as num?)?.toDouble() ?? 1.0;
 
     final overrides = <LineTimeOverride>[];
@@ -248,7 +243,6 @@ class UserNotes {
     return UserNotes(
       songId: (json['song_id'] as String?) ?? '',
       updatedAt: (json['updated_at'] as String?) ?? utcNowIso(),
-      preferredPitchSemitones: rawPitch.clamp(-12, 12),
       preferredSpeed: rawSpeed.clamp(0.5, 2.0),
       lyricsOffsetMs: (json['lyrics_offset_ms'] as num?)?.toInt() ?? 0,
       lineTimeOverrides: List.unmodifiable(overrides),
@@ -262,7 +256,6 @@ class UserNotes {
   Map<String, dynamic> toJson() => {
         'song_id': songId,
         'updated_at': updatedAt,
-        'preferred_pitch_semitones': preferredPitchSemitones,
         'preferred_speed': double.parse(preferredSpeed.toStringAsFixed(2)),
         'lyrics_offset_ms': lyricsOffsetMs,
         'line_time_overrides':
