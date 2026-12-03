@@ -1,0 +1,458 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:archive/archive.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import '../models/library_index.dart';
+import '../models/song_data.dart';
+import '../models/user_notes.dart';
+
+/// 加载后的本地歌曲上下文（包含只读歌曲目录绝对路径与有效音频路径）。
+class LoadedSongBundle {
+  final SongData songData;
+  final String songDirPath;
+  final UserNotes userNotes;
+
+  const LoadedSongBundle({
+    required this.songData,
+    required this.songDirPath,
+    required this.userNotes,
+  });
+
+  String get vocalsPath => p.join(songDirPath, 'vocals.opus');
+  String get instrumentalPath => p.join(songDirPath, 'instrumental.opus');
+  String get originalPath => p.join(songDirPath, 'original.opus');
+  String get coverPath => p.join(songDirPath, 'cover.jpg');
+
+  /// 解析相对 tts 路径（如 `tts/v_001.opus`），仅当非空、安全且磁盘实际存在时返回绝对路径。
+  String? resolveExistingTtsPath(String relativeTtsFile) {
+    final trimmed = relativeTtsFile.trim();
+    if (trimmed.isEmpty) return null;
+    final normalizedRel = trimmed.replaceAll('\\', '/');
+    if (normalizedRel.startsWith('/') || normalizedRel.contains('..')) {
+      return null;
+    }
+    final candidate = p.normalize(p.join(songDirPath, normalizedRel));
+    if (!p.isWithin(p.normalize(songDirPath), candidate)) {
+      return null;
+    }
+    final file = File(candidate);
+    if (!file.existsSync() || file.lengthSync() <= 0) {
+      return null;
+    }
+    return candidate;
+  }
+}
+
+class UtaePackageException implements Exception {
+  final String message;
+  const UtaePackageException(this.message);
+
+  @override
+  String toString() => message;
+}
+
+/// 外部数据目录（Utae_Data）管理服务：
+/// - 严格遵守动静分离：`songs/` 仅在导入 `.utae` 时写入，日常练唱绝不修改；
+///   所有个人偏好与手动对轴均写入 `user_data/notes/{song_id}.json`。
+/// - Windows 端通过 SharedPreferences 持久化用户自定义外部目录，绝不写死 C 盘。
+/// - Android 端默认使用应用私有文档目录下的 `Utae_Data/`，支持离线导入 `.utae`。
+class StorageService {
+  static const String _prefDataDirKey = 'utae_external_data_dir';
+
+  String? _dataDir;
+
+  StorageService({String? initialDataDir}) : _dataDir = initialDataDir;
+
+  String? get dataDir => _dataDir;
+  bool get hasConfiguredDataDir =>
+      _dataDir != null && _dataDir!.trim().isNotEmpty;
+
+  /// 初始化数据目录：
+  /// - 若已通过构造函数指定（如单测），直接返回；
+  /// - Windows：读取上次保存的外部目录（若不存在或未配置，返回 null 交由 UI 引导用户选择）；
+  /// - Android：默认创建并返回 `<appDocumentsDir>/Utae_Data`。
+  Future<String?> initDataDir() async {
+    if (_dataDir != null && _dataDir!.isNotEmpty) {
+      await _ensureSubDirs(_dataDir!);
+      return _dataDir;
+    }
+
+    final prefs = await SharedPreferences.getInstance();
+    final saved = prefs.getString(_prefDataDirKey);
+    if (saved != null && saved.trim().isNotEmpty && Directory(saved).existsSync()) {
+      _dataDir = saved;
+      await _ensureSubDirs(_dataDir!);
+      return _dataDir;
+    }
+
+    if (Platform.isAndroid) {
+      final docDir = await getApplicationDocumentsDirectory();
+      final defaultDir = p.join(docDir.path, 'Utae_Data');
+      await Directory(defaultDir).create(recursive: true);
+      await _ensureSubDirs(defaultDir);
+      _dataDir = defaultDir;
+      await prefs.setString(_prefDataDirKey, defaultDir);
+      return _dataDir;
+    }
+
+    // Windows 首次启动不写死路径，返回 null 由曲库页引导选择外部目录
+    return null;
+  }
+
+  /// 设置并持久化外部 Utae_Data 目录（Windows 切换目录 / 首次引导）。
+  Future<void> setDataDir(String path) async {
+    final normalized = p.normalize(path.trim());
+    final dir = Directory(normalized);
+    if (!dir.existsSync()) {
+      await dir.create(recursive: true);
+    }
+    await _ensureSubDirs(normalized);
+    _dataDir = normalized;
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_prefDataDirKey, normalized);
+    } catch (_) {
+      // 单测环境无 SharedPreferences 插件时忽略
+    }
+  }
+
+  Future<void> _ensureSubDirs(String root) async {
+    await Directory(p.join(root, 'songs')).create(recursive: true);
+    await Directory(p.join(root, 'user_data', 'notes')).create(recursive: true);
+  }
+
+  String _requireDataDir() {
+    final dir = _dataDir;
+    if (dir == null || dir.isEmpty) {
+      throw StateError('尚未配置 Utae_Data 数据目录');
+    }
+    return dir;
+  }
+
+  String songDirPath(String songId) =>
+      p.join(_requireDataDir(), 'songs', songId);
+
+  String coverPathFor(String songId, {String coverFile = 'cover.jpg'}) =>
+      p.join(songDirPath(songId), coverFile);
+
+  String _notesFilePath(String songId) =>
+      p.join(_requireDataDir(), 'user_data', 'notes', '$songId.json');
+
+  String _libraryIndexPath() =>
+      p.join(_requireDataDir(), 'library_index.json');
+
+  /// 探测歌曲目录磁盘上的实际音轨文件，兼容 M1 旧包缺省 `audio_mode` 的情况。
+  String detectAudioModeOnDisk(String dirPath, String fallbackMode) {
+    final hasVocals = File(p.join(dirPath, 'vocals.opus')).existsSync();
+    final hasInst = File(p.join(dirPath, 'instrumental.opus')).existsSync();
+    final hasOriginal = File(p.join(dirPath, 'original.opus')).existsSync();
+    if (hasVocals && hasInst) return 'dual';
+    if (hasOriginal && !hasVocals) return 'single';
+    return fallbackMode == 'single' ? 'single' : 'dual';
+  }
+
+  /// 读取曲库列表：优先读取 library_index.json，同时扫描 songs/ 补齐未入索引或修正磁盘音轨模式。
+  Future<List<LibraryIndexEntry>> loadLibrary() async {
+    final root = _requireDataDir();
+    final songsRoot = Directory(p.join(root, 'songs'));
+    if (!songsRoot.existsSync()) {
+      return const [];
+    }
+
+    final indexedMap = <String, LibraryIndexEntry>{};
+    final indexFile = File(_libraryIndexPath());
+    if (indexFile.existsSync()) {
+      try {
+        final raw = await indexFile.readAsString(encoding: utf8);
+        final decoded = jsonDecode(raw);
+        if (decoded is Map<String, dynamic>) {
+          final index = LibraryIndex.fromJson(decoded);
+          for (final entry in index.songs) {
+            if (entry.songId.isNotEmpty) {
+              indexedMap[entry.songId] = entry;
+            }
+          }
+        }
+      } catch (_) {
+        // 索引损坏时降级为直接扫描 songs/ 目录
+      }
+    }
+
+    final result = <LibraryIndexEntry>[];
+    final seenIds = <String>{};
+
+    // 先按索引顺序验证磁盘存在性并修正 audio_mode
+    for (final entry in indexedMap.values) {
+      final dir = Directory(p.join(songsRoot.path, entry.songId));
+      final dataFile = File(p.join(dir.path, 'song_data.json'));
+      if (!dir.existsSync() || !dataFile.existsSync()) continue;
+      final detectedMode = detectAudioModeOnDisk(dir.path, entry.audioMode);
+      result.add(entry.copyWith(audioMode: detectedMode));
+      seenIds.add(entry.songId);
+    }
+
+    // 再扫描 songs/ 中未出现在索引里的目录
+    await for (final entity in songsRoot.list(followLinks: false)) {
+      if (entity is! Directory) continue;
+      final folderName = p.basename(entity.path);
+      if (folderName.startsWith('.')) continue;
+      final dataFile = File(p.join(entity.path, 'song_data.json'));
+      if (!dataFile.existsSync()) continue;
+      try {
+        final song = await _readSongDataFile(dataFile, entity.path);
+        if (seenIds.contains(song.songId)) continue;
+        result.add(LibraryIndexEntry.fromSongData(song));
+        seenIds.add(song.songId);
+      } catch (_) {
+        // 跳过损坏目录，不阻塞其他歌曲加载
+      }
+    }
+
+    return result;
+  }
+
+  Future<SongData> _readSongDataFile(File dataFile, String dirPath) async {
+    final raw = await dataFile.readAsString(encoding: utf8);
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map<String, dynamic>) {
+      throw const FormatException('song_data.json 根节点必须为 JSON 对象');
+    }
+    final parsed = SongData.fromJson(decoded);
+    final detectedMode = detectAudioModeOnDisk(dirPath, parsed.meta.audioMode);
+    if (detectedMode != parsed.meta.audioMode) {
+      return parsed.copyWith(
+        meta: parsed.meta.copyWith(audioMode: detectedMode),
+      );
+    }
+    return parsed;
+  }
+
+  /// 加载完整歌曲数据与对应个人笔记。
+  Future<LoadedSongBundle> loadSongBundle(String songId) async {
+    final dirPath = songDirPath(songId);
+    final dataFile = File(p.join(dirPath, 'song_data.json'));
+    if (!dataFile.existsSync()) {
+      throw FileSystemException('找不到 song_data.json', dataFile.path);
+    }
+    final songData = await _readSongDataFile(dataFile, dirPath);
+    final notes = await loadUserNotes(songData.songId);
+    return LoadedSongBundle(
+      songData: songData,
+      songDirPath: dirPath,
+      userNotes: notes,
+    );
+  }
+
+  /// 读取单曲个人学习记录；若尚无记录则返回默认空记录。
+  Future<UserNotes> loadUserNotes(String songId) async {
+    final file = File(_notesFilePath(songId));
+    if (!file.existsSync()) {
+      return UserNotes.empty(songId);
+    }
+    try {
+      final raw = await file.readAsString(encoding: utf8);
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic>) {
+        return UserNotes.fromJson(decoded);
+      }
+    } catch (_) {
+      // 笔记文件异常时回退为空记录，避免崩溃
+    }
+    return UserNotes.empty(songId);
+  }
+
+  /// 原子持久化单曲个人学习记录到 `user_data/notes/{song_id}.json`。
+  Future<void> saveUserNotes(UserNotes notes) async {
+    final targetPath = _notesFilePath(notes.songId);
+    final updated = notes.copyWith(updatedAt: UserNotes.utcNowIso());
+    const encoder = JsonEncoder.withIndent('  ');
+    await _atomicWriteText(targetPath, '${encoder.convert(updated.toJson())}\n');
+  }
+
+  /// 校验并安全解包单文件 `.utae` (ZIP) 至 `{data_dir}/songs/{song_id}/`，防路径穿越（Zip Slip）。
+  Future<SongData> importUtaeFile(String utaeFilePath) async {
+    final root = _requireDataDir();
+    final zipFile = File(utaeFilePath);
+    if (!zipFile.existsSync()) {
+      throw UtaePackageException('.utae 文件不存在：$utaeFilePath');
+    }
+
+    final bytes = await zipFile.readAsBytes();
+    final Archive archive;
+    try {
+      archive = ZipDecoder().decodeBytes(bytes);
+    } catch (e) {
+      throw UtaePackageException('无法解析 .utae 压缩包：$e');
+    }
+
+    // 1. 先检查所有条目的路径安全性并定位 song_data.json
+    ArchiveFile? songDataEntry;
+    final entryNames = <String>{};
+
+    for (final entry in archive.files) {
+      final safeRel = _validateAndNormalizeZipEntryName(entry.name);
+      if (entry.isFile) {
+        entryNames.add(safeRel);
+        if (safeRel == 'song_data.json') {
+          songDataEntry = entry;
+        }
+      }
+    }
+
+    if (songDataEntry == null) {
+      throw const UtaePackageException('无效的 .utae 包：缺少 song_data.json');
+    }
+
+    final SongData songData;
+    try {
+      final jsonStr = utf8.decode(songDataEntry.content as List<int>);
+      final decoded = jsonDecode(jsonStr);
+      if (decoded is! Map<String, dynamic>) {
+        throw const FormatException('song_data.json 根节点不是对象');
+      }
+      songData = SongData.fromJson(decoded);
+    } catch (e) {
+      throw UtaePackageException('无效的 song_data.json：$e');
+    }
+
+    if (songData.songId.trim().isEmpty ||
+        !RegExp(r'^[a-zA-Z0-9_-]+$').hasMatch(songData.songId)) {
+      throw UtaePackageException('非法的 song_id：${songData.songId}');
+    }
+
+    // 2. 校验单轨/双轨音频文件完整性
+    final hasOriginal = entryNames.contains('original.opus');
+    final hasVocals = entryNames.contains('vocals.opus');
+    final hasInst = entryNames.contains('instrumental.opus');
+
+    if (songData.meta.isSingleTrack) {
+      if (!hasOriginal) {
+        throw const UtaePackageException('无效的单轨 .utae 包：缺少 original.opus');
+      }
+    } else {
+      if ((!hasVocals || !hasInst) && !hasOriginal) {
+        throw const UtaePackageException(
+          '无效的双轨 .utae 包：缺少 vocals.opus 或 instrumental.opus',
+        );
+      }
+    }
+
+    // 3. 安全解包至临时 staging 目录，最后原子替换目标目录
+    final songsRoot = Directory(p.join(root, 'songs'));
+    await songsRoot.create(recursive: true);
+    final stagingDir =
+        Directory(p.join(songsRoot.path, '.import_${songData.songId}'));
+    if (stagingDir.existsSync()) {
+      await stagingDir.delete(recursive: true);
+    }
+    await stagingDir.create(recursive: true);
+
+    final stagingNorm = p.normalize(stagingDir.absolute.path);
+    final targetDir = Directory(p.join(songsRoot.path, songData.songId));
+
+    try {
+      for (final entry in archive.files) {
+        if (!entry.isFile) continue;
+        final safeRel = _validateAndNormalizeZipEntryName(entry.name);
+        final destPath = p.normalize(p.join(stagingNorm, safeRel));
+        if (!p.isWithin(stagingNorm, destPath)) {
+          throw UtaePackageException('检测到不安全的压缩包路径（Zip Slip）：${entry.name}');
+        }
+        final outFile = File(destPath);
+        await outFile.parent.create(recursive: true);
+        await outFile.writeAsBytes(entry.content as List<int>, flush: true);
+      }
+
+      if (targetDir.existsSync()) {
+        await targetDir.delete(recursive: true);
+      }
+      await stagingDir.rename(targetDir.path);
+    } catch (e) {
+      if (stagingDir.existsSync()) {
+        await stagingDir.delete(recursive: true);
+      }
+      if (e is UtaePackageException) rethrow;
+      throw UtaePackageException('解包 .utae 失败：$e');
+    }
+
+    final detectedMode =
+        detectAudioModeOnDisk(targetDir.path, songData.meta.audioMode);
+    final finalSong = songData.copyWith(
+      meta: songData.meta.copyWith(audioMode: detectedMode),
+    );
+    await _updateLibraryIndex(finalSong);
+    return finalSong;
+  }
+
+  /// 严格校验 ZIP 条目相对路径，阻断 `../`、绝对路径、Windows 盘符穿越。
+  static String _validateAndNormalizeZipEntryName(String rawName) {
+    final replaced = rawName.replaceAll('\\', '/').trim();
+    if (replaced.isEmpty) {
+      throw const UtaePackageException('检测到空压缩包路径');
+    }
+    if (replaced.startsWith('/') || RegExp(r'^[a-zA-Z]:').hasMatch(replaced)) {
+      throw UtaePackageException('检测到不安全的绝对压缩包路径：$rawName');
+    }
+    final segments = replaced.split('/');
+    final cleanSegments = <String>[];
+    for (final seg in segments) {
+      if (seg.isEmpty || seg == '.') continue;
+      if (seg == '..') {
+        throw UtaePackageException('检测到不安全的压缩包路径穿越：$rawName');
+      }
+      cleanSegments.add(seg);
+    }
+    if (cleanSegments.isEmpty) {
+      throw UtaePackageException('检测到非法压缩包路径：$rawName');
+    }
+    return cleanSegments.join('/');
+  }
+
+  Future<void> _updateLibraryIndex(SongData song) async {
+    final indexFile = File(_libraryIndexPath());
+    var currentSongs = <LibraryIndexEntry>[];
+    if (indexFile.existsSync()) {
+      try {
+        final raw = await indexFile.readAsString(encoding: utf8);
+        final decoded = jsonDecode(raw);
+        if (decoded is Map<String, dynamic>) {
+          currentSongs = List<LibraryIndexEntry>.from(
+            LibraryIndex.fromJson(decoded).songs,
+          );
+        }
+      } catch (_) {
+        currentSongs = <LibraryIndexEntry>[];
+      }
+    }
+
+    currentSongs.removeWhere((s) => s.songId == song.songId);
+    currentSongs.insert(0, LibraryIndexEntry.fromSongData(song));
+
+    final updated = LibraryIndex(
+      updatedAt: UserNotes.utcNowIso(),
+      songs: currentSongs,
+    );
+    const encoder = JsonEncoder.withIndent('  ');
+    await _atomicWriteText(
+      indexFile.path,
+      '${encoder.convert(updated.toJson())}\n',
+    );
+  }
+
+  Future<void> _atomicWriteText(String path, String content) async {
+    final target = File(path);
+    await target.parent.create(recursive: true);
+    final tmp = File('$path.tmp');
+    await tmp.writeAsString(content, encoding: utf8, flush: true);
+    if (target.existsSync()) {
+      // Windows 上 rename 覆盖已有文件前先删除目标文件更稳妥
+      await target.delete();
+    }
+    await tmp.rename(target.path);
+  }
+}

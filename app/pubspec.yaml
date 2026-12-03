@@ -1,0 +1,26 @@
+name: utae
+description: Utae（歌え）— 离线日语双轨练唱播放器（Windows + Android）
+publish_to: 'none'
+version: 0.2.0+2
+
+environment:
+  sdk: '>=3.5.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  archive: ^3.6.1
+  file_picker: ^8.1.4
+  media_kit: ^1.1.11
+  media_kit_libs_audio: ^1.0.7
+  path: ^1.9.0
+  path_provider: ^2.1.4
+  shared_preferences: ^2.3.3
+
+dev_dependencies:
+  flutter_lints: ^5.0.0
+  flutter_test:
+    sdk: flutter
+
+flutter:
+  uses-material-design: true

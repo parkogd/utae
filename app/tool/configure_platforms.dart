@@ -1,0 +1,144 @@
+// ignore_for_file: avoid_print
+
+import 'dart:io';
+
+/// 在 `flutter create --platforms=windows,android --project-name utae --org com.utae .`
+/// 之后运行，将 Utae 的 Android / Windows 定制配置安全注入标准平台脚手架。
+/// 设计为幂等，可在 Windows 与 Linux Runner 上无差异运行。
+void main() {
+  final root = Directory.current;
+  print('[configure_platforms] Working directory: ${root.path}');
+
+  _configureAndroid(root);
+  _configureWindows(root);
+
+  print('[configure_platforms] Done.');
+}
+
+void _configureAndroid(Directory root) {
+  // 1. 拷贝 media_kit ProGuard 规则
+  final srcProguard =
+      File('${root.path}/platform_overrides/android/app/proguard-rules.pro');
+  final dstProguard = File('${root.path}/android/app/proguard-rules.pro');
+  if (srcProguard.existsSync() && dstProguard.parent.existsSync()) {
+    dstProguard.writeAsStringSync(srcProguard.readAsStringSync());
+    print('[configure_platforms] Copied proguard-rules.pro');
+  }
+
+  // 2. 更新 AndroidManifest.xml 的应用显示名为 Utae
+  final manifestFile =
+      File('${root.path}/android/app/src/main/AndroidManifest.xml');
+  if (manifestFile.existsSync()) {
+    var content = manifestFile.readAsStringSync();
+    final updated = content.replaceFirst(
+      RegExp(r'android:label="[^"]*"'),
+      'android:label="Utae"',
+    );
+    if (updated != content) {
+      manifestFile.writeAsStringSync(updated);
+      print('[configure_platforms] Updated AndroidManifest label -> Utae');
+    }
+  }
+
+  // 3. 兼容 Kotlin DSL (build.gradle.kts) 与 Groovy (build.gradle)
+  final ktsFile = File('${root.path}/android/app/build.gradle.kts');
+  final groovyFile = File('${root.path}/android/app/build.gradle');
+  if (ktsFile.existsSync()) {
+    _patchGradleKts(ktsFile);
+  } else if (groovyFile.existsSync()) {
+    _patchGradleGroovy(groovyFile);
+  }
+}
+
+void _patchGradleKts(File file) {
+  var content = file.readAsStringSync();
+
+  // 确保 minSdk 至少为 21（media_kit + file_picker 要求）
+  content = content.replaceFirst(
+    RegExp(r'minSdk\s*=\s*flutter\.minSdkVersion'),
+    'minSdk = maxOf(flutter.minSdkVersion, 21)',
+  );
+
+  // 确保 release buildType 启用 ProGuard 规则文件（并保留 debug 签名兜底以便直接真机安装）
+  if (!content.contains('proguard-rules.pro')) {
+    final releasePattern = RegExp(
+      r'release\s*\{([\s\S]*?)\}',
+      multiLine: true,
+    );
+    content = content.replaceFirstMapped(releasePattern, (match) {
+      final body = match.group(1) ?? '';
+      return '''release {$body
+            isMinifyEnabled = true
+            isShrinkResources = false
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+        }''';
+    });
+  }
+
+  file.writeAsStringSync(content);
+  print('[configure_platforms] Patched android/app/build.gradle.kts');
+}
+
+void _patchGradleGroovy(File file) {
+  var content = file.readAsStringSync();
+
+  content = content.replaceFirst(
+    RegExp(r'minSdk\s*=?\s*flutter\.minSdkVersion'),
+    'minSdk = Math.max(flutter.minSdkVersion, 21)',
+  );
+
+  if (!content.contains('proguard-rules.pro')) {
+    final releasePattern = RegExp(
+      r'release\s*\{([\s\S]*?)\}',
+      multiLine: true,
+    );
+    content = content.replaceFirstMapped(releasePattern, (match) {
+      final body = match.group(1) ?? '';
+      return '''release {$body
+            minifyEnabled true
+            shrinkResources false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }''';
+    });
+  }
+
+  file.writeAsStringSync(content);
+  print('[configure_platforms] Patched android/app/build.gradle');
+}
+
+void _configureWindows(Directory root) {
+  // 1. 确认 windows/CMakeLists.txt 中 BINARY_NAME 为 utae（产出 utae.exe）
+  final cmakeFile = File('${root.path}/windows/CMakeLists.txt');
+  if (cmakeFile.existsSync()) {
+    var content = cmakeFile.readAsStringSync();
+    final updated = content.replaceFirst(
+      RegExp(r'set\(BINARY_NAME\s+"[^"]*"\)'),
+      'set(BINARY_NAME "utae")',
+    );
+    if (updated != content) {
+      cmakeFile.writeAsStringSync(updated);
+      print('[configure_platforms] Set Windows BINARY_NAME -> utae');
+    }
+  }
+
+  // 2. 设置 Windows 窗口标题为 Utae，初始宽高 1280x820
+  final mainCpp = File('${root.path}/windows/runner/main.cpp');
+  if (mainCpp.existsSync()) {
+    var content = mainCpp.readAsStringSync();
+    var updated = content.replaceFirst(
+      RegExp(r'window\.Create\(L"[^"]*"'),
+      'window.Create(L"Utae"',
+    );
+    updated = updated.replaceFirst(
+      RegExp(r'Win32Window::Size\(\s*1280\s*,\s*720\s*\)'),
+      'Win32Window::Size(1280, 820)',
+    );
+    if (updated != content) {
+      mainCpp.writeAsStringSync(updated);
+      print('[configure_platforms] Updated Windows title & initial size');
+    }
+  }
+}

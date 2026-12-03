@@ -1,0 +1,144 @@
+name: Build Utae (Windows & Android)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  FLUTTER_VERSION: '3.29.3'
+
+jobs:
+  test:
+    name: Analyze & Unit Tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter ${{ env.FLUTTER_VERSION }}
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Install Dart/Flutter dependencies
+        run: flutter pub get
+
+      - name: Run static analysis
+        run: flutter analyze --no-fatal-infos
+
+      - name: Run unit tests
+        run: flutter test
+
+  build-windows:
+    name: Build Windows Portable (.zip)
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter ${{ env.FLUTTER_VERSION }}
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Generate Windows platform scaffold & apply Utae overrides
+        working-directory: app
+        shell: pwsh
+        run: |
+          flutter create --platforms=windows --project-name utae --org com.utae .
+          dart run tool/configure_platforms.dart
+          flutter pub get
+
+      - name: Build Windows Release
+        working-directory: app
+        shell: pwsh
+        run: flutter build windows --release
+
+      - name: Assemble Utae-Windows-Portable.zip
+        shell: pwsh
+        run: |
+          $stage = Join-Path $PWD "Utae-Windows-Portable"
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          New-Item -ItemType Directory -Path $stage | Out-Null
+
+          # 1. 复制 Flutter Release 运行时与 utae.exe
+          Copy-Item -Path "app/build/windows/x64/runner/Release/*" -Destination $stage -Recurse -Force
+
+          # 2. 复制精简 engine/ 源码与 setup_env.bat（严格排除 .venv、缓存与密钥）
+          $engineDest = Join-Path $stage "engine"
+          New-Item -ItemType Directory -Path $engineDest | Out-Null
+          $rootFiles = @("main.py", "pyproject.toml", "uv.lock", "setup_env.bat", "config.example.json", ".python-version")
+          foreach ($f in $rootFiles) {
+            $src = Join-Path "engine" $f
+            if (Test-Path $src) { Copy-Item -Path $src -Destination $engineDest -Force }
+          }
+          if (Test-Path "engine/core") {
+            Copy-Item -Path "engine/core" -Destination (Join-Path $engineDest "core") -Recurse -Force
+            Get-ChildItem -Path $engineDest -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
+            Get-ChildItem -Path $engineDest -Recurse -File -Include "*.pyc","*.pyo" | Remove-Item -Force
+          }
+
+          # 3. 打包为 ZIP
+          $zipPath = Join-Path $PWD "Utae-Windows-Portable.zip"
+          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+          Compress-Archive -Path "$stage/*" -DestinationPath $zipPath -CompressionLevel Optimal
+
+      - name: Upload Windows Portable Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Utae-Windows-Portable
+          path: Utae-Windows-Portable.zip
+          retention-days: 30
+
+  build-android:
+    name: Build Android Release APK (arm64-v8a)
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Flutter ${{ env.FLUTTER_VERSION }}
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Generate Android platform scaffold & apply Utae overrides
+        working-directory: app
+        run: |
+          flutter create --platforms=android --project-name utae --org com.utae .
+          dart run tool/configure_platforms.dart
+          flutter pub get
+
+      - name: Build Android Release APK (arm64-v8a)
+        working-directory: app
+        run: flutter build apk --release --target-platform android-arm64
+
+      - name: Prepare Utae-Android.apk
+        run: cp app/build/app/outputs/flutter-apk/app-release.apk Utae-Android.apk
+
+      - name: Upload Android APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Utae-Android-APK
+          path: Utae-Android.apk
+          retention-days: 30
