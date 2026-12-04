@@ -47,7 +47,7 @@ from core.downloader import acquire_from_local_file, acquire_from_url
 from core.llm_analyzer import AnalysisBackend, CloudLLMAnalyzer, analyze_lyrics_with_llm
 from core.local_llm_analyzer import LocalLLMAnalyzer
 from core.local_nlp_analyzer import LocalNLPAnalyzer
-from core.lyrics_fetcher import LyricsMissingError, resolve_lyrics
+from core.lyrics_fetcher import LyricsMissingError, resolve_lyrics, search_lyrics_candidates
 from core.model_cache import clean_model_cache, configure_model_cache
 from core.models import EngineConfig, JobSpec, SongData, SongMeta
 from core.packager import export_utae, generate_song_id, import_utae, package_song
@@ -483,6 +483,10 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="配合 --check-config：当 LLM 厂商未开放 /models 时，用 max_tokens=1 的 chat 轻量探针校验密钥（会消耗极少 token）",
     )
     parser.add_argument("--clean-models", action="store_true", help="清理 {data_dir}/models/ 下的外置模型与缓存")
+    parser.add_argument("--search-lyrics", action="store_true", help="只读模式：多源并发搜索候选歌词并输出 JSON 事件")
+    parser.add_argument("--query", default="", help="配合 --search-lyrics：自由搜索关键词（可省略而使用 --title/--artist）")
+    parser.add_argument("--duration-sec", type=float, default=None, help="配合 --search-lyrics：目标音频时长（秒），用于片段错版预警")
+    parser.add_argument("--limit", type=int, default=10, help="配合 --search-lyrics：最多返回的候选歌词条数（默认 10）")
 
     # 无损升级命令
     parser.add_argument("--upgrade-audio", default="", help="将指定 song_id 从单轨无损升级为双轨精准对齐")
@@ -664,22 +668,60 @@ def _main_impl(argv: list[str] | None, out: TextIO) -> int:
     if args.allow_whisper_fallback:
         config.lyrics.allow_whisper_fallback = True
 
+    # 只读模式：--search-lyrics 多源候选歌词预览（不制歌、不写 library_index.json、不建模型目录）
+    if args.search_lyrics:
+        def _search_lyrics() -> int:
+            raw_query = (args.query or "").strip()
+            raw_title = (args.title or "").strip()
+            raw_artist = (args.artist or "").strip()
+            if not raw_query and not raw_title and not raw_artist:
+                raise ValueError("使用 --search-lyrics 时请至少提供 --query 或 --title / --artist。")
+            effective_q = raw_query or f"{raw_title} {raw_artist}".strip()
+            candidates, source_errors = asyncio.run(
+                search_lyrics_candidates(
+                    query=raw_query,
+                    title=raw_title,
+                    artist=raw_artist,
+                    duration_sec=args.duration_sec,
+                    limit=args.limit,
+                    timeout_seconds=config.lyrics.source_timeout_seconds,
+                )
+            )
+            reporter.emit(
+                "search_lyrics",
+                "completed",
+                1.0,
+                f"多源歌词检索完成，共返回 {len(candidates)} 条候选",
+                query=effective_q,
+                candidates=candidates,
+                source_errors=source_errors or None,
+            )
+            return 0
+
+        return _run_tool(reporter, "search_lyrics", _search_lyrics)
+
     # 强制模型缓存外置至 {data_dir}/models/ 并应用国内镜像开关
     configure_model_cache(data_dir, use_cn_mirror=config.use_cn_mirror)
 
     # 体检模式：--probe
     if args.probe:
-        report = probe_hardware_and_presets(data_dir, config)
-        _write_json(out, report)
-        return 0
+        def _probe() -> int:
+            report = probe_hardware_and_presets(data_dir, config)
+            _write_json(out, report)
+            return 0
+
+        return _run_tool(reporter, "probe", _probe)
 
     # 配置诊断模式：--check-config
     if args.check_config:
-        diag = check_config_and_env(
-            data_dir, config, check_network=not args.offline, deep=args.deep
-        )
-        _write_json(out, diag)
-        return 0 if diag["ok"] else 1
+        def _check() -> int:
+            diag = check_config_and_env(
+                data_dir, config, check_network=not args.offline, deep=args.deep
+            )
+            _write_json(out, diag)
+            return 0 if diag["ok"] else 1
+
+        return _run_tool(reporter, "check_config", _check)
 
     # 无损升级模式：--upgrade-audio / --upgrade-analysis
     if args.upgrade_audio:
@@ -735,7 +777,7 @@ def _main_impl(argv: list[str] | None, out: TextIO) -> int:
         ]
     else:
         parser.error(
-            "请指定 --jobs / --url / --audio，或使用 --probe / --check-config / --clean-models / --upgrade-audio / --upgrade-analysis / --export / --import-utae。"
+            "请指定 --jobs / --url / --audio，或使用 --probe / --check-config / --clean-models / --search-lyrics / --upgrade-audio / --upgrade-analysis / --export / --import-utae。"
         )
         return 2
 

@@ -424,6 +424,24 @@ class JobSpec(BaseModel):
     tts_provider: TTSProvider | None = None
 
 
+class LyricsCandidate(BaseModel):
+    """--search-lyrics 返回的单条多源候选歌词。"""
+
+    id: str
+    source: Literal["netease", "lrclib", "utaten", "utanet"]
+    title: str
+    artist: str = ""
+    album: str = ""
+    duration_ms: int | None = None
+    line_count: int = Field(default=0, ge=0)
+    has_timestamps: bool = False
+    preview_lines: list[str] = Field(default_factory=list)
+    lrc_text: str = ""
+    netease_id: int | None = None
+    duration_delta_sec: float | None = None
+    duration_mismatch_warning: bool | None = None
+
+
 class ProgressEvent(BaseModel):
     """输出到 stdout 的 JSONL 进度事件（SPEC 4.1）。"""
 
@@ -439,3 +457,7 @@ class ProgressEvent(BaseModel):
     lyrics_duration_mismatch: bool | None = None
     lyrics_span_ms: int | None = None
     audio_duration_ms: int | None = None
+    # --search-lyrics 多源候选预览负载
+    query: str | None = None
+    candidates: list[LyricsCandidate] | None = None
+    source_errors: dict[str, str] | None = None

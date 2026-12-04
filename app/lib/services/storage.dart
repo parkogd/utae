@@ -6,6 +6,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../models/engine_config.dart';
 import '../models/library_index.dart';
 import '../models/song_data.dart';
 import '../models/user_notes.dart';
@@ -145,6 +146,72 @@ class StorageService {
 
   String _libraryIndexPath() =>
       p.join(_requireDataDir(), 'library_index.json');
+
+  String get configFilePath => p.join(_requireDataDir(), 'config.json');
+
+  String get modelsDirPath => p.join(_requireDataDir(), 'models');
+
+  /// 读取 `{data_dir}/config.json`；文件缺失时返回与引擎一致的安全默认值。
+  Future<EngineConfigModel> loadEngineConfig() async {
+    final file = File(configFilePath);
+    if (!file.existsSync()) {
+      return EngineConfigModel.defaults();
+    }
+    final raw = await file.readAsString(encoding: utf8);
+    if (raw.trim().isEmpty) {
+      return EngineConfigModel.defaults();
+    }
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map<String, dynamic>) {
+      throw const FormatException('config.json 根节点必须为 JSON 对象');
+    }
+    return EngineConfigModel.fromJson(decoded);
+  }
+
+  /// 无损保存 `{data_dir}/config.json`：先读后深度合并保留所有未知键与高级字段，再原子替换。
+  Future<void> saveEngineConfig(EngineConfigModel config) async {
+    final targetPath = configFilePath;
+    var existing = <String, dynamic>{};
+    final file = File(targetPath);
+    if (file.existsSync()) {
+      try {
+        final raw = await file.readAsString(encoding: utf8);
+        if (raw.trim().isNotEmpty) {
+          final decoded = jsonDecode(raw);
+          if (decoded is Map<String, dynamic>) {
+            existing = decoded;
+          }
+        }
+      } catch (_) {
+        existing = <String, dynamic>{};
+      }
+    }
+    final merged = config.toMergedJson(existing);
+    const encoder = JsonEncoder.withIndent('  ');
+    await _atomicWriteText(targetPath, '${encoder.convert(merged)}\n');
+  }
+
+  /// 统计 `{data_dir}/models/` 当前磁盘占用字节数（目录不存在时返回 0）。
+  Future<int> calculateModelsDirSizeBytes() async {
+    final dir = Directory(modelsDirPath);
+    if (!dir.existsSync()) return 0;
+    var total = 0;
+    try {
+      await for (final entity
+          in dir.list(recursive: true, followLinks: false)) {
+        if (entity is File) {
+          try {
+            total += await entity.length();
+          } catch (_) {
+            // 忽略并发删除或无权限读取的单个文件
+          }
+        }
+      }
+    } catch (_) {
+      return total;
+    }
+    return total;
+  }
 
   /// 探测歌曲目录磁盘上的实际音轨文件，兼容 M1 旧包缺省 `audio_mode` 的情况。
   String detectAudioModeOnDisk(String dirPath, String fallbackMode) {

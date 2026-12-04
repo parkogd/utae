@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import html
 import json
 import logging
@@ -9,12 +11,13 @@ import re
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
+from typing import Any, Literal
 from urllib.parse import urljoin
 
 import httpx
 from rapidfuzz import fuzz
 
-from core.models import LyricsSource
+from core.models import LyricsCandidate, LyricsSource
 
 logger = logging.getLogger(__name__)
 
@@ -365,11 +368,14 @@ async def search_netease_song(
         results: list[dict] = []
         for s in songs:
             artists = ", ".join(a.get("name", "") for a in (s.get("artists") or []) if a.get("name"))
+            album_obj = s.get("album") or {}
+            album_name = str(album_obj.get("name") or "") if isinstance(album_obj, dict) else ""
             results.append(
                 {
                     "id": int(s["id"]),
                     "title": str(s.get("name") or ""),
                     "artist": artists,
+                    "album": album_name,
                     "duration_ms": int(s.get("duration") or 0),
                 }
             )
@@ -1357,3 +1363,514 @@ async def resolve_lyrics(
         title=cleaned_title,
         artist=cleaned_artist or artist,
     )
+
+
+# ---------------------------------------------------------------------------
+# M3.1: 多源候选歌词并发预览 (--search-lyrics)
+# ---------------------------------------------------------------------------
+
+_MAX_DETAIL_FETCH_PER_SOURCE = 4
+_DURATION_MISMATCH_THRESHOLD_MS = 30_000
+_DURATION_MISMATCH_RATIO = 0.72
+
+
+def _format_lrc_timestamp(ms: int) -> str:
+    safe_ms = max(0, int(ms))
+    minutes = safe_ms // 60_000
+    seconds = (safe_ms % 60_000) // 1000
+    centis = (safe_ms % 1000) // 10
+    return f"[{minutes:02d}:{seconds:02d}.{centis:02d}]"
+
+
+def _lines_to_lrc_text(lines: list[RawLyricLine], *, has_timestamps: bool) -> str:
+    """将解析后的歌词行转为可被 --lyrics 100% 消费的标准 LRC 或纯文本。"""
+    out: list[str] = []
+    for ln in lines:
+        text = ln.text.strip()
+        if not text:
+            continue
+        if has_timestamps and ln.start_ms is not None:
+            out.append(f"{_format_lrc_timestamp(ln.start_ms)}{text}")
+        else:
+            out.append(text)
+    return "\n".join(out)
+
+
+def _compute_duration_check(
+    candidate_duration_ms: int | None,
+    target_duration_sec: float | None,
+) -> tuple[float | None, bool | None]:
+    """按双向防呆规则计算时长差值与片段错版预警。
+
+    - 无候选时长（如 UtaTen/Uta-Net 纯文本）或未传入 target_duration_sec 时返回 (None, None)，绝不误报。
+    - 有候选时长且传入 target_duration_sec > 0 时：
+      |cand_ms - target_ms| > 30000 且 min/max < 0.72 判定为 True。
+    """
+    if target_duration_sec is None or target_duration_sec <= 0:
+        return None, None
+    if candidate_duration_ms is None or candidate_duration_ms <= 0:
+        return None, None
+
+    target_ms = int(round(target_duration_sec * 1000.0))
+    if target_ms <= 0:
+        return None, None
+
+    delta_sec = round((candidate_duration_ms - target_ms) / 1000.0, 1)
+    diff_ms = abs(candidate_duration_ms - target_ms)
+    ratio = min(candidate_duration_ms, target_ms) / max(candidate_duration_ms, target_ms)
+    mismatch = diff_ms > _DURATION_MISMATCH_THRESHOLD_MS and ratio < _DURATION_MISMATCH_RATIO
+    return delta_sec, mismatch
+
+
+def _build_candidate(
+    *,
+    cand_id: str,
+    source: Literal["netease", "lrclib", "utaten", "utanet"],
+    title: str,
+    artist: str,
+    album: str,
+    lines: list[RawLyricLine],
+    raw_lrc_text: str,
+    api_duration_ms: int | None,
+    target_duration_sec: float | None,
+    netease_id: int | None = None,
+) -> LyricsCandidate | None:
+    non_empty_lines = [ln for ln in lines if ln.text.strip()]
+    if not non_empty_lines:
+        return None
+
+    has_timestamps = any(ln.start_ms is not None for ln in non_empty_lines)
+    lyrics_span_ms = 0
+    if has_timestamps:
+        end_candidates = [
+            ln.end_ms if ln.end_ms is not None else (ln.start_ms or 0)
+            for ln in non_empty_lines
+            if ln.start_ms is not None
+        ]
+        if end_candidates:
+            lyrics_span_ms = max(end_candidates)
+
+    duration_ms: int | None = None
+    if api_duration_ms is not None and api_duration_ms > 0:
+        duration_ms = int(api_duration_ms)
+    elif lyrics_span_ms > 0:
+        duration_ms = int(lyrics_span_ms)
+
+    lrc_text = raw_lrc_text.strip()
+    if not lrc_text:
+        lrc_text = _lines_to_lrc_text(non_empty_lines, has_timestamps=has_timestamps)
+
+    preview_lines = [ln.text.strip() for ln in non_empty_lines[:5]]
+    delta_sec, mismatch = _compute_duration_check(duration_ms, target_duration_sec)
+
+    return LyricsCandidate(
+        id=cand_id,
+        source=source,
+        title=title.strip(),
+        artist=artist.strip(),
+        album=album.strip(),
+        duration_ms=duration_ms,
+        line_count=len(non_empty_lines),
+        has_timestamps=has_timestamps,
+        preview_lines=preview_lines,
+        lrc_text=lrc_text,
+        netease_id=netease_id,
+        duration_delta_sec=delta_sec,
+        duration_mismatch_warning=mismatch,
+    )
+
+
+async def _fetch_netease_lyric_detail(
+    song_id: int,
+    *,
+    timeout: float,
+    client: httpx.AsyncClient,
+) -> tuple[list[RawLyricLine], str]:
+    """拉取网易云单曲歌词，返回 (解析行, 兼容 --lyrics 的 LRC 文本)。"""
+    resp = await client.get(
+        "https://music.163.com/api/song/lyric",
+        params={"id": song_id, "lv": 1, "tv": 1, "yv": 1},
+        headers=_NETEASE_HEADERS,
+        timeout=timeout,
+    )
+    resp.raise_for_status()
+    payload = resp.json()
+    yrc_raw = str((payload.get("yrc") or {}).get("lyric") or "").strip()
+    lrc_raw = str((payload.get("lrc") or {}).get("lyric") or "").strip()
+
+    lines: list[RawLyricLine] = []
+    if yrc_raw:
+        lines = parse_yrc(yrc_raw)
+    if not lines and lrc_raw:
+        lines = parse_lrc(lrc_raw)
+    if not lines:
+        return [], ""
+
+    # 若官方提供了标准 LRC 原文则直接保留；若仅有 YRC 则转为标准 [mm:ss.xx] LRC 便于 --lyrics 消费
+    if lrc_raw and _LRC_TIME_RE.search(lrc_raw):
+        return lines, lrc_raw
+    return lines, _lines_to_lrc_text(lines, has_timestamps=True)
+
+
+async def _search_netease_candidates(
+    *,
+    query: str,
+    title: str,
+    artist: str,
+    target_duration_sec: float | None,
+    timeout: float,
+    client: httpx.AsyncClient,
+) -> list[LyricsCandidate]:
+    search_q = query.strip() or f"{title} {artist}".strip() or title.strip()
+    if not search_q:
+        return []
+
+    matches = await search_netease_song(
+        search_q,
+        limit=_MAX_DETAIL_FETCH_PER_SOURCE,
+        timeout=timeout,
+        client=client,
+    )
+    results: list[LyricsCandidate] = []
+    for match in matches[:_MAX_DETAIL_FETCH_PER_SOURCE]:
+        song_id = int(match["id"])
+        try:
+            lines, lrc_text = await _fetch_netease_lyric_detail(
+                song_id,
+                timeout=timeout,
+                client=client,
+            )
+        except Exception as exc:
+            logger.debug("网易云候选 %s 歌词拉取失败，跳过: %s", song_id, exc)
+            continue
+        if not lines:
+            continue
+        cand = _build_candidate(
+            cand_id=f"netease:{song_id}",
+            source="netease",
+            title=str(match.get("title") or title),
+            artist=str(match.get("artist") or artist),
+            album=str(match.get("album") or ""),
+            lines=lines,
+            raw_lrc_text=lrc_text,
+            api_duration_ms=int(match.get("duration_ms") or 0) or None,
+            target_duration_sec=target_duration_sec,
+            netease_id=song_id,
+        )
+        if cand is not None:
+            results.append(cand)
+    return results
+
+
+async def _search_lrclib_candidates(
+    *,
+    query: str,
+    title: str,
+    artist: str,
+    target_duration_sec: float | None,
+    timeout: float,
+    client: httpx.AsyncClient,
+) -> list[LyricsCandidate]:
+    param_variants: list[dict[str, str]] = []
+    if title.strip() and artist.strip():
+        param_variants.append({"track_name": title.strip(), "artist_name": artist.strip()})
+    fallback_q = query.strip() or f"{title} {artist}".strip() or title.strip()
+    if fallback_q:
+        param_variants.append({"q": fallback_q})
+    if not param_variants:
+        return []
+
+    raw_items: list[dict] = []
+    for params in param_variants:
+        resp = await client.get(
+            "https://lrclib.net/api/search",
+            params=params,
+            headers=_LRCLIB_HEADERS,
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        if isinstance(data, list) and data:
+            raw_items = data
+            break
+
+    results: list[LyricsCandidate] = []
+    for item in raw_items:
+        if not isinstance(item, dict) or item.get("instrumental"):
+            continue
+        synced = str(item.get("syncedLyrics") or "").strip()
+        plain = str(item.get("plainLyrics") or "").strip()
+        lines: list[RawLyricLine] = []
+        raw_text = ""
+        if synced:
+            lines = parse_lrc(synced)
+            raw_text = synced
+        if not lines and plain:
+            lines = parse_plain_lyrics(plain)
+            raw_text = plain
+        if not lines:
+            continue
+
+        item_id = item.get("id")
+        if item_id is not None and str(item_id).strip():
+            cand_id = f"lrclib:{item_id}"
+        else:
+            digest = hashlib.sha1(
+                f"{item.get('trackName','')}|{item.get('artistName','')}|{raw_text[:80]}".encode("utf-8")
+            ).hexdigest()[:12]
+            cand_id = f"lrclib:{digest}"
+
+        dur_val = item.get("duration")
+        api_dur_ms = int(round(float(dur_val) * 1000)) if dur_val and float(dur_val) > 0 else None
+
+        cand = _build_candidate(
+            cand_id=cand_id,
+            source="lrclib",
+            title=str(item.get("trackName") or item.get("name") or title),
+            artist=str(item.get("artistName") or artist),
+            album=str(item.get("albumName") or ""),
+            lines=lines,
+            raw_lrc_text=raw_text,
+            api_duration_ms=api_dur_ms,
+            target_duration_sec=target_duration_sec,
+        )
+        if cand is not None:
+            results.append(cand)
+        if len(results) >= 6:
+            break
+    return results
+
+
+async def _search_utaten_candidates(
+    *,
+    query: str,
+    title: str,
+    artist: str,
+    target_duration_sec: float | None,
+    timeout: float,
+    client: httpx.AsyncClient,
+) -> list[LyricsCandidate]:
+    search_title = title.strip() or query.strip()
+    if not search_title:
+        return []
+
+    params: dict[str, str] = {"title": search_title}
+    if artist.strip():
+        params["artist_name"] = artist.strip()
+
+    resp = await client.get(
+        "https://utaten.com/search",
+        params=params,
+        headers=_JP_WEB_HEADERS,
+        timeout=timeout,
+    )
+    resp.raise_for_status()
+    items = parse_utaten_search_html(resp.text)
+    if not items and artist.strip():
+        resp = await client.get(
+            "https://utaten.com/search",
+            params={"title": search_title},
+            headers=_JP_WEB_HEADERS,
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        items = parse_utaten_search_html(resp.text)
+
+    results: list[LyricsCandidate] = []
+    for item in items[:_MAX_DETAIL_FETCH_PER_SOURCE]:
+        href = item["href"]
+        slug = href.strip("/").split("/")[-1]
+        page_url = urljoin("https://utaten.com/", href)
+        try:
+            page_resp = await client.get(page_url, headers=_JP_WEB_HEADERS, timeout=timeout)
+            page_resp.raise_for_status()
+        except Exception as exc:
+            logger.debug("UtaTen 候选 %s 详情拉取失败，跳过: %s", slug, exc)
+            continue
+        lines = parse_utaten_lyric_html(page_resp.text)
+        if not lines:
+            continue
+        cand = _build_candidate(
+            cand_id=f"utaten:{slug}",
+            source="utaten",
+            title=item["title"] or search_title,
+            artist=artist,
+            album="",
+            lines=lines,
+            raw_lrc_text="",
+            api_duration_ms=None,
+            target_duration_sec=target_duration_sec,
+        )
+        if cand is not None:
+            results.append(cand)
+    return results
+
+
+async def _search_utanet_candidates(
+    *,
+    query: str,
+    title: str,
+    artist: str,
+    target_duration_sec: float | None,
+    timeout: float,
+    client: httpx.AsyncClient,
+) -> list[LyricsCandidate]:
+    search_title = title.strip() or query.strip()
+    if not search_title:
+        return []
+
+    resp = await client.get(
+        "https://www.uta-net.com/search/",
+        params={"Keyword": search_title, "Aselect": "2"},
+        headers=_JP_WEB_HEADERS,
+        timeout=timeout,
+    )
+    resp.raise_for_status()
+    items = parse_utanet_search_html(resp.text)
+
+    results: list[LyricsCandidate] = []
+    for item in items[:_MAX_DETAIL_FETCH_PER_SOURCE]:
+        href = item["href"]
+        song_slug = href.strip("/").split("/")[-1]
+        page_url = urljoin("https://www.uta-net.com/", href)
+        try:
+            page_resp = await client.get(page_url, headers=_JP_WEB_HEADERS, timeout=timeout)
+            page_resp.raise_for_status()
+        except Exception as exc:
+            logger.debug("Uta-Net 候选 %s 详情拉取失败，跳过: %s", song_slug, exc)
+            continue
+        lines = parse_utanet_lyric_html(page_resp.text)
+        if not lines:
+            continue
+        cand = _build_candidate(
+            cand_id=f"utanet:{song_slug}",
+            source="utanet",
+            title=item["title"] or search_title,
+            artist=artist,
+            album="",
+            lines=lines,
+            raw_lrc_text="",
+            api_duration_ms=None,
+            target_duration_sec=target_duration_sec,
+        )
+        if cand is not None:
+            results.append(cand)
+    return results
+
+
+async def search_lyrics_candidates(
+    *,
+    query: str = "",
+    title: str = "",
+    artist: str = "",
+    duration_sec: float | None = None,
+    limit: int = 10,
+    timeout_seconds: float = 10.0,
+    client: httpx.AsyncClient | None = None,
+) -> tuple[list[LyricsCandidate], dict[str, str]]:
+    """并发聚合多源候选歌词供用户预览挑选，单源失败或超时绝不拖垮其余源。"""
+    raw_query = query.strip()
+    raw_title = title.strip()
+    raw_artist = artist.strip()
+
+    if not raw_query and not raw_title and not raw_artist:
+        raise ValueError("请至少提供 --query 或 --title / --artist 搜索关键词。")
+
+    if raw_title:
+        cleaned_title, cleaned_artist = extract_search_query(raw_title, raw_artist)
+    elif raw_query:
+        cleaned_title, cleaned_artist = extract_search_query(raw_query, raw_artist)
+    else:
+        cleaned_title, cleaned_artist = raw_artist, ""
+
+    effective_query = raw_query or f"{cleaned_title} {cleaned_artist}".strip() or cleaned_title
+    safe_limit = max(1, int(limit))
+
+    owns_client = client is None
+    http_client = client or httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=True)
+    source_errors: dict[str, str] = {}
+
+    async def _run_source(name: str, coro: Any) -> list[LyricsCandidate]:
+        try:
+            return await asyncio.wait_for(coro, timeout=timeout_seconds + 2.0)
+        except Exception as exc:  # noqa: BLE001
+            err_msg = f"{type(exc).__name__}: {exc}"
+            logger.warning("候选词源 [%s] 检索失败，已忽略: %s", name, err_msg)
+            source_errors[name] = err_msg
+            return []
+
+    try:
+        batches = await asyncio.gather(
+            _run_source(
+                "netease",
+                _search_netease_candidates(
+                    query=effective_query,
+                    title=cleaned_title,
+                    artist=cleaned_artist,
+                    target_duration_sec=duration_sec,
+                    timeout=timeout_seconds,
+                    client=http_client,
+                ),
+            ),
+            _run_source(
+                "lrclib",
+                _search_lrclib_candidates(
+                    query=effective_query,
+                    title=cleaned_title,
+                    artist=cleaned_artist,
+                    target_duration_sec=duration_sec,
+                    timeout=timeout_seconds,
+                    client=http_client,
+                ),
+            ),
+            _run_source(
+                "utaten",
+                _search_utaten_candidates(
+                    query=effective_query,
+                    title=cleaned_title,
+                    artist=cleaned_artist,
+                    target_duration_sec=duration_sec,
+                    timeout=timeout_seconds,
+                    client=http_client,
+                ),
+            ),
+            _run_source(
+                "utanet",
+                _search_utanet_candidates(
+                    query=effective_query,
+                    title=cleaned_title,
+                    artist=cleaned_artist,
+                    target_duration_sec=duration_sec,
+                    timeout=timeout_seconds,
+                    client=http_client,
+                ),
+            ),
+        )
+    finally:
+        if owns_client:
+            await http_client.aclose()
+
+    deduped: list[LyricsCandidate] = []
+    seen_ids: set[str] = set()
+    for batch in batches:
+        for cand in batch:
+            if cand.id in seen_ids:
+                continue
+            seen_ids.add(cand.id)
+            deduped.append(cand)
+
+    source_rank = {"netease": 0, "lrclib": 1, "utaten": 2, "utanet": 3}
+    compare_title = cleaned_title or effective_query
+
+    def _sort_key(c: LyricsCandidate) -> tuple[float, int]:
+        score = _title_similarity(compare_title, c.title)
+        if c.has_timestamps:
+            score += 15.0
+        if c.duration_mismatch_warning is True:
+            score -= 25.0
+        elif c.duration_delta_sec is not None and abs(c.duration_delta_sec) <= 5.0:
+            score += 10.0
+        return (-score, source_rank.get(c.source, 9))
+
+    deduped.sort(key=_sort_key)
+    return deduped[:safe_limit], source_errors

@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import '../models/library_index.dart';
 import '../services/storage.dart';
 import 'practice_page.dart';
+import 'settings_page.dart';
 
 /// 曲库首页：适配 Windows 宽屏网格与 Android 竖屏列表。
 class LibraryPage extends StatefulWidget {
@@ -129,6 +130,21 @@ class _LibraryPageState extends State<LibraryPage> {
     }
   }
 
+  Future<void> _openSettings() async {
+    final prevDir = widget.storage.dataDir;
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => SettingsPage(storage: widget.storage),
+      ),
+    );
+    if (!mounted) return;
+    if (widget.storage.dataDir != prevDir) {
+      await _refreshLibrary();
+    } else {
+      setState(() {});
+    }
+  }
+
   Future<void> _openSong(LibraryIndexEntry entry) async {
     try {
       final bundle = await widget.storage.loadSongBundle(entry.songId);
@@ -226,6 +242,12 @@ class _LibraryPageState extends State<LibraryPage> {
               tooltip: '切换 Utae_Data 目录',
               onPressed: _pickDataDirectory,
               icon: const Icon(Icons.folder_open_rounded),
+            ),
+          if (isDesktop)
+            IconButton(
+              tooltip: '引擎设置与体检中心',
+              onPressed: _openSettings,
+              icon: const Icon(Icons.settings_rounded),
             ),
           IconButton(
             tooltip: '刷新曲库',
