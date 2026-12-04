@@ -300,7 +300,7 @@ class EngineRunner {
 
   String? _findInPath(String name) {
     if (_pathFinder != null) {
-      return _pathFinder!(name);
+      return _pathFinder(name);
     }
     final pathEnv = Platform.environment['PATH'] ?? Platform.environment['Path'] ?? '';
     if (pathEnv.isEmpty) return null;
@@ -403,7 +403,7 @@ class EngineRunner {
     final env = _buildEnvironment();
 
     if (_commandExecutor != null) {
-      return _commandExecutor!(
+      return _commandExecutor(
         exe,
         args,
         workingDirectory: workDir,
