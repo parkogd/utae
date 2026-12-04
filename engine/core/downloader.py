@@ -6,7 +6,7 @@ import logging
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from PIL import Image
 
@@ -234,3 +234,96 @@ def acquire_from_local_file(
         duration_ms=audio_info["duration_ms"],
         source_url="",
     )
+
+
+def _apply_bilibili_cookie_options(opts: dict[str, Any], bilibili_cfg: BilibiliConfig) -> None:
+    """为 yt-dlp 参数注入 B 站 Cookie 配置（支持文件或浏览器提取）。"""
+    if bilibili_cfg.cookies_file:
+        cookie_path = Path(bilibili_cfg.cookies_file)
+        if cookie_path.is_file():
+            opts["cookiefile"] = str(cookie_path)
+        else:
+            logger.warning("配置的 B 站 cookies_file 不存在，将忽略: %s", cookie_path)
+    elif bilibili_cfg.cookies_from_browser:
+        opts["cookiesfrombrowser"] = (bilibili_cfg.cookies_from_browser.strip(),)
+
+
+def inspect_media_from_url(
+    url: str,
+    bilibili_cfg: BilibiliConfig,
+) -> dict[str, Any]:
+    """只读探测在线链接元数据（使用 yt-dlp extract_info(download=False)，绝不下载音视频）。"""
+    import yt_dlp
+
+    cleaned_url = url.strip()
+    if not cleaned_url:
+        raise ValueError("在线链接不能为空。")
+
+    opts: dict[str, Any] = {
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "skip_download": True,
+        "http_headers": {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Referer": "https://www.bilibili.com/",
+        },
+    }
+    _apply_bilibili_cookie_options(opts, bilibili_cfg)
+
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(cleaned_url, download=False)
+
+    if not isinstance(info, dict) or not info:
+        raise RuntimeError(f"yt-dlp 未能解析该链接的元数据: {cleaned_url}")
+
+    raw_dur = info.get("duration")
+    duration_sec: float | None = None
+    if isinstance(raw_dur, (int, float)) and raw_dur > 0:
+        duration_sec = round(float(raw_dur), 3)
+
+    title = str(info.get("title") or "").strip()
+    artist = str(
+        info.get("artist") or info.get("creator") or info.get("uploader") or ""
+    ).strip()
+    thumbnail_url = str(info.get("thumbnail") or "").strip()
+
+    return {
+        "title": title,
+        "artist": artist,
+        "duration_sec": duration_sec,
+        "source_type": "url",
+        "thumbnail_url": thumbnail_url,
+    }
+
+
+def inspect_media_from_local_file(
+    local_audio_path: str | Path,
+    *,
+    ffmpeg_path: str = "",
+) -> dict[str, Any]:
+    """只读探测本地音频文件的标题与时长（复用 ffprobe，不拷贝或写入文件）。"""
+    src = Path(local_audio_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"本地音频文件不存在: {src}")
+    if src.suffix.lower() not in SUPPORTED_LOCAL_EXTENSIONS:
+        raise ValueError(
+            f"不支持的音频格式 '{src.suffix}'，支持格式: {sorted(SUPPORTED_LOCAL_EXTENSIONS)}"
+        )
+
+    audio_info = probe_audio_info(src, ffmpeg_path=ffmpeg_path)
+    dur_ms = int(audio_info.get("duration_ms") or 0)
+    duration_sec = round(dur_ms / 1000.0, 3) if dur_ms > 0 else None
+
+    return {
+        "title": src.stem,
+        "artist": "",
+        "duration_sec": duration_sec,
+        "source_type": "local_audio",
+        "thumbnail_url": "",
+    }

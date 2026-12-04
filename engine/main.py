@@ -43,7 +43,12 @@ from core.aligner import (
     infer_alignment_quality,
 )
 from core.config import load_engine_config
-from core.downloader import acquire_from_local_file, acquire_from_url
+from core.downloader import (
+    acquire_from_local_file,
+    acquire_from_url,
+    inspect_media_from_local_file,
+    inspect_media_from_url,
+)
 from core.llm_analyzer import AnalysisBackend, CloudLLMAnalyzer, analyze_lyrics_with_llm
 from core.local_llm_analyzer import LocalLLMAnalyzer
 from core.local_nlp_analyzer import LocalNLPAnalyzer
@@ -484,6 +489,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--clean-models", action="store_true", help="清理 {data_dir}/models/ 下的外置模型与缓存")
     parser.add_argument("--search-lyrics", action="store_true", help="只读模式：多源并发搜索候选歌词并输出 JSON 事件")
+    parser.add_argument("--inspect-media", action="store_true", help="只读模式：探测在线链接或本地音频的歌名、歌手与时长并输出 JSON")
     parser.add_argument("--query", default="", help="配合 --search-lyrics：自由搜索关键词（可省略而使用 --title/--artist）")
     parser.add_argument("--duration-sec", type=float, default=None, help="配合 --search-lyrics：目标音频时长（秒），用于片段错版预警")
     parser.add_argument("--limit", type=int, default=10, help="配合 --search-lyrics：最多返回的候选歌词条数（默认 10）")
@@ -699,6 +705,28 @@ def _main_impl(argv: list[str] | None, out: TextIO) -> int:
             return 0
 
         return _run_tool(reporter, "search_lyrics", _search_lyrics)
+
+    # 只读模式：--inspect-media 媒体元数据探测（不下载音频、不写 library_index.json、不建模型目录）
+    if args.inspect_media:
+        def _inspect_media() -> int:
+            raw_url = (args.url or "").strip()
+            raw_audio = (args.audio or "").strip()
+            if not raw_url and not raw_audio:
+                raise ValueError("使用 --inspect-media 时请提供 --url 或 --audio。")
+            if raw_audio:
+                payload = inspect_media_from_local_file(
+                    raw_audio,
+                    ffmpeg_path=config.ffmpeg_path,
+                )
+            else:
+                payload = inspect_media_from_url(
+                    raw_url,
+                    config.bilibili,
+                )
+            _write_json(out, payload)
+            return 0
+
+        return _run_tool(reporter, "inspect_media", _inspect_media)
 
     # 强制模型缓存外置至 {data_dir}/models/ 并应用国内镜像开关
     configure_model_cache(data_dir, use_cn_mirror=config.use_cn_mirror)

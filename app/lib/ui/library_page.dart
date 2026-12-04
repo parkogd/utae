@@ -4,9 +4,18 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 
 import '../models/library_index.dart';
+import '../services/engine_runner.dart';
 import '../services/storage.dart';
+import 'create_song_page.dart';
+import 'engine_task_dialog.dart';
 import 'practice_page.dart';
 import 'settings_page.dart';
+
+enum _DesktopSongAction {
+  exportUtae,
+  upgradeAudio,
+  upgradeAnalysis,
+}
 
 /// 曲库首页：适配 Windows 宽屏网格与 Android 竖屏列表。
 class LibraryPage extends StatefulWidget {
@@ -21,8 +30,12 @@ class LibraryPage extends StatefulWidget {
 class _LibraryPageState extends State<LibraryPage> {
   bool _loading = true;
   bool _importing = false;
+  bool _exporting = false;
   String? _errorMessage;
   List<LibraryIndexEntry> _songs = const [];
+
+  bool get _isDesktop =>
+      Platform.isWindows || Platform.isLinux || Platform.isMacOS;
 
   @override
   void initState() {
@@ -145,6 +158,136 @@ class _LibraryPageState extends State<LibraryPage> {
     }
   }
 
+  Future<void> _openCreateSong() async {
+    if (!_isDesktop) return;
+    if (!widget.storage.hasConfiguredDataDir) {
+      _showSnack('请先选择 Utae_Data 数据目录后再制作新歌');
+      return;
+    }
+    await Navigator.of(context).push<bool>(
+      MaterialPageRoute<bool>(
+        builder: (_) => CreateSongPage(storage: widget.storage),
+      ),
+    );
+    if (!mounted) return;
+    await _refreshLibrary();
+  }
+
+  static String _sanitizeFileName(String rawName, {required String fallback}) {
+    final cleaned = rawName
+        .replaceAll(RegExp(r'[<>:"/\\|?*\x00-\x1F]'), '_')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    final trimmedDots = cleaned.replaceAll(RegExp(r'^[.\s]+|[.\s]+$'), '');
+    return trimmedDots.isEmpty ? fallback : trimmedDots;
+  }
+
+  Future<EngineRunner?> _prepareDesktopRunner() async {
+    if (!_isDesktop) return null;
+    final runner = EngineRunner(storage: widget.storage);
+    await runner.loadOverrides();
+    final status = runner.detectEnvironment();
+    if (!mounted) return null;
+    if (!status.isReady) {
+      _showSnack(
+        status.guidanceMessage.isNotEmpty
+            ? status.guidanceMessage
+            : 'Python 制歌引擎未就绪，请先前往「引擎设置」完成配置',
+        isError: true,
+      );
+      return null;
+    }
+    return runner;
+  }
+
+  Future<void> _handleDesktopSongAction(
+    LibraryIndexEntry entry,
+    _DesktopSongAction action,
+  ) async {
+    if (!_isDesktop) return;
+    switch (action) {
+      case _DesktopSongAction.exportUtae:
+        await _exportSongUtae(entry);
+      case _DesktopSongAction.upgradeAudio:
+        await _upgradeSongAudio(entry);
+      case _DesktopSongAction.upgradeAnalysis:
+        await _upgradeSongAnalysis(entry);
+    }
+  }
+
+  Future<void> _exportSongUtae(LibraryIndexEntry entry) async {
+    if (_exporting) return;
+    final runner = await _prepareDesktopRunner();
+    if (runner == null || !mounted) return;
+
+    final safeBase = _sanitizeFileName(entry.title, fallback: entry.songId);
+    final selectedPath = await FilePicker.platform.saveFile(
+      dialogTitle: '导出 .utae 分享包',
+      fileName: '$safeBase.utae',
+      type: FileType.custom,
+      allowedExtensions: const ['utae'],
+    );
+    if (selectedPath == null || selectedPath.trim().isEmpty) return;
+
+    var outPath = selectedPath.trim();
+    if (!outPath.toLowerCase().endsWith('.utae')) {
+      outPath = '$outPath.utae';
+    }
+
+    if (!mounted) return;
+    setState(() => _exporting = true);
+    try {
+      await runner.exportUtae(entry.songId, outPath);
+      if (!mounted) return;
+      _showSnack('已导出 .utae 分享包：$outPath');
+    } catch (e) {
+      if (!mounted) return;
+      _showSnack('导出失败：$e', isError: true);
+    } finally {
+      if (mounted) {
+        setState(() => _exporting = false);
+      }
+    }
+  }
+
+  Future<void> _upgradeSongAudio(LibraryIndexEntry entry) async {
+    final runner = await _prepareDesktopRunner();
+    if (runner == null || !mounted) return;
+
+    final result = await EngineTaskDialog.show(
+      context,
+      title: '升级为双轨人声分离',
+      subtitle: '歌曲：《${entry.title}》（${entry.songId}）· 保留原翻译、词典与个人笔记',
+      runner: runner,
+      streamBuilder: () => runner.upgradeAudioStream(entry.songId),
+    );
+    if (!mounted) return;
+    if (result != null && result.succeeded) {
+      await _refreshLibrary();
+      if (!mounted) return;
+      _showSnack('《${entry.title}》已无损升级为双轨混音');
+    }
+  }
+
+  Future<void> _upgradeSongAnalysis(LibraryIndexEntry entry) async {
+    final runner = await _prepareDesktopRunner();
+    if (runner == null || !mounted) return;
+
+    final result = await EngineTaskDialog.show(
+      context,
+      title: '无损重新解析歌词',
+      subtitle: '歌曲：《${entry.title}》（${entry.songId}）· 复用现有音轨与时间轴，绝不触碰个人笔记',
+      runner: runner,
+      streamBuilder: () => runner.upgradeAnalysisStream(entry.songId),
+    );
+    if (!mounted) return;
+    if (result != null && result.succeeded) {
+      await _refreshLibrary();
+      if (!mounted) return;
+      _showSnack('《${entry.title}》歌词解析已无损更新');
+    }
+  }
+
   Future<void> _openSong(LibraryIndexEntry entry) async {
     try {
       final bundle = await widget.storage.loadSongBundle(entry.songId);
@@ -185,7 +328,7 @@ class _LibraryPageState extends State<LibraryPage> {
   @override
   Widget build(BuildContext context) {
     final hasDir = widget.storage.hasConfiguredDataDir;
-    final isDesktop = Platform.isWindows || Platform.isLinux || Platform.isMacOS;
+    final isDesktop = _isDesktop;
 
     return Scaffold(
       appBar: AppBar(
@@ -220,7 +363,16 @@ class _LibraryPageState extends State<LibraryPage> {
           ],
         ),
         actions: [
-          if (_importing)
+          if (isDesktop && hasDir)
+            Padding(
+              padding: const EdgeInsets.only(right: 6),
+              child: FilledButton.tonalIcon(
+                onPressed: _openCreateSong,
+                icon: const Icon(Icons.add_circle_outline_rounded, size: 18),
+                label: const Text('制作新歌'),
+              ),
+            ),
+          if (_importing || _exporting)
             const Padding(
               padding: EdgeInsets.symmetric(horizontal: 12),
               child: Center(
@@ -351,10 +503,23 @@ class _LibraryPageState extends State<LibraryPage> {
                 style: TextStyle(color: Colors.white60),
               ),
               const SizedBox(height: 20),
-              FilledButton.icon(
-                onPressed: _importUtae,
-                icon: const Icon(Icons.file_open_rounded),
-                label: const Text('导入 .utae 歌曲包'),
+              Wrap(
+                spacing: 12,
+                runSpacing: 10,
+                alignment: WrapAlignment.center,
+                children: [
+                  if (_isDesktop)
+                    FilledButton.icon(
+                      onPressed: _openCreateSong,
+                      icon: const Icon(Icons.add_circle_outline_rounded),
+                      label: const Text('制作新歌'),
+                    ),
+                  FilledButton.tonalIcon(
+                    onPressed: _importUtae,
+                    icon: const Icon(Icons.file_open_rounded),
+                    label: const Text('导入 .utae 歌曲包'),
+                  ),
+                ],
               ),
             ],
           ),
@@ -465,7 +630,48 @@ class _LibraryPageState extends State<LibraryPage> {
                   ],
                 ),
               ),
-              const Icon(Icons.chevron_right_rounded, color: Colors.white38),
+              if (_isDesktop)
+                PopupMenuButton<_DesktopSongAction>(
+                  tooltip: '更多操作',
+                  icon: const Icon(Icons.more_vert_rounded, color: Colors.white60),
+                  onSelected: (action) => _handleDesktopSongAction(entry, action),
+                  itemBuilder: (_) => [
+                    const PopupMenuItem<_DesktopSongAction>(
+                      value: _DesktopSongAction.exportUtae,
+                      child: ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        leading: Icon(Icons.ios_share_rounded, size: 20),
+                        title: Text('导出 .utae 分享包'),
+                      ),
+                    ),
+                    if (!entry.isDualTrack)
+                      const PopupMenuItem<_DesktopSongAction>(
+                        value: _DesktopSongAction.upgradeAudio,
+                        child: ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          leading: Icon(
+                            Icons.graphic_eq_rounded,
+                            size: 20,
+                            color: Color(0xFF818CF8),
+                          ),
+                          title: Text('升级为双轨人声分离'),
+                        ),
+                      ),
+                    const PopupMenuItem<_DesktopSongAction>(
+                      value: _DesktopSongAction.upgradeAnalysis,
+                      child: ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        leading: Icon(Icons.auto_awesome_rounded, size: 20),
+                        title: Text('无损重新解析歌词'),
+                      ),
+                    ),
+                  ],
+                )
+              else
+                const Icon(Icons.chevron_right_rounded, color: Colors.white38),
             ],
           ),
         ),

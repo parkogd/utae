@@ -31,6 +31,13 @@ typedef CommandExecutor = Future<RawCommandResult> Function(
   Map<String, String>? environment,
   Duration? timeout,
 });
+typedef StreamCommandExecutor = Stream<EngineProgressEvent> Function(
+  String executable,
+  List<String> arguments, {
+  String? workingDirectory,
+  Map<String, String>? environment,
+  Duration? timeout,
+});
 
 /// Windows/桌面端专属：按需拉起 Python 制歌引擎子进程与流式 JSON 解析服务。
 ///
@@ -42,6 +49,7 @@ class EngineRunner {
   static const String prefPythonOverrideKey = 'utae_engine_python_override';
   static const String prefEngineDirOverrideKey = 'utae_engine_dir_override';
   static const int _maxStderrTailLines = 40;
+  static const List<String> _coreVenvPackages = ['httpx', 'pydantic'];
 
   final StorageService storage;
   final bool? _isDesktopOverride;
@@ -50,6 +58,7 @@ class EngineRunner {
   final FileExistsChecker _fileExists;
   final PathExecutableFinder? _pathFinder;
   final CommandExecutor? _commandExecutor;
+  final StreamCommandExecutor? _streamExecutor;
 
   String? _manualPythonPath;
   String? _manualEngineDir;
@@ -63,6 +72,7 @@ class EngineRunner {
     FileExistsChecker? fileExists,
     PathExecutableFinder? pathFinder,
     CommandExecutor? commandExecutor,
+    StreamCommandExecutor? streamExecutor,
     String? initialManualPythonPath,
     String? initialManualEngineDir,
   })  : _isDesktopOverride = isDesktopOverride,
@@ -71,6 +81,7 @@ class EngineRunner {
         _fileExists = fileExists ?? _defaultFileExists,
         _pathFinder = pathFinder,
         _commandExecutor = commandExecutor,
+        _streamExecutor = streamExecutor,
         _manualPythonPath = initialManualPythonPath,
         _manualEngineDir = initialManualEngineDir;
 
@@ -179,11 +190,11 @@ class EngineRunner {
     );
     final currentDir = _currentDirectoryOverride ?? Directory.current.path;
 
-    // 1. 同级打包目录：<exeDir>/engine/.venv/Scripts/python.exe + <exeDir>/engine/main.py
+    // 1. 同级打包目录：<exeDir>/engine/.venv/Scripts/python.exe + 核心依赖 + <exeDir>/engine/main.py
     final bundledEngineDir = p.join(exeDir, 'engine');
     final bundledVenvPy = _venvPythonPath(bundledEngineDir);
     final bundledMain = p.join(bundledEngineDir, 'main.py');
-    if (_fileExists(bundledVenvPy) && _fileExists(bundledMain)) {
+    if (_isValidVenvEngine(bundledEngineDir)) {
       return EngineEnvironmentStatus(
         isReady: true,
         source: EngineEnvironmentSource.bundled,
@@ -200,7 +211,7 @@ class EngineRunner {
       if (hit != null) return hit;
     }
 
-    // 3. 便携包/源码内存在 engine/main.py + 系统 PATH 中的 uv 或 python
+    // 3. 便携包/源码内存在 engine/main.py：严禁在无有效 .venv 依赖时盲目回退 uv run --no-sync 造空壳 .venv
     String? portableEngineDir;
     if (_fileExists(bundledMain)) {
       portableEngineDir = p.normalize(bundledEngineDir);
@@ -215,8 +226,10 @@ class EngineRunner {
     }
 
     if (portableEngineDir != null) {
+      final portableHasValidVenvDeps =
+          _hasValidVenvDependencies(portableEngineDir);
       final uvPath = _findInPath('uv');
-      if (uvPath != null) {
+      if (uvPath != null && portableHasValidVenvDeps) {
         return EngineEnvironmentStatus(
           isReady: true,
           source: EngineEnvironmentSource.systemPath,
@@ -226,8 +239,9 @@ class EngineRunner {
           usesUv: true,
         );
       }
+
       final sysPy = _findInPath('python') ?? _findInPath('python3');
-      if (sysPy != null) {
+      if (sysPy != null && _hasValidPythonDependencies(sysPy)) {
         return EngineEnvironmentStatus(
           isReady: true,
           source: EngineEnvironmentSource.systemPath,
@@ -236,13 +250,19 @@ class EngineRunner {
           mainScriptPath: p.normalize(p.join(portableEngineDir, 'main.py')),
         );
       }
+
+      final hasShellVenv = _fileExists(_venvPythonPath(portableEngineDir)) &&
+          !portableHasValidVenvDeps;
+      final guidance = hasShellVenv
+          ? '检测到 $portableEngineDir\\.venv 缺少核心依赖（可能是未完成同步的空虚拟环境）。请在「引擎设置」页手动指定本机已就绪的 engine\\.venv\\Scripts\\python.exe，或在 engine 目录执行 uv sync / setup_env.bat 安装依赖。'
+          : '已找到 engine/main.py（$portableEngineDir），但未检测到包含完整依赖的虚拟环境（.venv）。为避免在便携目录静默创建空 .venv，已拦截自动回退。请在「引擎设置」页手动指定本机 engine\\.venv\\Scripts\\python.exe，或在 engine 目录执行 uv sync / setup_env.bat。';
+
       return EngineEnvironmentStatus(
         isReady: false,
         source: EngineEnvironmentSource.missing,
         engineDir: portableEngineDir,
         mainScriptPath: p.normalize(p.join(portableEngineDir, 'main.py')),
-        guidanceMessage:
-            '已找到 engine/main.py（$portableEngineDir），但未检测到隔离虚拟环境 (.venv) 或系统 PATH 中的 uv/python。请先运行 engine\\setup_env.bat 初始化环境，或在下方手动指定 python.exe。',
+        guidanceMessage: guidance,
       );
     }
 
@@ -261,13 +281,61 @@ class EngineRunner {
     return p.join(engineDir, '.venv', 'bin', 'python');
   }
 
+  bool _hasCorePackagesInSitePackages(String sitePackagesDir) {
+    return _coreVenvPackages.every(
+      (pkg) => _fileExists(p.join(sitePackagesDir, pkg, '__init__.py')),
+    );
+  }
+
+  List<String> _candidateSitePackagesDirs(String envRoot) {
+    if (Platform.isWindows) {
+      return <String>[p.join(envRoot, 'Lib', 'site-packages')];
+    }
+    return <String>[
+      p.join(envRoot, 'lib', 'python3.11', 'site-packages'),
+      p.join(envRoot, 'lib', 'python3.12', 'site-packages'),
+      p.join(envRoot, 'lib', 'python3.13', 'site-packages'),
+      p.join(envRoot, 'lib', 'site-packages'),
+    ];
+  }
+
+  /// 校验 `engineDir/.venv` 是否安装了引擎核心依赖，避免将空壳 `.venv` 误判为就绪。
+  bool _hasValidVenvDependencies(String engineDir) {
+    final venvRoot = p.join(engineDir, '.venv');
+    for (final siteDir in _candidateSitePackagesDirs(venvRoot)) {
+      if (_hasCorePackagesInSitePackages(siteDir)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool _hasValidPythonDependencies(String pythonExePath) {
+    final exeDir = p.dirname(pythonExePath);
+    final dirName = p.basename(exeDir).toLowerCase();
+    final envRoot =
+        (dirName == 'scripts' || dirName == 'bin') ? p.dirname(exeDir) : exeDir;
+    for (final siteDir in _candidateSitePackagesDirs(envRoot)) {
+      if (_hasCorePackagesInSitePackages(siteDir)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool _isValidVenvEngine(String engineDir) {
+    return _fileExists(_venvPythonPath(engineDir)) &&
+        _fileExists(p.join(engineDir, 'main.py')) &&
+        _hasValidVenvDependencies(engineDir);
+  }
+
   EngineEnvironmentStatus? _searchParentForVenvEngine(String startDir) {
     var cursor = p.normalize(startDir);
     for (var depth = 0; depth < 8; depth++) {
       final candidateEngine = p.join(cursor, 'engine');
       final candidatePy = _venvPythonPath(candidateEngine);
       final candidateMain = p.join(candidateEngine, 'main.py');
-      if (_fileExists(candidatePy) && _fileExists(candidateMain)) {
+      if (_isValidVenvEngine(candidateEngine)) {
         return EngineEnvironmentStatus(
           isReady: true,
           source: EngineEnvironmentSource.devParent,
@@ -471,6 +539,7 @@ class EngineRunner {
   }) {
     late StreamController<EngineProgressEvent> controller;
     Process? process;
+    StreamSubscription<EngineProgressEvent>? mockSub;
     Timer? timer;
     final stderrTail = Queue<String>();
 
@@ -478,17 +547,47 @@ class EngineRunner {
       onListen: () async {
         try {
           final (exe, args, workDir) = _buildInvocation(cliArgs);
-          process = await Process.start(
+          final env = _buildEnvironment();
+
+          if (_streamExecutor != null) {
+            mockSub = _streamExecutor(
+              exe,
+              args,
+              workingDirectory: workDir,
+              environment: env,
+              timeout: timeout,
+            ).listen(
+              (evt) {
+                if (!controller.isClosed) {
+                  controller.add(evt);
+                }
+              },
+              onError: (Object err, StackTrace st) {
+                if (!controller.isClosed) {
+                  controller.addError(err, st);
+                }
+              },
+              onDone: () async {
+                if (!controller.isClosed) {
+                  await controller.close();
+                }
+              },
+            );
+            return;
+          }
+
+          final started = await Process.start(
             exe,
             args,
             workingDirectory: workDir,
-            environment: _buildEnvironment(),
+            environment: env,
           );
-          _activeProcess = process;
+          process = started;
+          _activeProcess = started;
 
           if (timeout != null) {
             timer = Timer(timeout, () {
-              process?.kill();
+              started.kill();
               if (!controller.isClosed) {
                 controller.addError(
                   EngineExecutionException(
@@ -501,39 +600,60 @@ class EngineRunner {
             });
           }
 
-          final stdoutSub = process!.stdout
+          var sawLyricsMissing = false;
+          var sawFailedEvent = false;
+          String? lastFailedMsg;
+
+          final stdoutDone = started.stdout
               .transform(utf8.decoder)
               .transform(const LineSplitter())
               .listen((line) {
-            final evt = parseProgressEventLine(line);
-            if (evt != null && !controller.isClosed) {
-              controller.add(evt);
-            }
-          });
+                final evt = parseProgressEventLine(line);
+                if (evt != null && !controller.isClosed) {
+                  if (evt.isLyricsMissing) {
+                    sawLyricsMissing = true;
+                  }
+                  if (evt.isFailed) {
+                    sawFailedEvent = true;
+                    final errText = evt.error?.trim();
+                    lastFailedMsg =
+                        (errText != null && errText.isNotEmpty)
+                            ? errText
+                            : evt.message;
+                  }
+                  controller.add(evt);
+                }
+              })
+              .asFuture<void>();
 
-          final stderrSub = process!.stderr
+          final stderrDone = started.stderr
               .transform(utf8.decoder)
               .transform(const LineSplitter())
               .listen((line) {
-            stderrTail.addLast(line);
-            while (stderrTail.length > _maxStderrTailLines) {
-              stderrTail.removeFirst();
-            }
-          });
+                stderrTail.addLast(line);
+                while (stderrTail.length > _maxStderrTailLines) {
+                  stderrTail.removeFirst();
+                }
+              })
+              .asFuture<void>();
 
-          final code = await process!.exitCode;
-          await stdoutSub.cancel();
-          await stderrSub.cancel();
+          final code = await started.exitCode;
+          await Future.wait([stdoutDone, stderrDone]);
           timer?.cancel();
 
-          if (identical(_activeProcess, process)) {
+          if (identical(_activeProcess, started)) {
             _activeProcess = null;
           }
 
-          if (code != 0 && !controller.isClosed) {
+          // 退出码 2 且已推送 lyrics_missing 事件属于正常缺词拦截，不覆盖为通用异常
+          final isGracefulLyricsMissing = code == 2 && sawLyricsMissing;
+          final failedMsg = lastFailedMsg;
+          if (code != 0 && !isGracefulLyricsMissing && !controller.isClosed) {
             controller.addError(
               EngineExecutionException(
-                '引擎进程异常退出',
+                sawFailedEvent && failedMsg != null && failedMsg.isNotEmpty
+                    ? failedMsg
+                    : '引擎进程异常退出',
                 exitCode: code,
                 stderrTail: stderrTail.join('\n'),
               ),
@@ -552,11 +672,13 @@ class EngineRunner {
       },
       onCancel: () async {
         timer?.cancel();
-        if (process != null) {
+        await mockSub?.cancel();
+        final active = process;
+        if (active != null) {
           try {
-            process!.kill();
+            active.kill();
           } catch (_) {}
-          if (identical(_activeProcess, process)) {
+          if (identical(_activeProcess, active)) {
             _activeProcess = null;
           }
         }
@@ -681,6 +803,142 @@ class EngineRunner {
       );
     }
     return LyricsSearchResult.fromJson(json);
+  }
+
+  /// 只读媒体元数据探测（`--inspect-media --url ...` 或 `--inspect-media --audio ...`）。
+  Future<MediaInspectResult> inspectMedia({
+    String? url,
+    String? audioPath,
+    Duration timeout = const Duration(seconds: 30),
+  }) async {
+    final cleanUrl = url?.trim() ?? '';
+    final cleanAudio = audioPath?.trim() ?? '';
+    if (cleanUrl.isEmpty && cleanAudio.isEmpty) {
+      throw const EngineExecutionException('请提供在线链接或本地音频路径');
+    }
+
+    final args = <String>['--inspect-media'];
+    if (cleanAudio.isNotEmpty) {
+      args.addAll(['--audio', cleanAudio]);
+    } else {
+      args.addAll(['--url', cleanUrl]);
+    }
+
+    final json = await runJsonCommand(args, timeout: timeout);
+    if (json['stage'] == 'failed' || json['status'] == 'failed') {
+      throw EngineExecutionException(
+        _extractFailedMessage(json) ?? '媒体元数据探测失败',
+      );
+    }
+    return MediaInspectResult.fromJson(json);
+  }
+
+  /// 流式执行单曲制作任务（默认不设超时，避免首次拉取模型或本地分离被提前中断）。
+  Stream<EngineProgressEvent> createSongStream({
+    String? url,
+    String? audioPath,
+    String? lyricsPath,
+    String? title,
+    String? artist,
+    String? coverPath,
+    int? neteaseId,
+    bool skipTts = false,
+    bool allowWhisperFallback = false,
+    Duration? timeout,
+  }) {
+    final cleanUrl = url?.trim() ?? '';
+    final cleanAudio = audioPath?.trim() ?? '';
+    if (cleanUrl.isEmpty && cleanAudio.isEmpty) {
+      return Stream<EngineProgressEvent>.error(
+        const EngineExecutionException('请提供在线链接或本地音频路径'),
+      );
+    }
+
+    final args = <String>[];
+    if (cleanAudio.isNotEmpty) {
+      args.addAll(['--audio', cleanAudio]);
+    } else {
+      args.addAll(['--url', cleanUrl]);
+    }
+    if (lyricsPath != null && lyricsPath.trim().isNotEmpty) {
+      args.addAll(['--lyrics', lyricsPath.trim()]);
+    }
+    if (title != null && title.trim().isNotEmpty) {
+      args.addAll(['--title', title.trim()]);
+    }
+    if (artist != null && artist.trim().isNotEmpty) {
+      args.addAll(['--artist', artist.trim()]);
+    }
+    if (coverPath != null && coverPath.trim().isNotEmpty) {
+      args.addAll(['--cover', coverPath.trim()]);
+    }
+    if (neteaseId != null && neteaseId > 0) {
+      args.addAll(['--netease-id', neteaseId.toString()]);
+    }
+    if (skipTts) {
+      args.add('--skip-tts');
+    }
+    if (allowWhisperFallback) {
+      args.add('--allow-whisper-fallback');
+    }
+
+    return runStream(args, timeout: timeout);
+  }
+
+  /// 流式执行单轨升双轨无损升级（`--upgrade-audio <song_id>`，默认不设超时）。
+  Stream<EngineProgressEvent> upgradeAudioStream(
+    String songId, {
+    String? audioPath,
+    Duration? timeout,
+  }) {
+    final cleanId = songId.trim();
+    if (cleanId.isEmpty) {
+      return Stream<EngineProgressEvent>.error(
+        const EngineExecutionException('songId 不能为空'),
+      );
+    }
+    final args = <String>['--upgrade-audio', cleanId];
+    if (audioPath != null && audioPath.trim().isNotEmpty) {
+      args.addAll(['--audio', audioPath.trim()]);
+    }
+    return runStream(args, timeout: timeout);
+  }
+
+  /// 流式执行无损歌词解析升级（`--upgrade-analysis <song_id>`，默认不设超时）。
+  Stream<EngineProgressEvent> upgradeAnalysisStream(
+    String songId, {
+    Duration? timeout,
+  }) {
+    final cleanId = songId.trim();
+    if (cleanId.isEmpty) {
+      return Stream<EngineProgressEvent>.error(
+        const EngineExecutionException('songId 不能为空'),
+      );
+    }
+    return runStream(<String>['--upgrade-analysis', cleanId], timeout: timeout);
+  }
+
+  /// 导出单文件 `.utae` 分享包（`--export <song_id> --out <outputPath>`）。
+  Future<EngineProgressEvent> exportUtae(
+    String songId,
+    String outputPath, {
+    Duration timeout = const Duration(seconds: 60),
+  }) async {
+    final cleanId = songId.trim();
+    final cleanOut = outputPath.trim();
+    if (cleanId.isEmpty || cleanOut.isEmpty) {
+      throw const EngineExecutionException('songId 与导出路径均不能为空');
+    }
+    final json = await runJsonCommand(
+      <String>['--export', cleanId, '--out', cleanOut],
+      timeout: timeout,
+    );
+    if (json['stage'] == 'failed' || json['status'] == 'failed') {
+      throw EngineExecutionException(
+        _extractFailedMessage(json) ?? '导出 .utae 失败',
+      );
+    }
+    return EngineProgressEvent.fromJson(json);
   }
 
   static String? _extractFailedMessage(Map<String, dynamic>? parsed) {

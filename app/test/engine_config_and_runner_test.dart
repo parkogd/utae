@@ -109,12 +109,22 @@ void main() {
     });
   });
 
-  group('EngineRunner 三级路径探测优先级测试', () {
+  group('EngineRunner 三级路径探测优先级与空壳 .venv 拦截测试', () {
     String venvPy(String engineDir) => Platform.isWindows
         ? p.join(engineDir, '.venv', 'Scripts', 'python.exe')
         : p.join(engineDir, '.venv', 'bin', 'python');
 
-    test('优先级：手动覆盖 > 同级打包 > 开发期上级 > 系统 PATH (uv/python) > 缺失指引', () {
+    Set<String> venvCoreDeps(String engineDir) {
+      final siteDir = Platform.isWindows
+          ? p.join(engineDir, '.venv', 'Lib', 'site-packages')
+          : p.join(engineDir, '.venv', 'lib', 'python3.11', 'site-packages');
+      return <String>{
+        p.normalize(p.join(siteDir, 'httpx', '__init__.py')),
+        p.normalize(p.join(siteDir, 'pydantic', '__init__.py')),
+      };
+    }
+
+    test('优先级：手动覆盖 > 同级打包 > 开发期上级 > 有效 .venv + uv > 缺失指引', () {
       final exePath = p.join('D:', 'UtaeApp', 'bin', 'utae.exe');
       final bundledEngine = p.join('D:', 'UtaeApp', 'bin', 'engine');
       final parentEngine = p.join('D:', 'UtaeApp', 'engine');
@@ -127,6 +137,7 @@ void main() {
         p.normalize(p.join(manualEngine, 'main.py')),
         p.normalize(venvPy(bundledEngine)),
         p.normalize(p.join(bundledEngine, 'main.py')),
+        ...venvCoreDeps(bundledEngine),
       };
       final rManual = EngineRunner(
         storage: storage,
@@ -142,12 +153,14 @@ void main() {
       expect(envManual.source, EngineEnvironmentSource.manual);
       expect(envManual.pythonExecutable, p.normalize(manualPy));
 
-      // 1. 同级打包目录
+      // 1. 同级打包目录（需同时具备 python.exe 与核心依赖）
       final bundledSet = <String>{
         p.normalize(venvPy(bundledEngine)),
         p.normalize(p.join(bundledEngine, 'main.py')),
+        ...venvCoreDeps(bundledEngine),
         p.normalize(venvPy(parentEngine)),
         p.normalize(p.join(parentEngine, 'main.py')),
+        ...venvCoreDeps(parentEngine),
       };
       final rBundled = EngineRunner(
         storage: storage,
@@ -164,6 +177,7 @@ void main() {
       final devSet = <String>{
         p.normalize(venvPy(parentEngine)),
         p.normalize(p.join(parentEngine, 'main.py')),
+        ...venvCoreDeps(parentEngine),
       };
       final rDev = EngineRunner(
         storage: storage,
@@ -176,16 +190,17 @@ void main() {
       expect(envDev.isReady, isTrue);
       expect(envDev.source, EngineEnvironmentSource.devParent);
 
-      // 3. 系统 PATH 兜底（存在 engine/main.py + PATH 中有 uv）
-      final portableSet = <String>{
+      // 3. 仅当 engineDir/.venv 本身具备核心依赖时才允许走 uv run --no-sync
+      final validDepsUvSet = <String>{
         p.normalize(p.join(bundledEngine, 'main.py')),
+        ...venvCoreDeps(bundledEngine),
       };
       final rUv = EngineRunner(
         storage: storage,
         isDesktopOverride: true,
         resolvedExecutableOverride: exePath,
         currentDirectoryOverride: p.join('D:', 'UtaeApp', 'bin'),
-        fileExists: (path) => portableSet.contains(p.normalize(path)),
+        fileExists: (path) => validDepsUvSet.contains(p.normalize(path)),
         pathFinder: (name) => name == 'uv' ? 'C:/Tools/uv.exe' : null,
       );
       final envUv = rUv.detectEnvironment();
@@ -217,6 +232,48 @@ void main() {
         () => rAndroid.probeHardware(),
         throwsA(isA<UnsupportedError>()),
       );
+    });
+
+    test('便携包无 .venv 或仅存在空壳 .venv 时拦截 uv 回退，返回 missing 与中文指引', () {
+      final exePath = p.join('D:', 'Portable', 'utae.exe');
+      final bundledEngine = p.join('D:', 'Portable', 'engine');
+
+      // 场景 A: 便携包仅有 engine/main.py（无 .venv），即使 PATH 有 uv 也必须拦截
+      final portableOnlyMain = <String>{
+        p.normalize(p.join(bundledEngine, 'main.py')),
+      };
+      final rNoVenv = EngineRunner(
+        storage: storage,
+        isDesktopOverride: true,
+        resolvedExecutableOverride: exePath,
+        currentDirectoryOverride: p.join('D:', 'Portable'),
+        fileExists: (path) => portableOnlyMain.contains(p.normalize(path)),
+        pathFinder: (name) => name == 'uv' ? 'C:/Tools/uv.exe' : null,
+      );
+      final envNoVenv = rNoVenv.detectEnvironment();
+      expect(envNoVenv.isReady, isFalse);
+      expect(envNoVenv.source, EngineEnvironmentSource.missing);
+      expect(envNoVenv.usesUv, isFalse);
+      expect(envNoVenv.guidanceMessage, contains('uv sync'));
+
+      // 场景 B: 存在空壳 .venv（有 python.exe 但 Lib/site-packages 缺少 httpx/pydantic）
+      final shellVenvFiles = <String>{
+        p.normalize(p.join(bundledEngine, 'main.py')),
+        p.normalize(venvPy(bundledEngine)),
+      };
+      final rShellVenv = EngineRunner(
+        storage: storage,
+        isDesktopOverride: true,
+        resolvedExecutableOverride: exePath,
+        currentDirectoryOverride: p.join('D:', 'Portable'),
+        fileExists: (path) => shellVenvFiles.contains(p.normalize(path)),
+        pathFinder: (name) => name == 'uv' ? 'C:/Tools/uv.exe' : null,
+      );
+      final envShellVenv = rShellVenv.detectEnvironment();
+      expect(envShellVenv.isReady, isFalse);
+      expect(envShellVenv.source, EngineEnvironmentSource.missing);
+      expect(envShellVenv.usesUv, isFalse);
+      expect(envShellVenv.guidanceMessage, contains('缺少核心依赖'));
     });
   });
 
@@ -468,6 +525,187 @@ Warning: "dangling quote in noise
       expect(search.candidates.length, 1);
       expect(search.candidates.first.neteaseId, 1409311773);
       expect(search.candidates.first.durationMismatchWarning, isFalse);
+    });
+
+    test('inspectMedia 与 exportUtae CLI 参数拼接与响应反序列化正确', () async {
+      final manualPy = p.join('E:', 'py', 'python.exe');
+      final manualDir = p.join('E:', 'engine');
+      final validFiles = <String>{
+        p.normalize(manualPy),
+        p.normalize(p.join(manualDir, 'main.py')),
+      };
+      final recordedCalls = <List<String>>[];
+
+      final runner = EngineRunner(
+        storage: storage,
+        isDesktopOverride: true,
+        initialManualPythonPath: manualPy,
+        initialManualEngineDir: manualDir,
+        fileExists: (path) => validFiles.contains(p.normalize(path)),
+        commandExecutor: (exe, args, {workingDirectory, environment, timeout}) async {
+          recordedCalls.add(List<String>.from(args));
+          if (args.contains('--inspect-media')) {
+            return RawCommandResult(
+              exitCode: 0,
+              stdoutText: jsonEncode({
+                'title': '夜に駆ける',
+                'artist': 'YOASOBI',
+                'duration_sec': 261.4,
+                'source_type': 'url',
+                'thumbnail_url': 'https://example.com/thumb.jpg',
+              }),
+              stderrTail: '',
+            );
+          }
+          if (args.contains('--export')) {
+            return RawCommandResult(
+              exitCode: 0,
+              stdoutText: jsonEncode({
+                'job_id': 'export',
+                'stage': 'completed',
+                'progress': 1.0,
+                'message': '已导出 .utae 文件',
+                'song_id': 'song_20261202_001',
+              }),
+              stderrTail: '',
+            );
+          }
+          return const RawCommandResult(exitCode: 1, stdoutText: '', stderrTail: '');
+        },
+      );
+
+      final inspected = await runner.inspectMedia(
+        url: 'https://www.bilibili.com/video/BV1test',
+      );
+      expect(inspected.title, '夜に駆ける');
+      expect(inspected.artist, 'YOASOBI');
+      expect(inspected.durationSec, 261.4);
+      expect(inspected.sourceType, 'url');
+      expect(inspected.thumbnailUrl, 'https://example.com/thumb.jpg');
+      expect(recordedCalls.first, containsAllInOrder(['--inspect-media', '--url', 'https://www.bilibili.com/video/BV1test']));
+
+      final exported = await runner.exportUtae(
+        'song_20261202_001',
+        p.join('D:', 'Exports', 'song.utae'),
+      );
+      expect(exported.isCompleted, isTrue);
+      expect(exported.songId, 'song_20261202_001');
+      expect(
+        recordedCalls.last,
+        containsAllInOrder(['--export', 'song_20261202_001', '--out', p.join('D:', 'Exports', 'song.utae')]),
+      );
+    });
+
+    test('createSongStream / upgradeAudioStream / upgradeAnalysisStream 参数拼接与进度流解析正确', () async {
+      final manualPy = p.join('E:', 'py', 'python.exe');
+      final manualDir = p.join('E:', 'engine');
+      final validFiles = <String>{
+        p.normalize(manualPy),
+        p.normalize(p.join(manualDir, 'main.py')),
+      };
+      final streamCalls = <({List<String> args, Duration? timeout})>[];
+
+      final runner = EngineRunner(
+        storage: storage,
+        isDesktopOverride: true,
+        initialManualPythonPath: manualPy,
+        initialManualEngineDir: manualDir,
+        fileExists: (path) => validFiles.contains(p.normalize(path)),
+        streamExecutor: (exe, args, {workingDirectory, environment, timeout}) async* {
+          streamCalls.add((args: List<String>.from(args), timeout: timeout));
+          if (args.contains('--upgrade-audio')) {
+            yield const EngineProgressEvent(
+              jobId: 'upgrade_audio',
+              stage: 'separating',
+              progress: 0.4,
+              message: '正在分离双轨...',
+            );
+            yield const EngineProgressEvent(
+              jobId: 'upgrade_audio',
+              stage: 'completed',
+              progress: 1.0,
+              message: '升级完成',
+              songId: 'song_001',
+              notesMayBeStale: true,
+            );
+            return;
+          }
+          if (args.contains('--upgrade-analysis')) {
+            yield const EngineProgressEvent(
+              jobId: 'upgrade_analysis',
+              stage: 'completed',
+              progress: 1.0,
+              message: '重析完成',
+              songId: 'song_001',
+              notesMayBeStale: true,
+            );
+            return;
+          }
+          yield const EngineProgressEvent(
+            jobId: '1',
+            stage: 'downloading',
+            progress: 0.1,
+            message: '正在下载音频...',
+          );
+          yield const EngineProgressEvent(
+            jobId: '1',
+            stage: 'completed',
+            progress: 1.0,
+            message: '制歌完成',
+            songId: 'song_20261204_001',
+          );
+        },
+      );
+
+      // 1. createSongStream 默认无超时，完整拼接可选参数
+      final createEvents = await runner
+          .createSongStream(
+            url: 'https://www.bilibili.com/video/BV1demo',
+            lyricsPath: p.join('C:', 'Temp', 'locked.lrc'),
+            title: '夜に駆ける',
+            artist: 'YOASOBI',
+            coverPath: p.join('D:', 'cover.jpg'),
+            skipTts: true,
+            allowWhisperFallback: true,
+          )
+          .toList();
+      expect(createEvents.length, 2);
+      expect(createEvents.last.isCompleted, isTrue);
+      expect(createEvents.last.songId, 'song_20261204_001');
+      expect(streamCalls[0].timeout, isNull);
+      expect(
+        streamCalls[0].args,
+        containsAll([
+          '--url',
+          'https://www.bilibili.com/video/BV1demo',
+          '--lyrics',
+          p.join('C:', 'Temp', 'locked.lrc'),
+          '--title',
+          '夜に駆ける',
+          '--artist',
+          'YOASOBI',
+          '--cover',
+          p.join('D:', 'cover.jpg'),
+          '--skip-tts',
+          '--allow-whisper-fallback',
+        ]),
+      );
+
+      // 2. upgradeAudioStream 默认无超时并正确解析 notesMayBeStale
+      final upAudioEvents = await runner.upgradeAudioStream('song_001').toList();
+      expect(upAudioEvents.last.isCompleted, isTrue);
+      expect(upAudioEvents.last.notesMayBeStale, isTrue);
+      expect(streamCalls[1].timeout, isNull);
+      expect(streamCalls[1].args, containsAllInOrder(['--upgrade-audio', 'song_001']));
+
+      // 3. upgradeAnalysisStream 默认无超时，不传 --lyrics
+      final upAnalysisEvents =
+          await runner.upgradeAnalysisStream('song_001').toList();
+      expect(upAnalysisEvents.last.isCompleted, isTrue);
+      expect(upAnalysisEvents.last.notesMayBeStale, isTrue);
+      expect(streamCalls[2].timeout, isNull);
+      expect(streamCalls[2].args, containsAllInOrder(['--upgrade-analysis', 'song_001']));
+      expect(streamCalls[2].args, isNot(contains('--lyrics')));
     });
   });
 }

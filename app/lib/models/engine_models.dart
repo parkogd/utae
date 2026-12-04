@@ -121,6 +121,7 @@ class EngineProgressEvent {
 
   bool get isFailed => stage == 'failed';
   bool get isCompleted => stage == 'completed';
+  bool get isLyricsMissing => stage == 'lyrics_missing';
 
   factory EngineProgressEvent.fromJson(Map<String, dynamic> json) {
     return EngineProgressEvent(
@@ -545,6 +546,34 @@ class LyricsSearchResult {
       query: (json['query'] ?? '').toString(),
       candidates: candidates,
       sourceErrors: sourceErrors,
+    );
+  }
+}
+
+class MediaInspectResult {
+  final String title;
+  final String artist;
+  final double? durationSec;
+  final String sourceType; // 'url' | 'local_audio'
+  final String thumbnailUrl;
+
+  const MediaInspectResult({
+    required this.title,
+    required this.artist,
+    this.durationSec,
+    required this.sourceType,
+    this.thumbnailUrl = '',
+  });
+
+  factory MediaInspectResult.fromJson(Map<String, dynamic> json) {
+    return MediaInspectResult(
+      title: (json['title'] ?? '').toString(),
+      artist: (json['artist'] ?? '').toString(),
+      durationSec: json['duration_sec'] is num
+          ? (json['duration_sec'] as num).toDouble()
+          : null,
+      sourceType: (json['source_type'] ?? '').toString(),
+      thumbnailUrl: (json['thumbnail_url'] ?? '').toString(),
     );
   }
 }
