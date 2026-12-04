@@ -712,8 +712,10 @@ class EngineRunner {
 
   /// 多形态 stdout JSON 容错解析：
   /// 1. 优先尝试整段 `jsonDecode`（覆盖完整多行缩进 JSON 与纯净单行 JSONL）；
-  /// 2. 失败时倒序扫描单行 JSONL（覆盖前置杂讯 + 尾部单行 JSONL）；
-  /// 3. 再失败时从末尾提取平衡的顶层 `{...}` 对象（覆盖前置杂讯 + 尾部多行缩进 JSON）。
+  /// 2. 前向扫描所有顶层 `{...}` 对象（正确处理字符串引号与 `\"` 转义），
+  ///    命中合法 JSON 对象时记录为 `lastValidObject` 并将游标直接跳到 `end + 1`，
+  ///    彻底避免把多行 JSON 内部的嵌套 `{...}` 误判成独立的末行 JSONL；
+  /// 3. 返回最后一个合法顶层对象（多条 JSONL 取最后一条，杂讯+多行 JSON 完整取最外层）。
   static Map<String, dynamic>? parseJsonObjectFromStdout(String stdoutText) {
     final trimmed = stdoutText.trim();
     if (trimmed.isEmpty) return null;
@@ -725,49 +727,34 @@ class EngineRunner {
         return decoded;
       }
     } catch (_) {
-      // 进入兜底策略
+      // 进入前向顶层对象提取
     }
 
-    // 2. 倒序扫描单行 JSONL
-    final lines = const LineSplitter().convert(trimmed);
-    for (var i = lines.length - 1; i >= 0; i--) {
-      final line = lines[i].trim();
-      if (!line.startsWith('{') || !line.endsWith('}')) continue;
-      try {
-        final decoded = jsonDecode(line);
-        if (decoded is Map<String, dynamic>) {
-          return decoded;
-        }
-      } catch (_) {
-        continue;
-      }
-    }
+    // 2. 前向提取所有合法顶层 `{...}` 对象，保留最后一条
+    Map<String, dynamic>? lastValidObject;
+    var cursor = 0;
+    while (cursor < trimmed.length) {
+      final start = trimmed.indexOf('{', cursor);
+      if (start < 0) break;
 
-    // 3. 从末尾向前回溯行首 `{`，提取平衡的顶层 `{...}` 块（兼容前后杂讯行 + 多行缩进 JSON）
-    final candidateStarts = <int>[];
-    for (var i = 0; i < trimmed.length; i++) {
-      if (trimmed.codeUnitAt(i) == 0x7B &&
-          (i == 0 || trimmed.codeUnitAt(i - 1) == 0x0A)) {
-        candidateStarts.add(i);
-      }
-    }
-
-    for (var idx = candidateStarts.length - 1; idx >= 0; idx--) {
-      final start = candidateStarts[idx];
       final end = _findMatchingBraceEnd(trimmed, start);
-      if (end < 0) continue;
-      final candidate = trimmed.substring(start, end + 1);
-      try {
-        final decoded = jsonDecode(candidate);
-        if (decoded is Map<String, dynamic>) {
-          return decoded;
+      if (end >= 0) {
+        final candidate = trimmed.substring(start, end + 1);
+        try {
+          final decoded = jsonDecode(candidate);
+          if (decoded is Map<String, dynamic>) {
+            lastValidObject = decoded;
+            cursor = end + 1;
+            continue;
+          }
+        } catch (_) {
+          // 当前 `{` 并非合法 JSON 对象起点，推进 1 字符继续扫描
         }
-      } catch (_) {
-        continue;
       }
+      cursor = start + 1;
     }
 
-    return null;
+    return lastValidObject;
   }
 
   static int _findMatchingBraceEnd(String text, int openIndex) {
