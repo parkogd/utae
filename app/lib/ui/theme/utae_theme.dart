@@ -25,7 +25,7 @@ const List<String> kUtaeFontFallback = <String>[
   'sans-serif',
 ];
 
-/// Utae 双主题语义调色板（浅青呼吸感默认主题 + 深夜护眼深色主题）。
+/// Utae 双主题语义调色板（v2 平面雾面磨砂：日间薄荷清风 + 深夜护眼薄荷）。
 @immutable
 class UtaePalette extends ThemeExtension<UtaePalette> {
   final Color canvasBg;
@@ -49,6 +49,9 @@ class UtaePalette extends ThemeExtension<UtaePalette> {
   final Color infoBg;
   final Color infoFg;
   final Color shadowColor;
+  final Color glassSurface;
+  final Color glassBorder;
+  final Color activeLineGlass;
 
   const UtaePalette({
     required this.canvasBg,
@@ -72,22 +75,25 @@ class UtaePalette extends ThemeExtension<UtaePalette> {
     required this.infoBg,
     required this.infoFg,
     required this.shadowColor,
+    this.glassSurface = const Color(0xC8FFFFFF),
+    this.glassBorder = const Color(0xD9FFFFFF),
+    this.activeLineGlass = const Color(0xB8F4FCFA),
   });
 
-  /// 浅色默认主题（日系浅青呼吸感）。
+  /// 浅色默认主题（日间 · 平面雾面薄荷清风）。
   static const UtaePalette light = UtaePalette(
-    canvasBg: Color(0xFFF7F9FC),
+    canvasBg: Color(0xFFEEF7F4),
     surfaceCard: Color(0xFFFFFFFF),
-    surfaceSubtle: Color(0xFFF1F5F9),
-    borderSubtle: Color(0xFFE2E8F0),
-    accent: Color(0xFF18A09E),
-    accentSoft: Color(0xFFE0F4F4),
-    accentBorder: Color(0xFF81D4D2),
+    surfaceSubtle: Color(0xFFEAF3F1),
+    borderSubtle: Color(0xFFD5E5E1),
+    accent: Color(0xFF1CA69A),
+    accentSoft: Color(0xFFE0F3F0),
+    accentBorder: Color(0xFF8CD5CC),
     textPrimary: Color(0xFF1E293B),
     textSecondary: Color(0xFF64748B),
     textMuted: Color(0xFF94A3B8),
-    rubyText: Color(0xFF0F766E),
-    rubyActive: Color(0xFF18A09E),
+    rubyText: Color(0xFF158A80),
+    rubyActive: Color(0xFF15998E),
     warningBg: Color(0xFFFEF3C7),
     warningFg: Color(0xFFB45309),
     successBg: Color(0xFFDCFCE7),
@@ -96,23 +102,26 @@ class UtaePalette extends ThemeExtension<UtaePalette> {
     dangerFg: Color(0xFFB91C1C),
     infoBg: Color(0xFFE0F2FE),
     infoFg: Color(0xFF0369A1),
-    shadowColor: Color(0x140F172A),
+    shadowColor: Color(0x0E0F2926),
+    glassSurface: Color(0xC8FFFFFF),
+    glassBorder: Color(0xD9FFFFFF),
+    activeLineGlass: Color(0xB8F4FCFA),
   );
 
-  /// 深夜护眼深色主题。
+  /// 深色主题（深夜 · 平面雾面护眼薄荷）。
   static const UtaePalette dark = UtaePalette(
-    canvasBg: Color(0xFF0F172A),
-    surfaceCard: Color(0xFF1E293B),
-    surfaceSubtle: Color(0xFF273449),
-    borderSubtle: Color(0xFF334155),
-    accent: Color(0xFF2DD4BF),
-    accentSoft: Color(0xFF133A3E),
-    accentBorder: Color(0xFF2DD4BF),
-    textPrimary: Color(0xFFF1F5F9),
-    textSecondary: Color(0xFF94A3B8),
-    textMuted: Color(0xFF64748B),
-    rubyText: Color(0xFF5EEAD4),
-    rubyActive: Color(0xFF2DD4BF),
+    canvasBg: Color(0xFF0D1623),
+    surfaceCard: Color(0xFF142030),
+    surfaceSubtle: Color(0xFF1C2B3D),
+    borderSubtle: Color(0xFF283A4E),
+    accent: Color(0xFF1FA89C),
+    accentSoft: Color(0xFF142B36),
+    accentBorder: Color(0xFF2E6B6B),
+    textPrimary: Color(0xFFECF4F3),
+    textSecondary: Color(0xFF93A8B8),
+    textMuted: Color(0xFF607487),
+    rubyText: Color(0xFF56C9BE),
+    rubyActive: Color(0xFF4FD1C5),
     warningBg: Color(0xFF422006),
     warningFg: Color(0xFFFBBF24),
     successBg: Color(0xFF052E16),
@@ -121,7 +130,10 @@ class UtaePalette extends ThemeExtension<UtaePalette> {
     dangerFg: Color(0xFFF87171),
     infoBg: Color(0xFF0C2D48),
     infoFg: Color(0xFF38BDF8),
-    shadowColor: Color(0x40000000),
+    shadowColor: Color(0x28000000),
+    glassSurface: Color(0xCC142030),
+    glassBorder: Color(0x2E7FD8CF),
+    activeLineGlass: Color(0xB8162B38),
   );
 
   /// 安全获取当前上下文的语义调色板，绝不抛空指针异常。
@@ -154,6 +166,9 @@ class UtaePalette extends ThemeExtension<UtaePalette> {
     Color? infoBg,
     Color? infoFg,
     Color? shadowColor,
+    Color? glassSurface,
+    Color? glassBorder,
+    Color? activeLineGlass,
   }) {
     return UtaePalette(
       canvasBg: canvasBg ?? this.canvasBg,
@@ -177,6 +192,9 @@ class UtaePalette extends ThemeExtension<UtaePalette> {
       infoBg: infoBg ?? this.infoBg,
       infoFg: infoFg ?? this.infoFg,
       shadowColor: shadowColor ?? this.shadowColor,
+      glassSurface: glassSurface ?? this.glassSurface,
+      glassBorder: glassBorder ?? this.glassBorder,
+      activeLineGlass: activeLineGlass ?? this.activeLineGlass,
     );
   }
 
@@ -209,6 +227,13 @@ class UtaePalette extends ThemeExtension<UtaePalette> {
       infoBg: Color.lerp(infoBg, other.infoBg, t) ?? infoBg,
       infoFg: Color.lerp(infoFg, other.infoFg, t) ?? infoFg,
       shadowColor: Color.lerp(shadowColor, other.shadowColor, t) ?? shadowColor,
+      glassSurface:
+          Color.lerp(glassSurface, other.glassSurface, t) ?? glassSurface,
+      glassBorder:
+          Color.lerp(glassBorder, other.glassBorder, t) ?? glassBorder,
+      activeLineGlass:
+          Color.lerp(activeLineGlass, other.activeLineGlass, t) ??
+              activeLineGlass,
     );
   }
 }
@@ -278,18 +303,21 @@ class UtaeTheme {
         space: 1,
       ),
       sliderTheme: SliderThemeData(
-        trackHeight: 4,
-        thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7),
-        overlayShape: const RoundSliderOverlayShape(overlayRadius: 14),
+        trackHeight: 3.5,
+        thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
+        overlayShape: const RoundSliderOverlayShape(overlayRadius: 12),
         activeTrackColor: palette.accent,
         inactiveTrackColor: palette.borderSubtle,
         thumbColor: palette.accent,
-        overlayColor: palette.accent.withValues(alpha: 0.16),
+        overlayColor: palette.accent.withValues(alpha: 0.12),
       ),
       chipTheme: ChipThemeData(
         backgroundColor: palette.surfaceSubtle,
         selectedColor: palette.accentSoft,
         disabledColor: palette.surfaceSubtle.withValues(alpha: 0.6),
+        surfaceTintColor: Colors.transparent,
+        elevation: 0,
+        pressElevation: 0,
         side: BorderSide(color: palette.borderSubtle),
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(10),

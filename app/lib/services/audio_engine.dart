@@ -273,6 +273,7 @@ class AudioEngine extends ChangeNotifier {
   Timer? _speedDebounceTimer;
 
   bool _isSeeking = false;
+  bool _isJumpingLoop = false;
   DateTime _lastHardResyncAt = DateTime.fromMillisecondsSinceEpoch(0);
 
   bool _wasPlayingBeforeTts = false;
@@ -300,7 +301,7 @@ class AudioEngine extends ChangeNotifier {
 
   void _bindStreams() {
     _posSub = _instDriver.positionStream.listen((pos) {
-      if (_disposed) return;
+      if (_disposed || _isSeeking || _isJumpingLoop) return;
       _state = _state.copyWith(position: pos);
       notifyListeners();
       _checkLoopBoundary(pos);
@@ -431,9 +432,9 @@ class AudioEngine extends ChangeNotifier {
       (_) => unawaited(_monitorDualTrackDrift()),
     );
 
-    // 40ms 高频循环边界兜底
+    // 25ms 高频循环边界兜底，配合单句循环提前回弹避免串入下一句开头
     _loopWatchdogTimer = Timer.periodic(
-      const Duration(milliseconds: 40),
+      const Duration(milliseconds: 25),
       (_) {
         if (_state.isPlaying && _state.loopMode != LoopMode.none) {
           _checkLoopBoundary(_instDriver.position);
@@ -449,7 +450,7 @@ class AudioEngine extends ChangeNotifier {
 
   Future<void> _monitorDualTrackDrift({DateTime? nowOverride}) async {
     if (_disposed || !_state.isReady || !_state.isDualTrack) return;
-    if (!_state.isPlaying || _isSeeking) return;
+    if (!_state.isPlaying || _isSeeking || _isJumpingLoop) return;
 
     final instPos = _instDriver.position;
     final vocalsPos = _vocalsDriver.position;
@@ -460,8 +461,16 @@ class AudioEngine extends ChangeNotifier {
     if (absDelta > hardResyncThresholdMs &&
         now.difference(_lastHardResyncAt) >= hardResyncCooldown) {
       _lastHardResyncAt = now;
-      final target = instPos + const Duration(milliseconds: 15);
-      await _vocalsDriver.seek(target);
+      final sw = Stopwatch()..start();
+      // 按当前倍速估算单次异步 seek 期间伴奏轨前进量，降低长时纠偏残差
+      final preCompMs = (25 * _state.speed).round().clamp(15, 40);
+      await _vocalsDriver.seek(instPos + Duration(milliseconds: preCompMs));
+      sw.stop();
+      if (sw.elapsedMilliseconds > preCompMs + 60 && !_disposed) {
+        debugPrint(
+          '[UtaeAudio] 双轨硬纠偏耗时较长: ${sw.elapsedMilliseconds}ms (delta=${absDelta}ms)',
+        );
+      }
     }
   }
 
@@ -557,8 +566,10 @@ class AudioEngine extends ChangeNotifier {
       } else {
         await _instDriver.seek(safeTarget);
       }
-      _state = _state.copyWith(position: safeTarget);
-      notifyListeners();
+      if (!_disposed) {
+        _state = _state.copyWith(position: safeTarget);
+        notifyListeners();
+      }
     } finally {
       _isSeeking = false;
     }
@@ -725,15 +736,25 @@ class AudioEngine extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// 开启单句循环（自动叠加 preRollMs 吸气缓冲）并立即跳转起播。
+  /// 开启单句循环（自动叠加 preRollMs 吸气缓冲，且在提供 [prevLineEndMs] 时绝不侵入上一句尾音）并立即跳转起播。
   Future<void> startSingleLineLoop({
     required int lineIndex,
     required int effectiveStartMs,
     required int effectiveEndMs,
+    int? prevLineEndMs,
     bool autoPlay = true,
   }) async {
     _loopCycleCount = 0;
-    final startWithPreRoll = math.max(0, effectiveStartMs - _state.preRollMs);
+    final int startWithPreRoll;
+    if (prevLineEndMs != null) {
+      final safeFloor = prevLineEndMs <= effectiveStartMs
+          ? math.min(effectiveStartMs, prevLineEndMs + 20)
+          : effectiveStartMs;
+      startWithPreRoll =
+          math.max(safeFloor, math.max(0, effectiveStartMs - _state.preRollMs));
+    } else {
+      startWithPreRoll = math.max(0, effectiveStartMs - _state.preRollMs);
+    }
     final safeEnd = math.max(startWithPreRoll + 200, effectiveEndMs);
     _state = _state.copyWith(
       loopMode: LoopMode.singleLine,
@@ -808,24 +829,36 @@ class AudioEngine extends ChangeNotifier {
   }
 
   void _checkLoopBoundary(Duration pos) {
-    if (_isSeeking || _state.loopMode == LoopMode.none) return;
+    if (_isSeeking || _isJumpingLoop || _state.loopMode == LoopMode.none) {
+      return;
+    }
     final endMs = _state.loopEndMs;
     final startMs = _state.loopStartMs;
     if (endMs == null || startMs == null) return;
-    if (pos.inMilliseconds >= endMs) {
+    final leadMs =
+        (_state.loopMode == LoopMode.singleLine && (endMs - startMs) >= 350)
+            ? (60 * _state.speed).round().clamp(45, 110)
+            : 0;
+    if (pos.inMilliseconds >= endMs - leadMs) {
       unawaited(_jumpToLoopStart());
     }
   }
 
   Future<void> _jumpToLoopStart() async {
-    if (_isSeeking || _state.loopStartMs == null) return;
-    await seek(Duration(milliseconds: _state.loopStartMs!));
-    if (!_disposed) {
-      ++_loopCycleCount;
-      _loopCycleController.add(_loopCycleCount);
-    }
-    if (!_state.isPlaying && _state.loopMode != LoopMode.none) {
-      await play();
+    final loopStartMs = _state.loopStartMs;
+    if (_isSeeking || _isJumpingLoop || loopStartMs == null) return;
+    _isJumpingLoop = true;
+    try {
+      await seek(Duration(milliseconds: loopStartMs));
+      if (!_disposed) {
+        ++_loopCycleCount;
+        _loopCycleController.add(_loopCycleCount);
+      }
+      if (!_disposed && !_state.isPlaying && _state.loopMode != LoopMode.none) {
+        await play();
+      }
+    } finally {
+      _isJumpingLoop = false;
     }
   }
 

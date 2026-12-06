@@ -20,6 +20,7 @@ class _MockTrackDriver implements AudioTrackDriver {
   String? openedPath;
   bool? lastOpenPlayFlag;
   int seekCount = 0;
+  Completer<void>? seekGate;
 
   final _posCtrl = StreamController<Duration>.broadcast();
   final _durCtrl = StreamController<Duration>.broadcast();
@@ -86,6 +87,10 @@ class _MockTrackDriver implements AudioTrackDriver {
 
   @override
   Future<void> seek(Duration position) async {
+    final gate = seekGate;
+    if (gate != null && !gate.isCompleted) {
+      await gate.future;
+    }
     seekCount++;
     _position = position;
     _posCtrl.add(position);
@@ -404,6 +409,78 @@ void main() {
         originalPath: '/tmp/original.opus',
       );
       expect(engine.state.resumeMainAfterTts, isFalse);
+    });
+
+    test('单句循环传入 prevLineEndMs 时绝不侵入上一句尾音，并安全利用句间空隙', () async {
+      await engine.loadSong(
+        audioMode: 'dual',
+        vocalsPath: '/tmp/v.opus',
+        instrumentalPath: '/tmp/i.opus',
+        originalPath: null,
+      );
+
+      // 紧邻句（prevLineEndMs == effectiveStartMs）：loopStartMs 严格等于 effectiveStartMs
+      await engine.startSingleLineLoop(
+        lineIndex: 3,
+        effectiveStartMs: 5000,
+        effectiveEndMs: 8000,
+        prevLineEndMs: 5000,
+      );
+      expect(engine.state.loopStartMs, 5000);
+      expect(engine.state.loopEndMs, 8000);
+      expect(inst.position.inMilliseconds, 5000);
+
+      // 两句间存在 150ms 空隙：安全下界为 prevLineEndMs + 20，不侵入上一句尾音
+      await engine.startSingleLineLoop(
+        lineIndex: 4,
+        effectiveStartMs: 10000,
+        effectiveEndMs: 13000,
+        prevLineEndMs: 9850,
+      );
+      expect(engine.state.loopStartMs, greaterThanOrEqualTo(9850 + 20));
+      expect(engine.state.loopStartMs, 9870);
+      expect(inst.position.inMilliseconds, 9870);
+    });
+
+    test('单句循环末尾提前回弹窗口及时回跳，且 seek 过渡期忽略旧位置流帧', () async {
+      await engine.loadSong(
+        audioMode: 'dual',
+        vocalsPath: '/tmp/v.opus',
+        instrumentalPath: '/tmp/i.opus',
+        originalPath: null,
+      );
+
+      await engine.startSingleLineLoop(
+        lineIndex: 2,
+        effectiveStartMs: 5000,
+        effectiveEndMs: 8000,
+        prevLineEndMs: 5000,
+      );
+      expect(engine.state.loopStartMs, 5000);
+      expect(engine.state.loopEndMs, 8000);
+
+      // 1.0x 下提前回弹余量 leadMs = 60ms，7950ms 已进入 [7940, 8000] 回弹窗口
+      final seekBeforeBoundary = inst.seekCount;
+      inst.emitPosition(const Duration(milliseconds: 7950));
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(inst.seekCount, greaterThan(seekBeforeBoundary));
+      expect(inst.position.inMilliseconds, 5000);
+
+      // 关闭循环后测试 seek 异步过渡期（_isSeeking == true）冒泡旧时间戳帧，绝不污染 state.position
+      engine.clearLoop();
+      final gate = Completer<void>();
+      inst.seekGate = gate;
+      final seekFuture = engine.seek(const Duration(milliseconds: 12000));
+      await Future<void>.delayed(Duration.zero);
+
+      inst.emitPosition(const Duration(milliseconds: 3000));
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(engine.state.position.inMilliseconds, isNot(3000));
+
+      gate.complete();
+      await seekFuture;
+      inst.seekGate = null;
+      expect(engine.state.position.inMilliseconds, 12000);
     });
   });
 }

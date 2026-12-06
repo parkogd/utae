@@ -295,6 +295,47 @@ void main() {
         expect(tappedToken?.surface, '夜空');
       });
     }
+
+    testWidgets('单句循环激活时稳定展示单句循环中角标与高亮胶囊态', (tester) async {
+      final notes = UserNotes.empty('test_song');
+      final timings = AlignmentCalculator.compute(sampleLines, notes);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: UtaeTheme.lightTheme(),
+          home: Scaffold(
+            body: LyricsView(
+              lines: sampleLines,
+              timings: timings,
+              userNotes: notes,
+              layerConfig: LyricsLayerConfig.beginner,
+              activeLineIndex: 0,
+              selectedLineIndex: 0,
+              engineState: const AudioEngineState(
+                isReady: true,
+                position: Duration(milliseconds: 1500),
+                duration: Duration(milliseconds: 10000),
+                loopMode: LoopMode.singleLine,
+                loopLineIndex: 0,
+              ),
+              pendingAbStartIndex: null,
+              onLineTap: (_) {},
+              onToggleSingleLoop: (_) {},
+              onSetAbPoint: (_) {},
+              onOpenLineDetail: (_) {},
+              onTokenTap: (_, __) {},
+            ),
+          ),
+        ),
+      );
+
+      expect(find.byKey(const Key('single_loop_active_badge')), findsOneWidget);
+      expect(find.text('单句循环中'), findsOneWidget);
+
+      final loopActionText = tester.widget<Text>(find.text('单句循环'));
+      expect(loopActionText.style?.fontWeight, FontWeight.w700);
+      expect(loopActionText.style?.color, UtaePalette.light.accent);
+    });
   });
 
   group('VocabCardSheet 小屏防溢出与朗读回调', () {
