@@ -462,23 +462,545 @@ def _match_line_in_local_window(
     return best
 
 
+def _build_char_time_grid_with_word_idx(
+    words: list[WhisperWord],
+    *,
+    use_kakasi: bool = False,
+) -> tuple[str, list[tuple[int, int, int]]]:
+    """将 WhisperWord 列表展开为规范化字符序列与逐字符 (start_ms, end_ms, word_idx) 时间网格。"""
+    chars: list[str] = []
+    times: list[tuple[int, int, int]] = []
+    for word_idx, w in enumerate(words):
+        norm = _to_hiragana_norm(w.text) if use_kakasi else _normalize_text(w.text)
+        if not norm:
+            continue
+        ws = max(0, int(w.start_ms))
+        we = max(ws, int(w.end_ms))
+        n = len(norm)
+        step = (we - ws) / n
+        for i, ch in enumerate(norm):
+            cs = max(0, int(round(ws + i * step)))
+            ce = max(cs, int(round(ws + (i + 1) * step)))
+            chars.append(ch)
+            times.append((cs, ce, word_idx))
+    return "".join(chars), times
+
+
+@dataclass
+class _MonotonicLineAnchor:
+    """全曲单调对齐中单句命中的高置信锚点。"""
+
+    start_ms: int
+    end_ms: int
+    first_g: int
+    last_g: int
+
+
+def _extrapolate_line_span(
+    raw_start: int,
+    raw_end: int,
+    lead_unmatched: int,
+    tail_unmatched: int,
+    matched_span_chars: int,
+    *,
+    safe_max: int,
+) -> tuple[int, int]:
+    """根据首尾未匹配字符数温和外推单句起止时间。"""
+    if matched_span_chars > 0 and raw_end > raw_start:
+        char_ms = max(90.0, min(380.0, (raw_end - raw_start) / max(1, matched_span_chars)))
+    else:
+        char_ms = 180.0
+
+    est_start = raw_start if lead_unmatched <= 0 else max(0, raw_start - int(round(lead_unmatched * char_ms)))
+    est_end = raw_end if tail_unmatched <= 0 else raw_end + int(round(tail_unmatched * char_ms))
+    if safe_max > 0:
+        est_start = max(0, min(safe_max, est_start))
+        est_end = max(est_start, min(safe_max, est_end))
+    else:
+        est_start = max(0, est_start)
+        est_end = max(est_start, est_end)
+    return est_start, est_end
+
+
+def _resolve_adjacent_line_overlaps(
+    intervals: list[tuple[int, int]],
+    weights: list[float],
+    safe_max: int,
+) -> list[tuple[int, int]]:
+    """步骤 3：确保相邻句严格单调不重叠，且绝不粗暴将前句压扁成 300ms 残废句。"""
+    n = len(intervals)
+    if n == 0:
+        return []
+    result = [(max(0, s), max(max(0, s), e)) for s, e in intervals]
+    if safe_max > 0:
+        result = [(min(safe_max, s), min(safe_max, max(s, e))) for s, e in result]
+
+    for i in range(1, n):
+        prev_s, prev_e = result[i - 1]
+        cur_s, cur_e = result[i]
+        if cur_s < prev_e:
+            min_prev_dur = max(400, int(weights[i - 1] * 85))
+            if cur_s - prev_s >= min_prev_dur:
+                result[i - 1] = (prev_s, cur_s)
+            else:
+                w_prev = max(weights[i - 1], 0.5)
+                w_cur = max(weights[i], 0.5)
+                union_end = max(prev_e, cur_e)
+                if safe_max > 0:
+                    union_end = min(safe_max, union_end)
+                split_ms = prev_s + int(round((union_end - prev_s) * (w_prev / (w_prev + w_cur))))
+                split_ms = max(prev_s, min(union_end, split_ms))
+                result[i - 1] = (prev_s, split_ms)
+                result[i] = (split_ms, max(split_ms, union_end))
+
+    # 最终微保底：确保相邻严格单调，且在有富余空间时不退化为 0ms
+    for idx in range(n):
+        s_ms, e_ms = result[idx]
+        if idx > 0 and s_ms < result[idx - 1][1]:
+            s_ms = result[idx - 1][1]
+        if e_ms <= s_ms:
+            next_limit = result[idx + 1][0] if idx + 1 < n else (safe_max if safe_max > 0 else s_ms + 300)
+            upper = min(safe_max, next_limit) if safe_max > 0 else next_limit
+            e_ms = min(upper, s_ms + 300) if upper > s_ms else s_ms
+        result[idx] = (s_ms, max(s_ms, e_ms))
+
+    return result
+
+
+def _tighten_interlude_gap_window(
+    seg_l: int,
+    seg_r: int,
+    seg_start: int,
+    seg_end: int,
+    weights: list[float],
+    whisper_words: list[WhisperWord],
+    prior_intervals: list[tuple[int, int]] | None,
+) -> tuple[int, int]:
+    """超长间奏夹缝收紧护卫：当未命中子段跨度显著超出合理唱词时长时，防止插值吞噬纯音乐间奏。"""
+    seg_count = seg_r - seg_l + 1
+    seg_span = seg_end - seg_start
+    if seg_count <= 0 or seg_span <= 0:
+        return seg_start, max(seg_start, seg_end)
+
+    seg_weight_sum = sum(weights[k] for k in range(seg_l, seg_r + 1))
+    est_span = max(seg_count * 2600, int(round(seg_weight_sum * 260)))
+    max_reasonable_span = max(seg_count * 5200, int(round(est_span * 1.5)))
+    if seg_span <= max_reasonable_span:
+        return seg_start, seg_end
+
+    min_valid_prior = min(400, est_span)
+    prior_span_raw: tuple[int, int] | None = None
+    prior_clamped: tuple[int, int] | None = None
+    if prior_intervals is not None and seg_r < len(prior_intervals):
+        p_s = prior_intervals[seg_l][0]
+        p_e = prior_intervals[seg_r][1]
+        if p_e > p_s and (p_e - p_s) <= max_reasonable_span:
+            prior_span_raw = (p_s, p_e)
+            cp_s = max(seg_start, min(seg_end, p_s))
+            cp_e = max(cp_s, min(seg_end, p_e))
+            if (cp_e - cp_s) >= min_valid_prior:
+                prior_clamped = (cp_s, cp_e)
+
+    # 优先 A：检查严格落在 [seg_start, seg_end] 内的 Whisper 词分布
+    gap_words = [
+        w
+        for w in whisper_words
+        if w.start_ms >= seg_start and w.end_ms <= seg_end and w.end_ms >= w.start_ms
+    ]
+    if gap_words:
+        gap_words.sort(key=lambda w: (w.start_ms, w.end_ms))
+        first_word = gap_words[0]
+        last_word = gap_words[-1]
+
+        # 若有合理先验且落在 [seg_start - 1500, seg_end + 1500] 内，钳位后与夹缝首/末词接近则直接采纳
+        if prior_span_raw is not None and prior_clamped is not None:
+            p_s, p_e = prior_span_raw
+            cp_s, cp_e = prior_clamped
+            if p_s >= seg_start - 1500 and p_e <= seg_end + 1500:
+                near_tail = (
+                    abs(cp_e - last_word.end_ms) <= 1500
+                    or (cp_s - 1500 <= last_word.start_ms <= cp_e + 1500)
+                )
+                near_head = (
+                    abs(cp_s - first_word.start_ms) <= 1500
+                    or (cp_s - 1500 <= first_word.end_ms <= cp_e + 1500)
+                )
+                if near_tail or near_head:
+                    return cp_s, cp_e
+
+        # 计算尾簇起点与首簇终点（相邻词静默超过 2500ms 视为不同簇）
+        first_tail_cluster_start = last_word.start_ms
+        for k in range(len(gap_words) - 1, 0, -1):
+            if gap_words[k].start_ms - gap_words[k - 1].end_ms > 2500:
+                break
+            first_tail_cluster_start = gap_words[k - 1].start_ms
+
+        last_head_cluster_end = first_word.end_ms
+        for k in range(len(gap_words) - 1):
+            if gap_words[k + 1].start_ms - gap_words[k].end_ms > 2500:
+                break
+            last_head_cluster_end = max(last_head_cluster_end, gap_words[k + 1].end_ms)
+
+        # 尾端词紧邻 seg_end 且前面是大段静默 -> 锚定尾端合理区间
+        if (seg_end - last_word.end_ms) <= 1500 and (first_tail_cluster_start - seg_start) > 3000:
+            eff_end = min(seg_end, last_word.end_ms)
+            eff_start = max(seg_start, last_word.end_ms - est_span)
+            if (
+                first_tail_cluster_start < eff_start
+                and (eff_end - first_tail_cluster_start) <= max_reasonable_span
+            ):
+                eff_start = max(seg_start, first_tail_cluster_start)
+            return eff_start, max(eff_start, eff_end)
+
+        # 首端词紧邻 seg_start 且尾端是大段静默 -> 锚定首端合理区间
+        if (first_word.start_ms - seg_start) <= 1500 and (seg_end - last_head_cluster_end) > 3000:
+            eff_start = max(seg_start, first_word.start_ms)
+            eff_end = min(seg_end, first_word.start_ms + est_span)
+            if (
+                last_head_cluster_end > eff_end
+                and (last_head_cluster_end - eff_start) <= max_reasonable_span
+            ):
+                eff_end = min(seg_end, last_head_cluster_end)
+            return eff_start, max(eff_start, eff_end)
+
+    # 优先 B：存在合法先验区间时，钳位至 [seg_start, seg_end]
+    if prior_clamped is not None:
+        return prior_clamped
+
+    # 兜底 C：纯无先验无词超长间奏，收紧至贴近下句入唱的合理区间
+    eff_start = max(seg_start, seg_end - est_span)
+    return eff_start, seg_end
+
+
+def _align_lines_monotonically_with_whisper(
+    lines_text: list[str],
+    whisper_words: list[WhisperWord],
+    duration_ms: int,
+    weights: list[float],
+    *,
+    prior_intervals: list[tuple[int, int]] | None = None,
+) -> list[tuple[int, int]] | None:
+    """全曲单调强制对齐核心引擎（同时服务于带时间戳精校与无时间戳纯文本对齐）。
+
+    步骤 1：全曲双路（平假名 / 原文）单调字符网格匹配，提取高置信全局锚点。
+    步骤 2：在相邻锚点之间的夹缝中提取严格不越界的 Whisper 子集，以单调游标顺序精校，
+            剩余未命中段按拍数权重平滑插值。
+    步骤 3：全局单调收口与最小拍数保护，杜绝复读句抢词与 300ms 跳句压缩。
+    """
+    n_lines = len(lines_text)
+    if n_lines == 0 or not whisper_words:
+        return None
+
+    safe_max = int(duration_ms) if duration_ms > 0 else max((w.end_ms for w in whisper_words), default=1000)
+
+    best_use_kakasi = False
+    best_total_matched = -1
+    best_stream_len = 0
+    best_grid_text = ""
+    best_grid_times: list[tuple[int, int, int]] = []
+    best_line_norms: list[str] = []
+    best_anchors: list[_MonotonicLineAnchor | None] = []
+    best_anchored_count = 0
+
+    for use_kakasi in (False, True):
+        if use_kakasi and _get_kakasi() is None:
+            continue
+        grid_text, grid_times = _build_char_time_grid_with_word_idx(
+            whisper_words, use_kakasi=use_kakasi
+        )
+        if not grid_text or not grid_times:
+            continue
+
+        line_norms: list[str] = []
+        line_spans: list[tuple[int, int]] = []
+        cursor = 0
+        for txt in lines_text:
+            norm = _to_hiragana_norm(txt) if use_kakasi else _normalize_text(txt)
+            line_norms.append(norm)
+            line_spans.append((cursor, cursor + len(norm)))
+            cursor += len(norm)
+
+        line_stream = "".join(line_norms)
+        if not line_stream:
+            continue
+
+        char_map: list[int | None] = [None] * len(line_stream)
+        for block in difflib.SequenceMatcher(None, line_stream, grid_text, autojunk=False).get_matching_blocks():
+            if block.size <= 0:
+                continue
+            for offset in range(block.size):
+                char_map[block.a + offset] = block.b + offset
+
+        total_matched = sum(1 for x in char_map if x is not None)
+        anchors: list[_MonotonicLineAnchor | None] = []
+        anchored_count = 0
+
+        for idx, (a_start, a_end) in enumerate(line_spans):
+            line_len = a_end - a_start
+            if line_len <= 0:
+                anchors.append(None)
+                continue
+            hit_pairs = [
+                (pos - a_start, char_map[pos])
+                for pos in range(a_start, a_end)
+                if char_map[pos] is not None
+            ]
+            if not hit_pairs:
+                anchors.append(None)
+                continue
+
+            cov = len(hit_pairs) / line_len
+            first_a, first_g = hit_pairs[0]
+            last_a, last_g = hit_pairs[-1]
+            assert first_g is not None and last_g is not None
+            raw_start = grid_times[first_g][0]
+            raw_end = grid_times[last_g][1]
+            max_span = max(12_000, int(weights[idx] * 900))
+
+            if (
+                cov >= 0.40
+                and (line_len <= 2 or len(hit_pairs) >= 2)
+                and raw_end >= raw_start
+                and (raw_end - raw_start) <= max_span
+            ):
+                lead_unmatched = first_a
+                tail_unmatched = line_len - (last_a + 1)
+                matched_span_chars = (last_a + 1) - first_a
+                est_start, est_end = _extrapolate_line_span(
+                    raw_start,
+                    raw_end,
+                    lead_unmatched,
+                    tail_unmatched,
+                    matched_span_chars,
+                    safe_max=safe_max,
+                )
+                # 兼容带先验长间奏死亮尾收口：原行时长 >= 6000ms 时保留 +350ms 尾音余量
+                if prior_intervals is not None and idx < len(prior_intervals):
+                    p_s, p_e = prior_intervals[idx]
+                    prior_dur = max(0, p_e - p_s)
+                    if prior_dur >= 6000 and tail_unmatched <= 3 and est_end + 350 < p_e:
+                        capped_end = max(est_start + 500, est_end + 350)
+                        est_end = min(safe_max, capped_end) if safe_max > 0 else capped_end
+                anchors.append(
+                    _MonotonicLineAnchor(
+                        start_ms=est_start,
+                        end_ms=est_end,
+                        first_g=first_g,
+                        last_g=last_g,
+                    )
+                )
+                anchored_count += 1
+            else:
+                anchors.append(None)
+
+        if total_matched > best_total_matched or (
+            total_matched == best_total_matched and anchored_count > best_anchored_count
+        ):
+            best_use_kakasi = use_kakasi
+            best_total_matched = total_matched
+            best_stream_len = len(line_stream)
+            best_grid_text = grid_text
+            best_grid_times = grid_times
+            best_line_norms = line_norms
+            best_anchors = anchors
+            best_anchored_count = anchored_count
+
+    if best_stream_len <= 0 or not best_anchors:
+        return None
+
+    global_cov = best_total_matched / max(1, best_stream_len)
+    if n_lines == 1:
+        if global_cov < 0.40 or best_anchored_count < 1:
+            return None
+    else:
+        if global_cov < 0.30 or best_anchored_count < 2:
+            return None
+
+    # 步骤 2：夹缝内严格单调顺序游标精校（绝不越界抢占左右锚点已消费的 Whisper 网格）
+    _ = best_use_kakasi
+    i = 0
+    while i < n_lines:
+        if best_anchors[i] is not None:
+            i += 1
+            continue
+        seg_l = i
+        while i < n_lines and best_anchors[i] is None:
+            i += 1
+        seg_r = i - 1
+
+        left_anchor = best_anchors[seg_l - 1] if seg_l > 0 else None
+        right_anchor = best_anchors[seg_r + 1] if seg_r + 1 < n_lines else None
+
+        left_g = (left_anchor.last_g + 1) if left_anchor is not None else 0
+        right_g = right_anchor.first_g if right_anchor is not None else len(best_grid_text)
+        cur_time_ms = left_anchor.end_ms if left_anchor is not None else 0
+        right_time_ms = (
+            right_anchor.start_ms
+            if right_anchor is not None
+            else (safe_max if safe_max > 0 else whisper_words[-1].end_ms)
+        )
+
+        if left_g < right_g:
+            gap_text = best_grid_text[left_g:right_g]
+            gap_times = best_grid_times[left_g:right_g]
+            cur_grid_pos = 0
+
+            for idx in range(seg_l, seg_r + 1):
+                if cur_grid_pos >= len(gap_text):
+                    break
+                line_norm = best_line_norms[idx]
+                if not line_norm:
+                    continue
+                sub_text = gap_text[cur_grid_pos:]
+                blocks = [
+                    b
+                    for b in difflib.SequenceMatcher(None, line_norm, sub_text, autojunk=False).get_matching_blocks()
+                    if b.size > 0
+                ]
+                if not blocks:
+                    continue
+                matched_chars = sum(b.size for b in blocks)
+                cov = matched_chars / len(line_norm)
+                if cov < 0.40 or (len(line_norm) > 2 and matched_chars < 2):
+                    continue
+
+                first_b = blocks[0].b
+                last_b = blocks[-1].b + blocks[-1].size - 1
+                raw_start = gap_times[cur_grid_pos + first_b][0]
+                raw_end = gap_times[cur_grid_pos + last_b][1]
+                max_span = max(12_000, int(weights[idx] * 900))
+                if raw_end < raw_start or (raw_end - raw_start) > max_span:
+                    continue
+
+                lead_unmatched = blocks[0].a
+                tail_unmatched = len(line_norm) - (blocks[-1].a + blocks[-1].size)
+                matched_span_chars = (blocks[-1].a + blocks[-1].size) - blocks[0].a
+                est_start, est_end = _extrapolate_line_span(
+                    raw_start,
+                    raw_end,
+                    lead_unmatched,
+                    tail_unmatched,
+                    matched_span_chars,
+                    safe_max=safe_max,
+                )
+                est_start = max(cur_time_ms, min(right_time_ms, est_start))
+                est_end = max(est_start, min(right_time_ms, est_end))
+
+                min_dur = max(400, int(weights[idx] * 85))
+                if (est_end - est_start) >= min_dur:
+                    best_anchors[idx] = _MonotonicLineAnchor(
+                        start_ms=est_start,
+                        end_ms=est_end,
+                        first_g=left_g + cur_grid_pos + first_b,
+                        last_g=left_g + cur_grid_pos + last_b,
+                    )
+                    cur_grid_pos = cur_grid_pos + last_b + 1
+                    cur_time_ms = est_end
+
+    # 对仍未命中的剩余子段，在紧邻已锚定时间之间按拍数权重平滑插值
+    intervals: list[tuple[int, int]] = [(0, 0)] * n_lines
+    for idx, anc in enumerate(best_anchors):
+        if anc is not None:
+            intervals[idx] = (anc.start_ms, anc.end_ms)
+
+    i = 0
+    while i < n_lines:
+        if best_anchors[i] is not None:
+            i += 1
+            continue
+        seg_l = i
+        while i < n_lines and best_anchors[i] is None:
+            i += 1
+        seg_r = i - 1
+
+        seg_weights = weights[seg_l : seg_r + 1]
+        prior_seg_dur: int | None = None
+        if prior_intervals is not None:
+            prior_seg_dur = sum(
+                max(400, prior_intervals[k][1] - prior_intervals[k][0])
+                for k in range(seg_l, seg_r + 1)
+            )
+
+        if seg_l > 0:
+            left_ms = intervals[seg_l - 1][1]
+        else:
+            left_ms = None  # 稍后结合 right_ms 计算
+
+        if seg_r + 1 < n_lines:
+            right_ms = intervals[seg_r + 1][0]
+        else:
+            whisper_tail = min(safe_max, max(whisper_words[-1].end_ms, 0)) if safe_max > 0 else max(whisper_words[-1].end_ms, 0)
+            if prior_seg_dur is not None and left_ms is not None:
+                max_tail = left_ms + int(prior_seg_dur * 1.5) + 2000
+                if whisper_tail > left_ms and whisper_tail <= max_tail:
+                    right_ms = whisper_tail
+                else:
+                    right_ms = min(safe_max, left_ms + prior_seg_dur) if safe_max > 0 else (left_ms + prior_seg_dur)
+            else:
+                right_ms = whisper_tail
+
+        if left_ms is None:
+            whisper_head = max(0, whisper_words[0].start_ms)
+            if prior_seg_dur is not None:
+                if whisper_head < right_ms and (right_ms - whisper_head) <= int(prior_seg_dur * 1.5) + 2000:
+                    left_ms = whisper_head
+                else:
+                    left_ms = max(0, right_ms - prior_seg_dur)
+            else:
+                left_ms = min(whisper_head, right_ms)
+
+        right_ms = max(left_ms, right_ms)
+        eff_start, eff_end = _tighten_interlude_gap_window(
+            seg_l,
+            seg_r,
+            left_ms,
+            right_ms,
+            weights,
+            whisper_words,
+            prior_intervals,
+        )
+        seg_total_w = sum(seg_weights) or 1.0
+        seg_span = eff_end - eff_start
+        seg_cursor = float(eff_start)
+        seg_prev_end = eff_start
+        seg_last = seg_r - seg_l
+        for offset, w in enumerate(seg_weights):
+            dur = seg_span * (w / seg_total_w)
+            s_ms = max(seg_prev_end, min(eff_end, int(round(seg_cursor))))
+            if offset == seg_last:
+                e_ms = max(s_ms, eff_end)
+            else:
+                e_ms = max(s_ms, min(eff_end, int(round(seg_cursor + dur))))
+            intervals[seg_l + offset] = (s_ms, e_ms)
+            seg_prev_end = e_ms
+            seg_cursor += dur
+
+    # 步骤 3：全局单调收口 + 合理最小拍数保护
+    return _resolve_adjacent_line_overlaps(intervals, weights, safe_max)
+
+
 def _refine_timed_drafts_with_whisper(
     drafts: list[AlignedLineDraft],
     whisper_words: list[WhisperWord],
     duration_ms: int,
 ) -> None:
-    """对带时间戳草稿逐句在 ±2800ms 局部窗口内精校句首与句尾，并收口长间奏死亮尾。"""
+    """降级路径：带严格单调消费游标与最小拍数护栏的逐句局部精校。"""
     if not drafts or not whisper_words:
         return
     safe_dur = max(0, int(duration_ms))
+    cursor_ms = 0
     for draft in drafts:
         orig_start = draft.start_ms
         orig_end = draft.end_ms
         orig_dur = max(0, orig_end - orig_start)
+        min_line_dur = max(400, int(_estimate_mora_weight(draft.original) * 85))
+
+        win_lo = max(orig_start - 2800, cursor_ms)
+        win_hi = orig_end + 2800
         win_words = [
             w
             for w in whisper_words
-            if w.end_ms >= orig_start - 2800 and w.start_ms <= orig_end + 2800
+            if w.end_ms >= win_lo and w.start_ms <= win_hi
         ]
         matched = _match_line_in_local_window(
             draft.original,
@@ -491,24 +1013,31 @@ def _refine_timed_drafts_with_whisper(
         if coverage < 0.50 or est_start > est_end:
             continue
 
+        # 单调消费游标护栏：绝不回头抢占上一句已消费区间
+        if cursor_ms > 0 and est_start < cursor_ms - 150:
+            est_start = cursor_ms
+            est_end = max(est_start, est_end)
+
         # 1. 在 |delta_start| <= 2400ms 护栏内精校 start_ms，并同步更新 end_ms（严禁只移句首不移句尾）
         delta_start = est_start - orig_start
         if abs(delta_start) <= 2400:
             new_start = max(0, min(safe_dur, est_start)) if safe_dur > 0 else max(0, est_start)
             actual_shift = new_start - orig_start
             shifted_end_raw = orig_end + actual_shift
+            floor_end = new_start + min_line_dur
             if safe_dur > 0:
-                shifted_end = max(min(safe_dur, new_start + 300), min(safe_dur, shifted_end_raw))
+                floor_end = min(safe_dur, floor_end)
+                shifted_end = max(floor_end, min(safe_dur, shifted_end_raw))
                 whisper_end = max(min(safe_dur, new_start + 300), min(safe_dur, est_end))
             else:
-                shifted_end = max(new_start + 300, shifted_end_raw)
+                shifted_end = max(floor_end, shifted_end_raw)
                 whisper_end = max(new_start + 300, est_end)
 
             new_end = shifted_end
-            if tail_unmatched <= 3 and (whisper_end - new_start) >= 400:
+            if tail_unmatched <= 3 and (whisper_end - new_start) >= min_line_dur:
                 if orig_dur >= 6000 and whisper_end + 350 < shifted_end:
                     # 原行含长间奏死亮尾时收口至真实尾词 + 350ms
-                    capped_end = max(new_start + 500, whisper_end + 350)
+                    capped_end = max(new_start + max(500, min_line_dur), whisper_end + 350)
                     new_end = min(safe_dur, capped_end) if safe_dur > 0 else capped_end
                 else:
                     # 正常演唱行：在合理句长上界内直接采用 Whisper 实测唱完时间
@@ -520,12 +1049,14 @@ def _refine_timed_drafts_with_whisper(
             draft.end_ms = max(new_start, new_end)
             if draft.yrc_words:
                 _clamp_yrc_words_to_line(draft, shift_ms=actual_shift)
+            cursor_ms = max(cursor_ms, draft.end_ms - 150)
         elif orig_dur >= 6000 and tail_unmatched <= 3 and est_end + 350 < draft.end_ms:
             # 句首超护栏未动，但原行含长间奏死亮尾且尾词可靠时仍收口
-            capped_end = max(draft.start_ms + 500, est_end + 350)
+            capped_end = max(draft.start_ms + max(500, min_line_dur), est_end + 350)
             draft.end_ms = min(safe_dur, capped_end) if safe_dur > 0 else capped_end
             if draft.yrc_words:
                 _clamp_yrc_words_to_line(draft)
+            cursor_ms = max(cursor_ms, draft.end_ms - 150)
 
         draft.whisper_heard = _collect_whisper_text_in_window(
             whisper_words, draft.start_ms, draft.end_ms
@@ -533,7 +1064,7 @@ def _refine_timed_drafts_with_whisper(
 
 
 def _enforce_token_bounds(tokens: list[TokenItem], start_ms: int, end_ms: int) -> None:
-    """强制所有 token 落在 [start_ms, end_ms] 内且严格单调不倒挂。"""
+    """强制所有 token 落在 [start_ms, end_ms] 内、严格单调不倒挂，并消除可避免的 0ms 瞬闪 token。"""
     safe_start = max(0, int(start_ms))
     safe_end = max(safe_start, int(end_ms))
     prev_end = safe_start
@@ -543,6 +1074,103 @@ def _enforce_token_bounds(tokens: list[TokenItem], start_ms: int, end_ms: int) -
         tok.start_ms = s
         tok.end_ms = e
         prev_end = e
+
+    n = len(tokens)
+    line_dur = safe_end - safe_start
+    if n < 2 or line_dur < n * 30:
+        return
+    if not any(tok.end_ms <= tok.start_ms for tok in tokens):
+        return
+
+    # 第一轮：对每个连续 0ms 粘连段，优先利用紧邻空闲间隙或向富余邻居借出少量时间
+    idx = 0
+    while idx < n:
+        if tokens[idx].end_ms > tokens[idx].start_ms:
+            idx += 1
+            continue
+        seg_l = idx
+        while idx < n and tokens[idx].end_ms <= tokens[idx].start_ms:
+            idx += 1
+        seg_r = idx - 1
+        count = seg_r - seg_l + 1
+
+        seg_t = tokens[seg_l].start_ms
+        left_bound = tokens[seg_l - 1].end_ms if seg_l > 0 else safe_start
+        right_bound = tokens[seg_r + 1].start_ms if seg_r + 1 < n else safe_end
+        left_free = max(0, seg_t - left_bound)
+        right_free = max(0, right_bound - seg_t)
+
+        borrow_left = 0
+        borrow_right = 0
+        if left_free + right_free < count * 30:
+            if seg_l > 0:
+                left_dur = tokens[seg_l - 1].end_ms - tokens[seg_l - 1].start_ms
+                if left_dur > 60:
+                    borrow_left = min(count * 80, left_dur // 3)
+            if seg_r + 1 < n:
+                right_dur = tokens[seg_r + 1].end_ms - tokens[seg_r + 1].start_ms
+                if right_dur > 60:
+                    borrow_right = min(count * 80, right_dur // 3)
+
+        alloc_start = max(safe_start, left_bound - borrow_left)
+        alloc_end = min(safe_end, right_bound + borrow_right)
+        if alloc_end - alloc_start >= count:
+            if seg_l > 0 and borrow_left > 0:
+                tokens[seg_l - 1].end_ms = alloc_start
+            if seg_r + 1 < n and borrow_right > 0:
+                tokens[seg_r + 1].start_ms = alloc_end
+
+            seg_tokens = tokens[seg_l : seg_r + 1]
+            _distribute_tokens_by_weight(seg_tokens, alloc_start, alloc_end)
+            # 防止权重悬殊导致舍入后仍出现 0ms，保证每词至少 1ms
+            cur_pos = alloc_start
+            for k, tok in enumerate(seg_tokens):
+                rem = count - 1 - k
+                s_ms = max(cur_pos, min(alloc_end - rem - 1, tok.start_ms))
+                if k == count - 1:
+                    e_ms = alloc_end
+                else:
+                    e_ms = max(s_ms + 1, min(alloc_end - rem, tok.end_ms))
+                tok.start_ms = s_ms
+                tok.end_ms = e_ms
+                cur_pos = e_ms
+
+    # 第二轮极端兜底：若仍存在 0ms token（如紧邻邻居均 <=60ms），全行保底压缩富余时长
+    if any(tok.end_ms <= tok.start_ms for tok in tokens):
+        min_tok_ms = min(20, max(1, line_dur // (n * 2)))
+        durs = [max(0, tok.end_ms - tok.start_ms) for tok in tokens]
+        base_durs = [max(min_tok_ms, d) for d in durs]
+        excess = sum(base_durs) - line_dur
+        if excess > 0:
+            surplus = [max(0, d - min_tok_ms) for d in base_durs]
+            total_surplus = sum(surplus)
+            if total_surplus > 0:
+                ratio = max(0.0, (total_surplus - excess) / total_surplus)
+                base_durs = [min_tok_ms + int(round(s * ratio)) for s in surplus]
+            else:
+                base_durs = [min_tok_ms] * n
+
+        # 精确对齐总时长不超过 line_dur 且每个 token >= 1ms
+        diff = sum(base_durs) - line_dur
+        if diff > 0:
+            for k in sorted(range(n), key=lambda j: base_durs[j], reverse=True):
+                can_cut = base_durs[k] - 1
+                if can_cut <= 0:
+                    continue
+                cut = min(can_cut, diff)
+                base_durs[k] -= cut
+                diff -= cut
+                if diff <= 0:
+                    break
+
+        cur_ms = safe_start
+        for k, (tok, dur) in enumerate(zip(tokens, base_durs)):
+            tok.start_ms = cur_ms
+            if k == n - 1:
+                tok.end_ms = max(cur_ms + 1, safe_end)
+            else:
+                tok.end_ms = min(safe_end - (n - 1 - k), cur_ms + max(1, dur))
+            cur_ms = tok.end_ms
 
 
 def _distribute_tokens_by_weight(
@@ -716,157 +1344,16 @@ def _align_plain_lines_with_whisper(
     duration_ms: int,
     weights: list[float],
 ) -> list[tuple[int, int]] | None:
-    """用整曲规范化字符时间网格对无时间戳纯文本歌词做单调强制对齐。
-
-    对命中字符覆盖率较高的行直接锚定真实起止时间；未命中行在前后锚点之间按拍数权重平滑插值。
-    若整体匹配覆盖率过低，返回 None 交由调用方回退权重铺满策略。
-    """
+    """用整曲规范化字符时间网格对无时间戳纯文本歌词做单调强制对齐。"""
     if not lyric_lines or not whisper_words:
         return None
-
-    best_anchors: list[tuple[int, int] | None] | None = None
-    best_matched_chars = 0
-    best_stream_len = 0
-    best_anchored_count = 0
-
-    for use_kakasi in (False, True):
-        if use_kakasi and _get_kakasi() is None:
-            continue
-        grid_text, grid_times = _build_char_time_grid(whisper_words, use_kakasi=use_kakasi)
-        if not grid_text or not grid_times:
-            continue
-
-        line_spans: list[tuple[int, int]] = []
-        parts: list[str] = []
-        cursor = 0
-        for ln in lyric_lines:
-            norm = _to_hiragana_norm(ln.text) if use_kakasi else _normalize_text(ln.text)
-            parts.append(norm)
-            line_spans.append((cursor, cursor + len(norm)))
-            cursor += len(norm)
-
-        line_stream = "".join(parts)
-        if not line_stream:
-            continue
-
-        char_map: list[int | None] = [None] * len(line_stream)
-        for block in difflib.SequenceMatcher(None, line_stream, grid_text, autojunk=False).get_matching_blocks():
-            if block.size <= 0:
-                continue
-            for offset in range(block.size):
-                char_map[block.a + offset] = block.b + offset
-
-        anchors: list[tuple[int, int] | None] = []
-        matched_chars = 0
-        anchored_count = 0
-        for a_start, a_end in line_spans:
-            line_len = a_end - a_start
-            if line_len <= 0:
-                anchors.append(None)
-                continue
-            hits = [char_map[pos] for pos in range(a_start, a_end) if char_map[pos] is not None]
-            row_cov = len(hits) / line_len
-            if hits and (
-                (len(hits) >= 2 and row_cov >= 0.40)
-                or (line_len <= 2 and len(hits) == line_len)
-            ):
-                first_g = min(hits)
-                last_g = max(hits)
-                s_ms = grid_times[first_g][0]
-                e_ms = max(s_ms, grid_times[last_g][1])
-                anchors.append((s_ms, e_ms))
-                matched_chars += len(hits)
-                anchored_count += 1
-            else:
-                anchors.append(None)
-
-        if matched_chars > best_matched_chars or (
-            matched_chars == best_matched_chars and anchored_count > best_anchored_count
-        ):
-            best_anchors = anchors
-            best_matched_chars = matched_chars
-            best_stream_len = len(line_stream)
-            best_anchored_count = anchored_count
-
-    if (
-        best_anchors is None
-        or best_anchored_count == 0
-        or best_stream_len <= 0
-        or (best_matched_chars / best_stream_len) < 0.25
-    ):
-        return None
-
-    safe_max = duration_ms if duration_ms > 0 else max(whisper_words[-1].end_ms, 1000)
-
-    # 1. 对已命中锚点做边界钳位与严格单调保护
-    norm_anchors: list[tuple[int, int] | None] = []
-    prev_end = 0
-    for anc in best_anchors:
-        if anc is None:
-            norm_anchors.append(None)
-        else:
-            s = max(prev_end, min(safe_max, int(anc[0])))
-            e = max(s, min(safe_max, int(anc[1])))
-            norm_anchors.append((s, e))
-            prev_end = e
-
-    n = len(lyric_lines)
-    intervals: list[tuple[int, int]] = [(0, 0)] * n
-    for idx, anc in enumerate(norm_anchors):
-        if anc is not None:
-            intervals[idx] = anc
-
-    # 2. 对未命中连续行段在前后锚点之间按拍数权重平滑插值
-    i = 0
-    while i < n:
-        if norm_anchors[i] is not None:
-            i += 1
-            continue
-        seg_l = i
-        while i < n and norm_anchors[i] is None:
-            i += 1
-        seg_r = i - 1
-
-        if seg_r == n - 1:
-            right_ms = min(safe_max, max(whisper_words[-1].end_ms, 0))
-        else:
-            right_ms = intervals[seg_r + 1][0]
-
-        if seg_l == 0:
-            left_ms = min(max(0, whisper_words[0].start_ms), right_ms)
-        else:
-            left_ms = intervals[seg_l - 1][1]
-
-        right_ms = max(left_ms, right_ms)
-        seg_weights = weights[seg_l : seg_r + 1]
-        seg_total_w = sum(seg_weights) or 1.0
-        seg_span = right_ms - left_ms
-        seg_cursor = float(left_ms)
-        seg_prev_end = left_ms
-        seg_last = seg_r - seg_l
-        for offset, w in enumerate(seg_weights):
-            dur = seg_span * (w / seg_total_w)
-            s_ms = max(seg_prev_end, min(right_ms, int(round(seg_cursor))))
-            if offset == seg_last:
-                e_ms = max(s_ms, right_ms)
-            else:
-                e_ms = max(s_ms, min(right_ms, int(round(seg_cursor + dur))))
-            intervals[seg_l + offset] = (s_ms, e_ms)
-            seg_prev_end = e_ms
-            seg_cursor += dur
-
-    # 3. 最终单调与非零时长微保底（不突破下句起点与 safe_max）
-    for idx in range(n):
-        s_ms, e_ms = intervals[idx]
-        if idx > 0 and s_ms < intervals[idx - 1][1]:
-            s_ms = intervals[idx - 1][1]
-        if e_ms <= s_ms:
-            next_limit = intervals[idx + 1][0] if idx + 1 < n else safe_max
-            upper = min(safe_max, next_limit)
-            e_ms = min(upper, s_ms + 300) if upper > s_ms else s_ms
-        intervals[idx] = (s_ms, max(s_ms, e_ms))
-
-    return intervals
+    return _align_lines_monotonically_with_whisper(
+        [ln.text for ln in lyric_lines],
+        whisper_words,
+        duration_ms,
+        weights,
+        prior_intervals=None,
+    )
 
 
 def align_lines(
@@ -946,12 +1433,40 @@ def align_lines(
                     ruby_hints=list(ln.ruby_hints),
                 )
             )
-        # 若未触发时长错版且存在 Whisper 词流，逐句在局部窗口内做句首精校与长间奏死亮尾收口
+        # 若未触发时长错版且存在 Whisper 词流：优先全曲单调强制对齐，覆盖率不足时降级单调游标局部精校
         mismatch = detect_lyrics_duration_mismatch(drafts, duration_ms).lyrics_duration_mismatch
         if whisper_words and not mismatch:
-            _refine_timed_drafts_with_whisper(drafts, whisper_words, duration_ms)
+            line_weights = [_estimate_mora_weight(d.original) for d in drafts]
+            prior_intervals = [(d.start_ms, d.end_ms) for d in drafts]
+            mono_intervals = _align_lines_monotonically_with_whisper(
+                [d.original for d in drafts],
+                whisper_words,
+                duration_ms,
+                line_weights,
+                prior_intervals=prior_intervals,
+            )
+            if mono_intervals is not None:
+                for draft, (new_s, new_e) in zip(drafts, mono_intervals):
+                    if draft.yrc_words:
+                        # 保护精确 YRC 逐字轴：仅在温和偏差内同步平移，避免误破坏原逐字轴
+                        if abs(new_s - draft.start_ms) <= 2400 and abs(new_e - draft.end_ms) <= 3000:
+                            shift = new_s - draft.start_ms
+                            draft.start_ms = new_s
+                            draft.end_ms = max(new_s, new_e)
+                            _clamp_yrc_words_to_line(draft, shift_ms=shift)
+                        else:
+                            _clamp_yrc_words_to_line(draft)
+                    else:
+                        draft.start_ms = new_s
+                        draft.end_ms = max(new_s, new_e)
+                    draft.whisper_heard = _collect_whisper_text_in_window(
+                        whisper_words, draft.start_ms, draft.end_ms
+                    )
+            else:
+                _refine_timed_drafts_with_whisper(drafts, whisper_words, duration_ms)
 
-        # 确保严格单调不反转，并同步平移/钳位每行的 yrc_words 到 [draft.start_ms, draft.end_ms]
+        # 确保严格单调不反转，不把前句粗暴压成 300ms 残废句，并同步平移/钳位每行的 yrc_words
+        draft_weights = [_estimate_mora_weight(d.original) for d in drafts]
         for i in range(len(drafts)):
             cur = drafts[i]
             if i == 0:
@@ -969,15 +1484,22 @@ def align_lines(
                     cur.end_ms = min(duration_ms, cur.start_ms + 300)
                 _clamp_yrc_words_to_line(cur, shift_ms=shift)
             elif cur.start_ms < prev.end_ms:
-                if cur.start_ms >= prev.start_ms + 300:
+                min_prev_dur = max(400, int(draft_weights[i - 1] * 85))
+                if cur.start_ms - prev.start_ms >= min_prev_dur:
                     prev.end_ms = cur.start_ms
                 else:
-                    # 避免把上一句压扁至 <300ms：保住上一句最小有效时长并顺推当前句起点
-                    prev.end_ms = min(prev.end_ms, max(prev.start_ms + 300, cur.start_ms))
-                    shift = prev.end_ms - cur.start_ms
-                    if shift > 0:
-                        cur.start_ms = prev.end_ms
-                        cur.end_ms = max(cur.start_ms, min(duration_ms, cur.end_ms + shift))
+                    w_prev = max(draft_weights[i - 1], 0.5)
+                    w_cur = max(draft_weights[i], 0.5)
+                    union_end = min(duration_ms, max(prev.end_ms, cur.end_ms)) if duration_ms > 0 else max(prev.end_ms, cur.end_ms)
+                    split_ms = prev.start_ms + int(
+                        round((union_end - prev.start_ms) * (w_prev / (w_prev + w_cur)))
+                    )
+                    split_ms = max(prev.start_ms, min(union_end, split_ms))
+                    shift = split_ms - cur.start_ms
+                    prev.end_ms = split_ms
+                    cur.start_ms = split_ms
+                    cur.end_ms = max(split_ms, union_end)
+                    if cur.yrc_words and shift != 0:
                         _clamp_yrc_words_to_line(cur, shift_ms=shift)
                 _clamp_yrc_words_to_line(prev)
                 if cur.end_ms < cur.start_ms:

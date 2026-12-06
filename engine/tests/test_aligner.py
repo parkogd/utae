@@ -750,3 +750,121 @@ def test_local_refine_shifts_end_ms_and_never_collapses_line_to_300ms() -> None:
             assert draft.start_ms <= tok.start_ms <= tok.end_ms <= draft.end_ms
             assert tok.start_ms >= prev_end
             prev_end = tok.end_ms
+
+
+def test_adjacent_repeat_chorus_lines_never_steal_words_or_collapse() -> None:
+    """回归测试（群青赞歌复读副歌）：相邻以「走れ」开头的复读句绝不回头抢词、绝不压成 300ms 跳句。"""
+    lyrics = [
+        # 故意把旧 LRC 的前两句弄偏超过 3 秒并压成 300ms 坏轴
+        RawLyricLine(text="不格好なまんまでいいから", start_ms=72_500, end_ms=72_800),
+        RawLyricLine(text="走れ その歩幅で", start_ms=75_500, end_ms=75_800),
+        RawLyricLine(text="走れ 声 轟かせてくれ", start_ms=81_740, end_ms=84_320),
+        RawLyricLine(text="期待と不安を同じくらい抱きしめて", start_ms=84_320, end_ms=89_500),
+    ]
+    whisper_words = [
+        WhisperWord(text="不格好な", start_ms=76_030, end_ms=77_200),
+        WhisperWord(text="まんまで", start_ms=77_200, end_ms=78_300),
+        WhisperWord(text="いいから", start_ms=78_300, end_ms=79_420),
+        WhisperWord(text="走れ", start_ms=79_420, end_ms=80_200),
+        WhisperWord(text="その", start_ms=80_200, end_ms=80_750),
+        WhisperWord(text="歩幅で", start_ms=80_750, end_ms=81_740),
+        WhisperWord(text="走れ", start_ms=81_740, end_ms=82_450),
+        WhisperWord(text="声", start_ms=82_450, end_ms=83_000),
+        WhisperWord(text="轟かせてくれ", start_ms=83_000, end_ms=84_320),
+        WhisperWord(text="期待と不安を", start_ms=84_320, end_ms=86_200),
+        WhisperWord(text="同じくらい", start_ms=86_200, end_ms=87_700),
+        WhisperWord(text="抱きしめて", start_ms=87_700, end_ms=89_500),
+    ]
+
+    drafts, _ = align_lines(lyrics, whisper_words, duration_ms=100_000)
+    assert len(drafts) == 4
+
+    # 四句严格单调顺序对齐到各自真实 Whisper 区间（第 2 句拿第 1 个「走れ」、第 3 句拿第 2 个「走れ」）
+    assert 75_800 <= drafts[0].start_ms <= 76_200
+    assert 79_200 <= drafts[0].end_ms <= 79_600
+    assert 79_200 <= drafts[1].start_ms <= 79_600
+    assert 81_500 <= drafts[1].end_ms <= 81_900
+    assert 81_500 <= drafts[2].start_ms <= 81_900
+    assert 84_100 <= drafts[2].end_ms <= 84_500
+    assert 84_100 <= drafts[3].start_ms <= 84_500
+    assert 89_300 <= drafts[3].end_ms <= 89_700
+
+    for i, d in enumerate(drafts):
+        assert (d.end_ms - d.start_ms) >= 1_000, f"第 {i} 句被异常压缩: {d}"
+        if i > 0:
+            assert drafts[i - 1].end_ms <= d.start_ms
+
+
+def test_align_tokens_guarantees_no_zero_duration_tokens_when_line_has_span() -> None:
+    """回归测试：尾词未命中且前词贴死句尾边界时，align_tokens_for_line 仍保证无 0ms 瞬闪 token。"""
+    draft = AlignedLineDraft(
+        id="l_001",
+        start_ms=10_000,
+        end_ms=12_400,
+        original="答えを握ってる",
+    )
+    tokens = [
+        TokenItem(surface="答え", reading="こたえ", romaji="kotae", start_ms=0, end_ms=0),
+        TokenItem(surface="を", reading="を", romaji="wo", start_ms=0, end_ms=0),
+        TokenItem(surface="握っ", reading="にぎっ", romaji="nigi", start_ms=0, end_ms=0),
+        TokenItem(surface="てる", reading="てる", romaji="teru", start_ms=0, end_ms=0),
+    ]
+    # 前词「握っ」仅 150ms 且直接贴死句尾 12_400，尾词「てる」未命中 Whisper
+    whisper_words = [
+        WhisperWord(text="答え", start_ms=10_000, end_ms=11_400),
+        WhisperWord(text="を", start_ms=11_400, end_ms=12_250),
+        WhisperWord(text="握っ", start_ms=12_250, end_ms=12_400),
+    ]
+
+    aligned = align_tokens_for_line(draft, tokens, whisper_words)
+    prev_end = draft.start_ms
+    for tok in aligned:
+        assert tok.end_ms > tok.start_ms, f"发现 0ms 瞬闪 token: {tok}"
+        assert draft.start_ms <= tok.start_ms < tok.end_ms <= draft.end_ms
+        assert tok.start_ms >= prev_end
+        prev_end = tok.end_ms
+
+
+def test_monotonic_gap_interpolation_does_not_swallow_long_interlude() -> None:
+    """回归测试：两锚点间含 12s 纯音乐间奏且夹缝句仅识别出尾词时，不得提前死亮吞噬间奏。"""
+    whisper_words = [
+        # l_022: 89480..93440（高置信锚点）
+        WhisperWord(text="不格好な", start_ms=89_480, end_ms=90_800),
+        WhisperWord(text="まんまで", start_ms=90_800, end_ms=92_100),
+        WhisperWord(text="いいから", start_ms=92_100, end_ms=93_440),
+        # 93440..108690 为超长纯音乐间奏与 l_023 轻声漏听前段；仅尾词被识别
+        WhisperWord(text="手を振る", start_ms=108_690, end_ms=109_790),
+        # l_024: 109790..112250（高置信锚点）
+        WhisperWord(text="朝焼けの", start_ms=109_790, end_ms=110_950),
+        WhisperWord(text="空へ駆け出すよ", start_ms=110_950, end_ms=112_250),
+    ]
+
+    # 场景 1：带旧 LRC 时间戳（旧 LRC 把 12s 间奏死亮拉进了 l_023）
+    timed_lyrics = [
+        RawLyricLine(text="不格好なまんまでいいから", start_ms=89_480, end_ms=93_440),
+        RawLyricLine(text="しずかなよるのむこうで手を振る", start_ms=93_440, end_ms=109_790),
+        RawLyricLine(text="朝焼けの空へ駆け出すよ", start_ms=109_790, end_ms=112_250),
+    ]
+    timed_drafts, _ = align_lines(timed_lyrics, whisper_words, duration_ms=120_000)
+    assert len(timed_drafts) == 3
+    l22, l23, l24 = timed_drafts
+    assert l22.end_ms <= 93_600
+    assert l23.start_ms >= 103_000, f"l_023 提前在间奏亮起: {l23}"
+    assert 108_690 <= l23.end_ms <= 109_790
+    assert 1_500 <= (l23.end_ms - l23.start_ms) < 6_500
+    assert l22.end_ms <= l23.start_ms < l23.end_ms <= l24.start_ms
+
+    # 场景 2：无时间戳纯文本歌词，同样应将 l_023 锚定在尾词合理区间而不吞噬间奏
+    plain_lyrics = [
+        RawLyricLine(text="不格好なまんまでいいから"),
+        RawLyricLine(text="しずかなよるのむこうで手を振る"),
+        RawLyricLine(text="朝焼けの空へ駆け出すよ"),
+    ]
+    plain_drafts, _ = align_lines(plain_lyrics, whisper_words, duration_ms=120_000)
+    assert len(plain_drafts) == 3
+    p22, p23, p24 = plain_drafts
+    assert p22.end_ms <= 93_600
+    assert p23.start_ms >= 103_000, f"纯文本 l_023 提前在间奏亮起: {p23}"
+    assert 108_690 <= p23.end_ms <= 109_790
+    assert 1_500 <= (p23.end_ms - p23.start_ms) < 6_500
+    assert p22.end_ms <= p23.start_ms < p23.end_ms <= p24.start_ms
