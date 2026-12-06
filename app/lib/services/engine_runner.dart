@@ -148,7 +148,7 @@ class EngineRunner {
       return const EngineEnvironmentStatus(
         isReady: false,
         source: EngineEnvironmentSource.missing,
-        guidanceMessage: '移动端仅提供离线练唱，不支持运行桌面端 Python 制歌引擎。',
+        guidanceMessage: '手机端仅提供离线练唱，制歌功能请在 Windows 电脑端使用。',
       );
     }
 
@@ -170,10 +170,10 @@ class EngineRunner {
       }
       final missingParts = <String>[];
       if (!pyExists) {
-        missingParts.add('Python 解释器无效或不存在（${py.isEmpty ? '未指定' : py}）');
+        missingParts.add('Python 程序不存在');
       }
       if (!mainExists) {
-        missingParts.add('engine 目录缺少 main.py（${dir.isEmpty ? '未指定' : dir}）');
+        missingParts.add('引擎目录缺少核心文件');
       }
       return EngineEnvironmentStatus(
         isReady: false,
@@ -181,7 +181,7 @@ class EngineRunner {
         pythonExecutable: py.isEmpty ? null : py,
         engineDir: dir.isEmpty ? null : dir,
         guidanceMessage:
-            '手动指定的引擎路径无效：${missingParts.join('；')}。请重新选择或点击「恢复自动探测」。',
+            '手动选择的路径无效（${missingParts.join('，')}）。请重新选择，或点击「恢复自动查找」。',
       );
     }
 
@@ -254,8 +254,8 @@ class EngineRunner {
       final hasShellVenv = _fileExists(_venvPythonPath(portableEngineDir)) &&
           !portableHasValidVenvDeps;
       final guidance = hasShellVenv
-          ? '检测到 $portableEngineDir\\.venv 缺少核心依赖（可能是未完成同步的空虚拟环境）。请在「引擎设置」页手动指定本机已就绪的 engine\\.venv\\Scripts\\python.exe，或在 engine 目录执行 uv sync / setup_env.bat 安装依赖。'
-          : '已找到 engine/main.py（$portableEngineDir），但未检测到包含完整依赖的虚拟环境（.venv）。为避免在便携目录静默创建空 .venv，已拦截自动回退。请在「引擎设置」页手动指定本机 engine\\.venv\\Scripts\\python.exe，或在 engine 目录执行 uv sync / setup_env.bat。';
+          ? '当前制歌环境不完整（缺少核心依赖），请点击下方「一键安装制歌环境」重新修复，或展开「高级选项」手动指定已配置好的 Python 程序。'
+          : '尚未安装制歌环境。点击下方「一键安装制歌环境」，程序会自动帮你配置好运行环境；如果你已有现成环境，也可展开「高级选项」手动指定。';
 
       return EngineEnvironmentStatus(
         isReady: false,
@@ -270,7 +270,7 @@ class EngineRunner {
       isReady: false,
       source: EngineEnvironmentSource.missing,
       guidanceMessage:
-          '未自动探测到 engine\\main.py 与 Python 环境。请确认程序目录下包含 engine 文件夹并已运行 setup_env.bat，或在下方手动指定 python.exe 与 engine 目录。',
+          '未找到制歌引擎目录。请确认软件目录完整，或展开「高级选项」手动指定引擎目录与 Python 程序。',
     );
   }
 

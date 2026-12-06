@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:utae/models/engine_config.dart';
 import 'package:utae/models/engine_models.dart';
 import 'package:utae/models/library_index.dart';
 import 'package:utae/models/song_data.dart';
@@ -23,6 +24,7 @@ class _FakeStorageService extends StorageService {
   final Map<String, UserNotes> _notesBySong;
   final Map<String, LoadedSongBundle> _bundlesBySong;
   VocabBook _vocabBook;
+  EngineConfigModel _engineConfig;
 
   _FakeStorageService({
     String virtualDir = '/virtual/Utae_Data',
@@ -30,11 +32,13 @@ class _FakeStorageService extends StorageService {
     Map<String, UserNotes> notesBySong = const {},
     Map<String, LoadedSongBundle> bundlesBySong = const {},
     VocabBook? vocabBook,
+    EngineConfigModel? engineConfig,
   })  : _virtualDir = virtualDir,
         _entries = entries,
         _notesBySong = Map<String, UserNotes>.from(notesBySong),
         _bundlesBySong = Map<String, LoadedSongBundle>.from(bundlesBySong),
         _vocabBook = vocabBook ?? VocabBook.empty(),
+        _engineConfig = engineConfig ?? EngineConfigModel.defaults(),
         super(initialDataDir: virtualDir);
 
   @override
@@ -84,6 +88,17 @@ class _FakeStorageService extends StorageService {
   }) async {
     _vocabBook = book;
   }
+
+  @override
+  Future<EngineConfigModel> loadEngineConfig() async => _engineConfig;
+
+  @override
+  Future<void> saveEngineConfig(EngineConfigModel config) async {
+    _engineConfig = config;
+  }
+
+  @override
+  Future<int> calculateModelsDirSizeBytes() async => 0;
 
   @override
   String coverPathFor(String songId, {String coverFile = 'cover.jpg'}) =>
@@ -164,7 +179,7 @@ void main() {
 
         // Android 端严禁出现桌面专属入口与单曲升级菜单
         expect(find.text('制作新歌'), findsNothing);
-        expect(find.byTooltip('引擎设置与体检中心'), findsNothing);
+        expect(find.byTooltip('设置'), findsNothing);
         expect(find.byTooltip('切换 Utae_Data 目录'), findsNothing);
         expect(find.byIcon(Icons.settings_rounded), findsNothing);
         expect(find.byIcon(Icons.more_vert_rounded), findsNothing);
@@ -308,12 +323,110 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(
-          find.text('移动端仅提供纯离线练唱播放，桌面端引擎设置与体检中心仅在 Windows 桌面端可用。'),
+          find.text('手机端仅提供离线练唱播放，制歌设置仅在 Windows 电脑端可用。'),
           findsOneWidget,
         );
-        expect(find.text('手动指定 python.exe'), findsNothing);
-        expect(find.text('硬件体检（--probe）'), findsNothing);
-        expect(find.text('深度配置校验（--check-config --deep）'), findsNothing);
+        expect(find.text('一键安装制歌环境'), findsNothing);
+        expect(find.text('选择 Python 程序'), findsNothing);
+        expect(find.text('检测电脑配置'), findsNothing);
+        expect(find.text('查看手动安装教程'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'SettingsPage 在桌面端未就绪时默认折叠高级选项，展开后可见手动路径按钮',
+      (tester) async {
+        tester.view.physicalSize = const Size(1280, 960);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        final storage = _FakeStorageService();
+        final runner = EngineRunner(
+          storage: storage,
+          isDesktopOverride: true,
+          fileExists: (_) => false,
+          pathFinder: (_) => null,
+        );
+
+        await tester.pumpWidget(
+          _wrapWithTheme(
+            SettingsPage(
+              storage: storage,
+              engineRunner: runner,
+              isDesktopOverride: true,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(find.text('数据目录与制歌环境'), findsOneWidget);
+        expect(find.text('重新检测'), findsOneWidget);
+        expect(find.text('选择 Python 程序'), findsNothing);
+        expect(find.text('选择引擎目录'), findsNothing);
+
+        final advancedTile = find.byKey(const Key('settings_advanced_env_tile'));
+        expect(advancedTile, findsOneWidget);
+        await tester.ensureVisible(advancedTile);
+        await tester.tap(advancedTile);
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(find.text('选择 Python 程序'), findsOneWidget);
+        expect(find.text('选择引擎目录'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'SettingsPage 在桌面端 local_llm 模式下显示手动安装教程入口并弹出含 qwen2.5:7b 的教程弹窗',
+      (tester) async {
+        tester.view.physicalSize = const Size(1280, 960);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        final storage = _FakeStorageService(
+          engineConfig: const EngineConfigModel(
+            analysisProfile: 'local_llm',
+          ),
+        );
+        final runner = EngineRunner(
+          storage: storage,
+          isDesktopOverride: true,
+          fileExists: (_) => false,
+          pathFinder: (_) => null,
+        );
+
+        await tester.pumpWidget(
+          _wrapWithTheme(
+            SettingsPage(
+              storage: storage,
+              engineRunner: runner,
+              isDesktopOverride: true,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        final guideBtn = find.byKey(const Key('settings_ollama_guide_btn'));
+        await tester.scrollUntilVisible(
+          guideBtn,
+          200,
+          scrollable: find.byType(Scrollable).first,
+        );
+        expect(guideBtn, findsOneWidget);
+        await tester.tap(guideBtn);
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(find.text('ollama pull qwen2.5:7b'), findsOneWidget);
+        expect(find.text('ollama pull qwen2.5:3b'), findsOneWidget);
       },
     );
 

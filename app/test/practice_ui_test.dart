@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -5,10 +8,107 @@ import 'package:utae/models/song_data.dart';
 import 'package:utae/models/user_notes.dart';
 import 'package:utae/services/alignment_calculator.dart';
 import 'package:utae/services/audio_engine.dart';
+import 'package:utae/services/storage.dart';
+import 'package:utae/ui/practice_page.dart';
 import 'package:utae/ui/theme/utae_theme.dart';
 import 'package:utae/ui/widgets/line_detail_sheet.dart';
 import 'package:utae/ui/widgets/lyrics_view.dart';
 import 'package:utae/ui/widgets/vocab_sheet.dart';
+
+class _FakeAudioTrackDriver implements AudioTrackDriver {
+  Duration _position = Duration.zero;
+  Duration _duration = Duration.zero;
+  bool _playing = false;
+
+  int seekCalls = 0;
+
+  final StreamController<Duration> _posCtrl =
+      StreamController<Duration>.broadcast();
+  final StreamController<Duration> _durCtrl =
+      StreamController<Duration>.broadcast();
+  final StreamController<bool> _playingCtrl =
+      StreamController<bool>.broadcast();
+  final StreamController<bool> _completedCtrl =
+      StreamController<bool>.broadcast();
+
+  @override
+  Duration get position => _position;
+
+  @override
+  Duration get duration => _duration;
+
+  @override
+  bool get playing => _playing;
+
+  @override
+  Stream<Duration> get positionStream => _posCtrl.stream;
+
+  @override
+  Stream<Duration> get durationStream => _durCtrl.stream;
+
+  @override
+  Stream<bool> get playingStream => _playingCtrl.stream;
+
+  @override
+  Stream<bool> get completedStream => _completedCtrl.stream;
+
+  @override
+  Future<void> open(String filePath, {bool play = false}) async {
+    _duration = const Duration(seconds: 120);
+    _position = Duration.zero;
+    _playing = play;
+    _durCtrl.add(_duration);
+    _posCtrl.add(_position);
+    _playingCtrl.add(_playing);
+  }
+
+  @override
+  Future<void> play() async {
+    _playing = true;
+    _playingCtrl.add(true);
+  }
+
+  @override
+  Future<void> pause() async {
+    _playing = false;
+    _playingCtrl.add(false);
+  }
+
+  @override
+  Future<void> stop() async {
+    _playing = false;
+    _position = Duration.zero;
+    _playingCtrl.add(false);
+    _posCtrl.add(_position);
+  }
+
+  @override
+  Future<void> seek(Duration position) async {
+    seekCalls++;
+    _position = position;
+    _posCtrl.add(_position);
+  }
+
+  @override
+  Future<void> setVolume(double volume) async {}
+
+  @override
+  Future<void> setRate(double rate) async {}
+
+  @override
+  Future<void> setPitch(double pitch) async {}
+
+  @override
+  Future<void> setPlaybackSpeed(double speed) async {}
+
+  @override
+  Future<void> dispose() async {
+    await _posCtrl.close();
+    await _durCtrl.close();
+    await _playingCtrl.close();
+    await _completedCtrl.close();
+  }
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -537,6 +637,106 @@ void main() {
 
       expect(savedMemo, '此处转假声更轻松');
       expect(find.text('已保存备注'), findsOneWidget);
+    });
+  });
+
+  group('底部播放/暂停键上半圆命中回归测试', () {
+    testWidgets('点击主播放/暂停键上半圆准确触发播放与暂停，不穿透到底层歌词', (tester) async {
+      tester.view.physicalSize = const Size(900, 760);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final tempDir = Directory.systemTemp.createTempSync('utae_dock_hit_');
+      addTearDown(() {
+        if (tempDir.existsSync()) {
+          tempDir.deleteSync(recursive: true);
+        }
+      });
+
+      final instDriver = _FakeAudioTrackDriver();
+      final vocalsDriver = _FakeAudioTrackDriver();
+      final ttsDriver = _FakeAudioTrackDriver();
+      final engine = AudioEngine(
+        instDriver: instDriver,
+        vocalsDriver: vocalsDriver,
+        ttsDriver: ttsDriver,
+      );
+
+      final lines = List<LineItem>.generate(
+        16,
+        (i) => LineItem(
+          id: 'L${i + 1}',
+          startMs: i * 4000,
+          endMs: (i + 1) * 4000 - 200,
+          original: '夜空を見上げて第${i + 1}行',
+          translationNatural: '仰望夜空第 ${i + 1} 句中文翻译',
+          tokens: [
+            TokenItem(
+              surface: '夜空',
+              reading: 'よぞら',
+              romaji: 'yozora',
+              startMs: i * 4000,
+              endMs: i * 4000 + 1800,
+            ),
+          ],
+        ),
+      );
+      final songData = SongData(
+        songId: 'dock_hit_song',
+        meta: const SongMeta(
+          title: '测试歌曲',
+          artist: '测试歌手',
+          durationMs: 120000,
+          audioMode: 'single',
+        ),
+        lines: lines,
+      );
+      final bundle = LoadedSongBundle(
+        songData: songData,
+        songDirPath: tempDir.path,
+        userNotes: UserNotes.empty('dock_hit_song'),
+      );
+      final storage = StorageService(initialDataDir: tempDir.path);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: UtaeTheme.lightTheme(),
+          home: PracticePage(
+            storage: storage,
+            initialBundle: bundle,
+            audioEngine: engine,
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(engine.state.isReady, isTrue);
+      expect(engine.state.isPlaying, isFalse);
+
+      final playBtnFinder = find.byKey(const Key('practice_play_pause_button'));
+      expect(playBtnFinder, findsOneWidget);
+
+      final btnCenter = tester.getCenter(playBtnFinder);
+      final upperHalfPoint = btnCenter + const Offset(0, -16);
+      final seekBefore = instDriver.seekCalls;
+
+      // 点击上半圆（原 top: -24 突出区域）应准确触发播放，不穿透触发底层歌词跳转
+      await tester.tapAt(upperHalfPoint);
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(engine.state.isPlaying, isTrue);
+      expect(instDriver.seekCalls, seekBefore);
+
+      // 再次点击上半圆应准确触发暂停
+      await tester.tapAt(upperHalfPoint);
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(engine.state.isPlaying, isFalse);
+      expect(instDriver.seekCalls, seekBefore);
+
+      // 释放页面与音频引擎，确保无残留定时器
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      engine.dispose();
     });
   });
 }

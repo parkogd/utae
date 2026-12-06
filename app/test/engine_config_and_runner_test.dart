@@ -254,7 +254,8 @@ void main() {
       expect(envNoVenv.isReady, isFalse);
       expect(envNoVenv.source, EngineEnvironmentSource.missing);
       expect(envNoVenv.usesUv, isFalse);
-      expect(envNoVenv.guidanceMessage, contains('uv sync'));
+      expect(envNoVenv.guidanceMessage, contains('尚未安装制歌环境'));
+      expect(envNoVenv.guidanceMessage, contains('一键安装制歌环境'));
 
       // 场景 B: 存在空壳 .venv（有 python.exe 但 Lib/site-packages 缺少 httpx/pydantic）
       final shellVenvFiles = <String>{

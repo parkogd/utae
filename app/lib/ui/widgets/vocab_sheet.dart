@@ -193,6 +193,8 @@ class _VocabCardSheetState extends State<VocabCardSheet> {
                           Text(
                             displayWord,
                             style: TextStyle(
+                              fontFamily: 'NotoSansJP',
+                              fontFamilyFallback: kUtaeFontFallback,
                               fontSize: 26,
                               fontWeight: FontWeight.w700,
                               color: palette.textPrimary,

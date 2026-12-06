@@ -1,7 +1,9 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 
 import '../models/engine_config.dart';
@@ -10,13 +12,13 @@ import '../services/engine_runner.dart';
 import '../services/storage.dart';
 import 'theme/utae_theme.dart';
 
-/// Windows/桌面端专属：设置与体检中心。
+/// Windows/桌面端专属设置页。
 ///
 /// 包含 4 个分区卡片：
-/// 1. 目录与引擎环境（Utae_Data 切换、三级自动探测状态、手动覆盖与恢复自动探测）
-/// 2. 引擎档位与大模型配置（严格对齐 config.json 真实 Schema，无损保存）
-/// 3. 一键体检（--probe 硬件体检、--check-config --deep 深度配置校验）
-/// 4. 外置模型管理（Utae_Data/models/ 磁盘占用与带二次确认的 --clean-models 清理）
+/// 1. 数据目录与制歌环境（推荐非 C 盘曲库目录、一键安装制歌环境、默认折叠的高级选项）
+/// 2. 制歌方式与翻译服务（伴奏分离/翻译/朗读配置、Ollama 一键安装与自动检测）
+/// 3. 电脑环境检测（硬件检测与当前设置检查）
+/// 4. 模型缓存管理（已下载模型占用空间统计与清理）
 class SettingsPage extends StatefulWidget {
   final StorageService storage;
   final EngineRunner? engineRunner;
@@ -43,6 +45,7 @@ class _SettingsPageState extends State<SettingsPage> {
   bool _runningProbe = false;
   bool _runningCheck = false;
   bool _cleaningModels = false;
+  bool _detectingOllama = false;
   bool _obscureApiKey = true;
 
   EngineEnvironmentStatus? _envStatus;
@@ -86,8 +89,15 @@ class _SettingsPageState extends State<SettingsPage> {
     super.dispose();
   }
 
-  Future<void> _loadAll() async {
-    setState(() => _loading = true);
+  Future<void> _loadAll({bool clearDiagnostics = false}) async {
+    setState(() {
+      _loading = true;
+      if (clearDiagnostics) {
+        _probeReport = null;
+        _checkReport = null;
+        _diagnosticError = null;
+      }
+    });
     await _runner.loadOverrides();
     final env = _runner.detectEnvironment();
 
@@ -98,7 +108,7 @@ class _SettingsPageState extends State<SettingsPage> {
         loadedConfig = await widget.storage.loadEngineConfig();
       } catch (e) {
         if (mounted) {
-          _showSnack('读取 config.json 失败，已使用默认值：$e', isError: true);
+          _showSnack('读取设置失败，已使用默认设置：$e', isError: true);
         }
       }
       modelsBytes = await widget.storage.calculateModelsDirSizeBytes();
@@ -139,39 +149,51 @@ class _SettingsPageState extends State<SettingsPage> {
     setState(() => _modelsSizeBytes = bytes);
   }
 
-  Future<void> _pickDataDirectory() async {
-    final selected = await FilePicker.platform.getDirectoryPath(
-      dialogTitle: '选择 Utae_Data 外部数据目录',
-    );
-    if (selected == null || selected.trim().isEmpty) return;
-
-    await widget.storage.setDataDir(selected);
-    // 切换目录后立即重新加载新目录的 config.json 与 models/ 占用，并清空旧体检结果
-    EngineConfigModel reloaded = EngineConfigModel.defaults();
+  Future<void> _applyDataDirectory(String selectedPath) async {
     try {
-      reloaded = await widget.storage.loadEngineConfig();
-    } catch (e) {
-      if (mounted) {
-        _showSnack('读取新目录 config.json 失败，已使用默认值：$e', isError: true);
+      await widget.storage.setDataDir(selectedPath);
+      EngineConfigModel reloaded = EngineConfigModel.defaults();
+      try {
+        reloaded = await widget.storage.loadEngineConfig();
+      } catch (e) {
+        if (mounted) {
+          _showSnack('读取新目录设置失败，已使用默认设置：$e', isError: true);
+        }
       }
-    }
-    final bytes = await widget.storage.calculateModelsDirSizeBytes();
-    if (!mounted) return;
+      final bytes = await widget.storage.calculateModelsDirSizeBytes();
+      if (!mounted) return;
 
-    _syncControllersFromConfig(reloaded);
-    setState(() {
-      _config = reloaded;
-      _modelsSizeBytes = bytes;
-      _probeReport = null;
-      _checkReport = null;
-      _diagnosticError = null;
-    });
-    _showSnack('已切换 Utae_Data 目录并重新加载配置');
+      _syncControllersFromConfig(reloaded);
+      setState(() {
+        _config = reloaded;
+        _modelsSizeBytes = bytes;
+        _probeReport = null;
+        _checkReport = null;
+        _diagnosticError = null;
+      });
+      _showSnack('曲库位置已更新');
+    } catch (e) {
+      if (!mounted) return;
+      _showSnack('设置曲库目录失败：$e', isError: true);
+    }
+  }
+
+  Future<void> _pickDataDirectory() async {
+    try {
+      final selected = await FilePicker.platform.getDirectoryPath(
+        dialogTitle: '选择曲库与数据存放位置',
+      );
+      if (selected == null || selected.trim().isEmpty) return;
+      await _applyDataDirectory(selected);
+    } catch (e) {
+      if (!mounted) return;
+      _showSnack('设置曲库目录失败：$e', isError: true);
+    }
   }
 
   Future<void> _pickPythonExecutable() async {
     final result = await FilePicker.platform.pickFiles(
-      dialogTitle: '选择 Python 解释器（python.exe）',
+      dialogTitle: '选择 Python 程序',
       type: Platform.isWindows ? FileType.custom : FileType.any,
       allowedExtensions: Platform.isWindows ? const ['exe'] : null,
     );
@@ -190,7 +212,7 @@ class _SettingsPageState extends State<SettingsPage> {
 
   Future<void> _pickEngineDirectory() async {
     final selected = await FilePicker.platform.getDirectoryPath(
-      dialogTitle: '选择包含 main.py 的 engine 目录',
+      dialogTitle: '选择制歌引擎目录',
     );
     if (selected == null || selected.trim().isEmpty) return;
 
@@ -208,19 +230,19 @@ class _SettingsPageState extends State<SettingsPage> {
     await _runner.clearOverrides();
     if (!mounted) return;
     _refreshEnv();
-    _showSnack('已恢复引擎路径自动探测');
+    _showSnack('已恢复自动查找制歌环境');
   }
 
-  String? _resolveSetupEnvScriptPath() {
+  String? _resolveEngineScriptPath(String scriptFileName) {
     if (!_isDesktop || !Platform.isWindows) return null;
     final candidates = <String>[];
     final engineDir = _envStatus?.engineDir;
     if (engineDir != null && engineDir.trim().isNotEmpty) {
-      candidates.add(p.join(engineDir, 'setup_env.bat'));
+      candidates.add(p.join(engineDir, scriptFileName));
     }
     final exeDir = p.dirname(Platform.resolvedExecutable);
     if (exeDir.trim().isNotEmpty) {
-      candidates.add(p.join(exeDir, 'engine', 'setup_env.bat'));
+      candidates.add(p.join(exeDir, 'engine', scriptFileName));
     }
     for (final candidate in candidates) {
       if (File(candidate).existsSync()) {
@@ -230,9 +252,23 @@ class _SettingsPageState extends State<SettingsPage> {
     return null;
   }
 
-  Future<void> _confirmAndRunSetupEnv(String scriptPath) async {
+  String? _resolveSetupEnvScriptPath() =>
+      _resolveEngineScriptPath('setup_env.bat');
+
+  String? _resolveSetupOllamaScriptPath() =>
+      _resolveEngineScriptPath('setup_ollama.bat');
+
+  Future<void> _confirmAndRunSetupEnv(
+    String scriptPath, {
+    bool isRepair = false,
+  }) async {
     if (!_isDesktop || !Platform.isWindows || _busyEngineTask) return;
+    final hasDataDir = widget.storage.hasConfiguredDataDir;
+    final recommendedDir =
+        hasDataDir ? null : widget.storage.suggestDefaultDataDir();
+    var applyRecommendedDir = recommendedDir != null;
     var useCnMirror = true;
+
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) {
@@ -241,34 +277,57 @@ class _SettingsPageState extends State<SettingsPage> {
           builder: (ctx, setDialogState) => AlertDialog(
             backgroundColor: dialogPalette.surfaceCard,
             title: Text(
-              '一键初始化制歌引擎',
+              isRepair ? '重新安装或修复环境' : '一键安装制歌环境',
               style: TextStyle(
                 fontWeight: FontWeight.w700,
                 color: dialogPalette.textPrimary,
               ),
             ),
             content: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 440),
+              constraints: const BoxConstraints(maxWidth: 460),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    '将打开独立终端窗口自动安装独立包管理器 uv、Python 3.11 隔离虚拟环境，并按是否配备 NVIDIA 显卡自动适配 CUDA / CPU 档位（不污染系统 Python）。',
+                    isRepair
+                        ? '将打开独立窗口重新同步并修复默认组件（Python 3.11 独立环境、语音识别与人声分离组件），不会影响电脑上已有的其他软件，也不会删除你的歌曲和练唱记录。'
+                        : '程序将打开独立窗口，自动安装制歌所需的 Python 3.11 独立环境和语音识别、人声分离组件，并按你的显卡自动选择加速模式。整个过程不会影响电脑上已有的其他软件，大约需要几分钟。',
                     style: TextStyle(
                       fontSize: 13.5,
                       height: 1.5,
                       color: dialogPalette.textSecondary,
                     ),
                   ),
-                  const SizedBox(height: 12),
+                  if (!hasDataDir && recommendedDir != null) ...[
+                    const SizedBox(height: 12),
+                    CheckboxListTile(
+                      value: applyRecommendedDir,
+                      contentPadding: EdgeInsets.zero,
+                      controlAffinity: ListTileControlAffinity.leading,
+                      activeColor: dialogPalette.accent,
+                      title: Text(
+                        '同时将曲库默认存放在 $recommendedDir（不占 C 盘）',
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          color: dialogPalette.textPrimary,
+                        ),
+                      ),
+                      onChanged: (value) {
+                        setDialogState(
+                          () => applyRecommendedDir = value ?? true,
+                        );
+                      },
+                    ),
+                  ],
+                  const SizedBox(height: 6),
                   CheckboxListTile(
                     value: useCnMirror,
                     contentPadding: EdgeInsets.zero,
                     controlAffinity: ListTileControlAffinity.leading,
                     activeColor: dialogPalette.accent,
                     title: Text(
-                      '使用国内镜像加速（--cn-mirror，推荐国内网络）',
+                      '使用国内下载加速（推荐）',
                       style: TextStyle(
                         fontSize: 13.5,
                         color: dialogPalette.textPrimary,
@@ -289,7 +348,7 @@ class _SettingsPageState extends State<SettingsPage> {
               FilledButton.icon(
                 onPressed: () => Navigator.of(ctx).pop(true),
                 icon: const Icon(Icons.auto_fix_high_rounded, size: 18),
-                label: const Text('确认启动初始化'),
+                label: const Text('开始安装'),
               ),
             ],
           ),
@@ -298,24 +357,332 @@ class _SettingsPageState extends State<SettingsPage> {
     );
 
     if (confirmed != true || !mounted) return;
+
+    if (!hasDataDir && recommendedDir != null && applyRecommendedDir) {
+      try {
+        await widget.storage.setDataDir(recommendedDir);
+        final reloaded = await widget.storage.loadEngineConfig();
+        final bytes = await widget.storage.calculateModelsDirSizeBytes();
+        if (mounted) {
+          _syncControllersFromConfig(reloaded);
+          setState(() {
+            _config = reloaded;
+            _modelsSizeBytes = bytes;
+          });
+        }
+      } catch (e) {
+        if (!mounted) return;
+        _showSnack('设置曲库目录失败：$e', isError: true);
+        return;
+      }
+    }
+
     try {
       await Process.start(
         'cmd',
         [
           '/c',
           'start',
-          'Utae 制歌引擎初始化',
+          'Utae 一键安装制歌环境',
           scriptPath,
           if (useCnMirror) '--cn-mirror',
         ],
         workingDirectory: p.dirname(scriptPath),
       );
       if (!mounted) return;
-      _showSnack('初始化窗口已启动，等待其提示完成后点击右上角刷新按钮即可就绪！');
+      _showSnack(
+        '已打开安装窗口，等待窗口提示“安装完成”后，点击右上角「重新检测」即可开始制歌。',
+      );
     } catch (e) {
       if (!mounted) return;
-      _showSnack('启动初始化窗口失败：$e', isError: true);
+      _showSnack('打开安装窗口失败：$e', isError: true);
     }
+  }
+
+  Future<void> _confirmAndRunSetupOllama(String scriptPath) async {
+    if (!_isDesktop || !Platform.isWindows || _busyEngineTask) return;
+    final baseDataDir =
+        widget.storage.dataDir ?? widget.storage.suggestDefaultDataDir();
+    final modelsOllamaDir = baseDataDir != null && baseDataDir.trim().isNotEmpty
+        ? p.join(baseDataDir, 'models', 'ollama')
+        : null;
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) {
+        final dialogPalette = UtaePalette.of(ctx);
+        final targetDesc = modelsOllamaDir ?? '曲库数据目录\\models\\ollama';
+        return AlertDialog(
+          backgroundColor: dialogPalette.surfaceCard,
+          title: Text(
+            '一键安装并配置 Ollama',
+            style: TextStyle(
+              fontWeight: FontWeight.w700,
+              color: dialogPalette.textPrimary,
+            ),
+          ),
+          content: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 460),
+            child: Text(
+              '程序将打开独立窗口自动安装 Ollama，并把模型存放到 $targetDesc（不占 C 盘），同时按显卡显存自动下载 qwen2.5:7b 或 qwen2.5:3b 日语翻译模型。',
+              style: TextStyle(
+                fontSize: 13.5,
+                height: 1.5,
+                color: dialogPalette.textSecondary,
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton.icon(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              icon: const Icon(Icons.download_rounded, size: 18),
+              label: const Text('开始安装'),
+            ),
+          ],
+        );
+      },
+    );
+
+    if (confirmed != true || !mounted) return;
+
+    try {
+      await Process.start(
+        'cmd',
+        [
+          '/c',
+          'start',
+          'Utae Ollama 一键配置',
+          scriptPath,
+          if (modelsOllamaDir != null) ...['--models-dir', modelsOllamaDir],
+        ],
+        workingDirectory: p.dirname(scriptPath),
+      );
+      if (!mounted) return;
+      _showSnack(
+        '已打开 Ollama 安装窗口，完成后点击「自动检测已装模型」再保存设置即可生效。',
+      );
+    } catch (e) {
+      if (!mounted) return;
+      _showSnack('打开 Ollama 安装窗口失败：$e', isError: true);
+    }
+  }
+
+  Future<void> _detectOllamaModels() async {
+    if (_detectingOllama) return;
+    setState(() => _detectingOllama = true);
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 3);
+    try {
+      final request = await client
+          .getUrl(Uri.parse('http://127.0.0.1:11434/api/tags'))
+          .timeout(const Duration(seconds: 3));
+      final response = await request.close().timeout(const Duration(seconds: 3));
+      if (response.statusCode != 200) {
+        if (!mounted) return;
+        _showSnack('未检测到运行中的 Ollama，可点击一键安装或查看手动安装教程');
+        return;
+      }
+
+      final body = await response
+          .transform(utf8.decoder)
+          .join()
+          .timeout(const Duration(seconds: 3));
+      final decoded = jsonDecode(body);
+      final models = <String>[];
+      if (decoded is Map && decoded['models'] is List) {
+        for (final item in decoded['models'] as List) {
+          if (item is Map) {
+            final name = (item['name'] ?? item['model'] ?? '').toString().trim();
+            if (name.isNotEmpty) {
+              models.add(name);
+            }
+          }
+        }
+      }
+
+      if (!mounted) return;
+      if (models.isEmpty) {
+        _showSnack('未检测到运行中的 Ollama，可点击一键安装或查看手动安装教程');
+        return;
+      }
+
+      var pickedModel = models.first;
+      for (final name in models) {
+        if (name.toLowerCase().contains('qwen2.5')) {
+          pickedModel = name;
+          break;
+        }
+      }
+
+      const ollamaUrl = 'http://127.0.0.1:11434/v1';
+      _localLlmUrlController.text = ollamaUrl;
+      _localLlmModelController.text = pickedModel;
+      setState(() {
+        _config = _config.copyWith(
+          localLlm: _config.localLlm.copyWith(
+            baseUrl: ollamaUrl,
+            model: pickedModel,
+          ),
+        );
+      });
+      _showSnack(
+        '已检测到本机模型 $pickedModel 并自动填入，点击下方「保存设置」即可生效',
+      );
+    } catch (_) {
+      if (!mounted) return;
+      _showSnack('未检测到运行中的 Ollama，可点击一键安装或查看手动安装教程');
+    } finally {
+      client.close(force: true);
+      if (mounted) {
+        setState(() => _detectingOllama = false);
+      }
+    }
+  }
+
+  Future<void> _showOllamaManualGuideDialog() async {
+    final baseDataDir =
+        widget.storage.dataDir ?? widget.storage.suggestDefaultDataDir();
+    final exampleModelsDir =
+        baseDataDir != null && baseDataDir.trim().isNotEmpty
+            ? '$baseDataDir\\models\\ollama'
+            : '<你的曲库目录>\\models\\ollama';
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) {
+        final dialogPalette = UtaePalette.of(ctx);
+        return AlertDialog(
+          backgroundColor: dialogPalette.surfaceCard,
+          title: Text(
+            'Ollama 手动安装教程',
+            style: TextStyle(
+              fontWeight: FontWeight.w700,
+              color: dialogPalette.textPrimary,
+            ),
+          ),
+          content: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 500),
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '第 1 步：打开 Ollama 官网 https://ollama.com/download 下载并安装 Windows 版。',
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      height: 1.5,
+                      color: dialogPalette.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Text(
+                    '第 2 步（可选，避免占满 C 盘）：在系统环境变量中新建用户变量 OLLAMA_MODELS，值填非 C 盘路径（如 $exampleModelsDir），然后重启 Ollama。',
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      height: 1.5,
+                      color: dialogPalette.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Text(
+                    '第 3 步：打开电脑「终端 / 命令提示符」，运行命令下载推荐日语翻译模型：',
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      height: 1.5,
+                      color: dialogPalette.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  _buildCopyableCommandRow(
+                    label: '6GB 及以上独显',
+                    command: 'ollama pull qwen2.5:7b',
+                    palette: dialogPalette,
+                  ),
+                  const SizedBox(height: 8),
+                  _buildCopyableCommandRow(
+                    label: '普通电脑 / 轻量化',
+                    command: 'ollama pull qwen2.5:3b',
+                    palette: dialogPalette,
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    '下载完成后，回到这里点「自动检测已装模型」再点「保存设置」即可。',
+                    style: TextStyle(
+                      fontSize: 13,
+                      height: 1.5,
+                      color: dialogPalette.textSecondary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('我知道了'),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildCopyableCommandRow({
+    required String label,
+    required String command,
+    required UtaePalette palette,
+  }) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: palette.surfaceSubtle,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: palette.borderSubtle),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  label,
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: palette.textSecondary,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                SelectableText(
+                  command,
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: palette.textPrimary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          IconButton(
+            tooltip: '复制命令',
+            onPressed: () async {
+              await Clipboard.setData(ClipboardData(text: command));
+              if (!mounted) return;
+              _showSnack('已复制命令：$command');
+            },
+            icon: const Icon(Icons.copy_rounded, size: 18),
+          ),
+        ],
+      ),
+    );
   }
 
   void _onLlmProviderChanged(String newProvider) {
@@ -361,7 +728,7 @@ class _SettingsPageState extends State<SettingsPage> {
 
   Future<void> _saveConfig() async {
     if (!widget.storage.hasConfiguredDataDir) {
-      _showSnack('请先选择 Utae_Data 数据目录后再保存配置', isError: true);
+      _showSnack('请先选择曲库存放位置后再保存设置', isError: true);
       return;
     }
     setState(() => _savingConfig = true);
@@ -370,10 +737,10 @@ class _SettingsPageState extends State<SettingsPage> {
       await widget.storage.saveEngineConfig(updated);
       if (!mounted) return;
       setState(() => _config = updated);
-      _showSnack('配置已无损保存至 config.json');
+      _showSnack('设置已保存');
     } catch (e) {
       if (!mounted) return;
-      _showSnack('保存配置失败：$e', isError: true);
+      _showSnack('保存设置失败：$e', isError: true);
     } finally {
       if (mounted) {
         setState(() => _savingConfig = false);
@@ -393,7 +760,7 @@ class _SettingsPageState extends State<SettingsPage> {
       setState(() => _probeReport = report);
     } catch (e) {
       if (!mounted) return;
-      setState(() => _diagnosticError = '硬件体检失败：$e');
+      setState(() => _diagnosticError = '检测电脑配置失败：$e');
     } finally {
       if (mounted) {
         setState(() => _runningProbe = false);
@@ -413,7 +780,7 @@ class _SettingsPageState extends State<SettingsPage> {
       setState(() => _checkReport = report);
     } catch (e) {
       if (!mounted) return;
-      setState(() => _diagnosticError = '深度配置校验失败：$e');
+      setState(() => _diagnosticError = '检查当前设置失败：$e');
     } finally {
       if (mounted) {
         setState(() => _runningCheck = false);
@@ -427,10 +794,9 @@ class _SettingsPageState extends State<SettingsPage> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('确认清理外置模型缓存？'),
+        title: const Text('确认清理模型缓存？'),
         content: Text(
-          '将删除 Utae_Data/models/ 下的全部已下载 AI 模型与词典缓存（当前占用 ${_formatBytes(_modelsSizeBytes)}）。\n'
-          '不会影响已制作的歌曲包（songs/）与个人学习记录（user_data/），下次制歌时按需重新下载。',
+          '将删除已下载的 AI 模型缓存（当前占用 ${_formatBytes(_modelsSizeBytes)}），不会影响你已制作的歌曲和练唱记录。下次制歌时会自动重新下载。',
         ),
         actions: [
           TextButton(
@@ -457,12 +823,12 @@ class _SettingsPageState extends State<SettingsPage> {
       if (!mounted) return;
       _showSnack(
         report.existed
-            ? '外置模型清理完成，已释放 ${report.freedMb.toStringAsFixed(2)} MB'
-            : '外置模型目录不存在，无需清理',
+            ? '清理完成，已释放 ${report.freedMb.toStringAsFixed(2)} MB 空间'
+            : '当前没有可清理的模型缓存',
       );
     } catch (e) {
       if (!mounted) return;
-      _showSnack('清理外置模型失败：$e', isError: true);
+      _showSnack('清理模型缓存失败：$e', isError: true);
     } finally {
       if (mounted) {
         setState(() => _cleaningModels = false);
@@ -495,15 +861,32 @@ class _SettingsPageState extends State<SettingsPage> {
   static String _audioProfileLabel(String id) {
     switch (id) {
       case 'local_cuda':
-        return 'local_cuda — NVIDIA GPU 满血双轨分离与对齐';
+        return 'NVIDIA 显卡加速（推荐，分离人声与伴奏）';
       case 'local_directml':
-        return 'local_directml — Windows DirectML 通用显卡分离';
+        return '普通显卡加速（DirectML，分离人声与伴奏）';
       case 'local_cpu':
-        return 'local_cpu — 本地 CPU 稳定兜底双轨分离';
+        return '仅用 CPU 运行（兼容性最好，速度较慢）';
       case 'cloud_full':
-        return 'cloud_full — 全云端分离与对齐（Replicate + Whisper）';
+        return '云端分离与对轴（Replicate + Whisper）';
       case 'lite_single':
-        return 'lite_single — 极简零模型单轨体验模式';
+        return '极简模式（不分离人声，无需下载模型）';
+      default:
+        return id;
+    }
+  }
+
+  static String _audioProfileShortLabel(String id) {
+    switch (id) {
+      case 'local_cuda':
+        return 'NVIDIA 显卡加速';
+      case 'local_directml':
+        return '普通显卡加速 (DirectML)';
+      case 'local_cpu':
+        return '仅用 CPU 运行';
+      case 'cloud_full':
+        return '云端分离与对轴';
+      case 'lite_single':
+        return '极简模式';
       default:
         return id;
     }
@@ -512,11 +895,24 @@ class _SettingsPageState extends State<SettingsPage> {
   static String _analysisProfileLabel(String id) {
     switch (id) {
       case 'cloud_llm':
-        return 'cloud_llm — 云端大模型深度翻译、语法与词典';
+        return '在线大模型翻译（推荐，准确度高）';
       case 'local_llm':
-        return 'local_llm — 本地大模型（Ollama / GGUF，免 API Key）';
+        return '本地大模型翻译（Ollama / GGUF，无需密钥）';
       case 'local_nlp':
-        return 'local_nlp — 纯本地日语分词 + 离线词典（零模型/免 API）';
+        return '离线词典注音（纯本地，无需联网和密钥）';
+      default:
+        return id;
+    }
+  }
+
+  static String _analysisProfileShortLabel(String id) {
+    switch (id) {
+      case 'cloud_llm':
+        return '在线大模型翻译';
+      case 'local_llm':
+        return '本地大模型翻译';
+      case 'local_nlp':
+        return '离线词典注音';
       default:
         return id;
     }
@@ -525,11 +921,24 @@ class _SettingsPageState extends State<SettingsPage> {
   static String _ttsProviderLabel(String id) {
     switch (id) {
       case 'auto':
-        return 'auto — 联网优先 edge-tts，离线自动切 sherpa-onnx';
+        return '自动选择（联网优先真人音色，离线自动切换本地）';
       case 'edge_tts':
-        return 'edge_tts — 微软在线真人日语发音';
+        return '微软在线日语发音（需联网）';
       case 'local_onnx':
-        return 'local_onnx — sherpa-onnx 纯离线本地发音';
+        return '本地离线发音（无需联网）';
+      default:
+        return id;
+    }
+  }
+
+  static String _ttsProviderShortLabel(String id) {
+    switch (id) {
+      case 'auto':
+        return '自动选择发音';
+      case 'edge_tts':
+        return '微软在线日语发音';
+      case 'local_onnx':
+        return '本地离线发音';
       default:
         return id;
     }
@@ -573,7 +982,7 @@ class _SettingsPageState extends State<SettingsPage> {
                     ),
                     const SizedBox(height: 14),
                     Text(
-                      '桌面端专属功能',
+                      '电脑端专属功能',
                       style: TextStyle(
                         fontSize: 18,
                         fontWeight: FontWeight.w700,
@@ -582,7 +991,7 @@ class _SettingsPageState extends State<SettingsPage> {
                     ),
                     const SizedBox(height: 8),
                     Text(
-                      '移动端仅提供纯离线练唱播放，桌面端引擎设置与体检中心仅在 Windows 桌面端可用。',
+                      '手机端仅提供离线练唱播放，制歌设置仅在 Windows 电脑端可用。',
                       textAlign: TextAlign.center,
                       style: TextStyle(
                         fontSize: 13.5,
@@ -615,7 +1024,7 @@ class _SettingsPageState extends State<SettingsPage> {
           child: Container(height: 1, color: palette.borderSubtle),
         ),
         title: Text(
-          '引擎设置与体检中心',
+          '设置',
           style: TextStyle(
             fontWeight: FontWeight.w700,
             color: palette.textPrimary,
@@ -623,8 +1032,9 @@ class _SettingsPageState extends State<SettingsPage> {
         ),
         actions: [
           IconButton(
-            tooltip: '重新检测环境与磁盘占用',
-            onPressed: _loading ? null : _loadAll,
+            tooltip: '重新检测',
+            onPressed:
+                _loading ? null : () => _loadAll(clearDiagnostics: true),
             icon: const Icon(Icons.refresh_rounded),
           ),
           const SizedBox(width: 4),
@@ -732,7 +1142,10 @@ class _SettingsPageState extends State<SettingsPage> {
   Widget _buildEnvironmentCard(UtaePalette palette) {
     final env = _envStatus;
     final envReady = env != null && env.isReady;
+    final hasDataDir = widget.storage.hasConfiguredDataDir;
     final dataDir = widget.storage.dataDir;
+    final recommendedDir =
+        hasDataDir ? null : widget.storage.suggestDefaultDataDir();
     final setupEnvPath = _resolveSetupEnvScriptPath();
 
     return Card(
@@ -743,118 +1156,243 @@ class _SettingsPageState extends State<SettingsPage> {
           children: [
             _buildSectionHeader(
               icon: Icons.terminal_rounded,
-              title: '1. 目录与引擎环境',
+              title: '数据目录与制歌环境',
               palette: palette,
               trailing: _buildStatusPill(
-                label: (env != null && env.isReady)
-                    ? '引擎就绪 · ${env.sourceLabel}'
-                    : '引擎未就绪',
-                bg: envReady
-                    ? palette.successBg
-                    : palette.warningBg,
-                fg: envReady
-                    ? palette.successFg
-                    : palette.warningFg,
+                label: envReady ? '已就绪' : '尚未安装',
+                bg: envReady ? palette.successBg : palette.warningBg,
+                fg: envReady ? palette.successFg : palette.warningFg,
               ),
             ),
             const SizedBox(height: 16),
-            Row(
-              children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        'Utae_Data 外部数据目录',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: palette.textSecondary,
-                        ),
-                      ),
-                      const SizedBox(height: 4),
-                      SelectableText(
-                        dataDir ?? '尚未配置（请先选择外部数据目录）',
-                        style: TextStyle(
-                          fontWeight: FontWeight.w500,
-                          color: palette.textPrimary,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(width: 12),
-                OutlinedButton.icon(
-                  onPressed: _busyEngineTask ? null : _pickDataDirectory,
-                  icon: const Icon(Icons.folder_open_rounded, size: 18),
-                  label: const Text('切换目录'),
-                ),
-              ],
+            Text(
+              '曲库与数据存放位置',
+              style: TextStyle(
+                fontSize: 12,
+                color: palette.textSecondary,
+              ),
             ),
-            const Divider(height: 28),
-            if (env != null && env.isReady) ...[
-              _buildInfoRow('Python 解释器', env.pythonExecutable ?? '-', palette),
-              const SizedBox(height: 6),
-              _buildInfoRow('Engine 目录', env.engineDir ?? '-', palette),
-              const SizedBox(height: 6),
-              _buildInfoRow('入口脚本', env.mainScriptPath ?? '-', palette),
-            ] else if (env != null && env.guidanceMessage.isNotEmpty) ...[
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: palette.warningBg,
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(
-                    color: palette.warningFg.withValues(alpha: 0.45),
+            const SizedBox(height: 6),
+            if (hasDataDir && dataDir != null) ...[
+              Row(
+                children: [
+                  Expanded(
+                    child: SelectableText(
+                      dataDir,
+                      style: TextStyle(
+                        fontWeight: FontWeight.w500,
+                        color: palette.textPrimary,
+                      ),
+                    ),
                   ),
-                ),
-                child: Text(
-                  env.guidanceMessage,
-                  style: TextStyle(
-                    height: 1.45,
-                    color: palette.warningFg,
+                  const SizedBox(width: 12),
+                  OutlinedButton.icon(
+                    onPressed: _busyEngineTask ? null : _pickDataDirectory,
+                    icon: const Icon(Icons.folder_open_rounded, size: 18),
+                    label: const Text('更改位置'),
                   ),
+                ],
+              ),
+            ] else ...[
+              Text(
+                '尚未选择曲库存放位置',
+                style: TextStyle(
+                  fontWeight: FontWeight.w500,
+                  color: palette.textPrimary,
                 ),
               ),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 10,
+                runSpacing: 8,
+                children: [
+                  if (recommendedDir != null) ...[
+                    FilledButton.icon(
+                      onPressed: _busyEngineTask
+                          ? null
+                          : () => _applyDataDirectory(recommendedDir),
+                      icon: const Icon(Icons.drive_folder_upload_rounded,
+                          size: 18),
+                      label: Text('使用推荐目录（$recommendedDir）'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: _busyEngineTask ? null : _pickDataDirectory,
+                      icon: const Icon(Icons.folder_open_rounded, size: 18),
+                      label: const Text('选择其他文件夹'),
+                    ),
+                  ] else ...[
+                    FilledButton.icon(
+                      onPressed: _busyEngineTask ? null : _pickDataDirectory,
+                      icon: const Icon(Icons.folder_open_rounded, size: 18),
+                      label: const Text('选择存放位置'),
+                    ),
+                  ],
+                ],
+              ),
             ],
-            const SizedBox(height: 14),
-            Wrap(
-              spacing: 10,
-              runSpacing: 8,
-              children: [
-                if (setupEnvPath != null && !envReady)
-                  FilledButton.icon(
-                    onPressed: _busyEngineTask
-                        ? null
-                        : () => _confirmAndRunSetupEnv(setupEnvPath),
-                    icon: const Icon(Icons.auto_fix_high_rounded, size: 18),
-                    label: const Text('一键初始化制歌引擎'),
+            const Divider(height: 28),
+            if (env != null && env.isReady) ...[
+              Container(
+                width: double.infinity,
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                decoration: BoxDecoration(
+                  color: palette.successBg,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color: palette.successFg.withValues(alpha: 0.35),
                   ),
-                OutlinedButton.icon(
-                  onPressed: _busyEngineTask ? null : _pickPythonExecutable,
-                  icon: const Icon(Icons.code_rounded, size: 18),
-                  label: const Text('手动指定 python.exe'),
                 ),
-                OutlinedButton.icon(
-                  onPressed: _busyEngineTask ? null : _pickEngineDirectory,
-                  icon: const Icon(Icons.folder_special_rounded, size: 18),
-                  label: const Text('手动指定 engine 目录'),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.check_circle_rounded,
+                      size: 20,
+                      color: palette.successFg,
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        '制歌环境运行正常，可以直接前往曲库制作歌曲',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w500,
+                          color: palette.successFg,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      env.sourceLabel,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: palette.successFg.withValues(alpha: 0.85),
+                      ),
+                    ),
+                  ],
                 ),
-                if (setupEnvPath != null && envReady)
-                  OutlinedButton.icon(
-                    onPressed: _busyEngineTask
-                        ? null
-                        : () => _confirmAndRunSetupEnv(setupEnvPath),
-                    icon: const Icon(Icons.auto_fix_high_rounded, size: 18),
-                    label: const Text('一键初始化制歌引擎'),
+              ),
+            ] else ...[
+              if (env != null && env.guidanceMessage.isNotEmpty) ...[
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: palette.warningBg,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: palette.warningFg.withValues(alpha: 0.45),
+                    ),
                   ),
-                if (_runner.hasManualOverride)
-                  TextButton.icon(
-                    onPressed: _busyEngineTask ? null : _resetAutoDetect,
-                    icon: const Icon(Icons.restore_rounded, size: 18),
-                    label: const Text('恢复自动探测'),
+                  child: Text(
+                    env.guidanceMessage,
+                    style: TextStyle(
+                      height: 1.45,
+                      color: palette.warningFg,
+                    ),
                   ),
+                ),
+                const SizedBox(height: 14),
               ],
+              Wrap(
+                spacing: 10,
+                runSpacing: 8,
+                children: [
+                  if (setupEnvPath != null)
+                    FilledButton.icon(
+                      key: const Key('settings_one_click_install_env_btn'),
+                      onPressed: _busyEngineTask
+                          ? null
+                          : () => _confirmAndRunSetupEnv(setupEnvPath),
+                      icon: const Icon(Icons.auto_fix_high_rounded, size: 18),
+                      label: const Text('一键安装制歌环境'),
+                    ),
+                  OutlinedButton.icon(
+                    onPressed: _loading
+                        ? null
+                        : () => _loadAll(clearDiagnostics: true),
+                    icon: const Icon(Icons.refresh_rounded, size: 18),
+                    label: const Text('重新检测'),
+                  ),
+                ],
+              ),
+            ],
+            const SizedBox(height: 8),
+            Theme(
+              data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+              child: ExpansionTile(
+                key: const Key('settings_advanced_env_tile'),
+                initiallyExpanded: false,
+                tilePadding: EdgeInsets.zero,
+                childrenPadding: const EdgeInsets.only(top: 6, bottom: 4),
+                title: Text(
+                  '高级选项（手动指定路径与修复）',
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
+                    color: palette.textSecondary,
+                  ),
+                ),
+                children: [
+                  _buildInfoRow(
+                    'Python 程序',
+                    env?.pythonExecutable ?? '未检测到',
+                    palette,
+                  ),
+                  const SizedBox(height: 6),
+                  _buildInfoRow(
+                    '引擎目录',
+                    env?.engineDir ?? '未检测到',
+                    palette,
+                  ),
+                  const SizedBox(height: 6),
+                  _buildInfoRow(
+                    '入口文件',
+                    env?.mainScriptPath ?? '未检测到',
+                    palette,
+                  ),
+                  const SizedBox(height: 14),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Wrap(
+                      spacing: 10,
+                      runSpacing: 8,
+                      children: [
+                        OutlinedButton.icon(
+                          onPressed:
+                              _busyEngineTask ? null : _pickPythonExecutable,
+                          icon: const Icon(Icons.code_rounded, size: 18),
+                          label: const Text('选择 Python 程序'),
+                        ),
+                        OutlinedButton.icon(
+                          onPressed:
+                              _busyEngineTask ? null : _pickEngineDirectory,
+                          icon: const Icon(Icons.folder_special_rounded,
+                              size: 18),
+                          label: const Text('选择引擎目录'),
+                        ),
+                        if (_runner.hasManualOverride)
+                          TextButton.icon(
+                            onPressed:
+                                _busyEngineTask ? null : _resetAutoDetect,
+                            icon: const Icon(Icons.restore_rounded, size: 18),
+                            label: const Text('恢复自动查找'),
+                          ),
+                        if (envReady && setupEnvPath != null)
+                          OutlinedButton.icon(
+                            onPressed: _busyEngineTask
+                                ? null
+                                : () => _confirmAndRunSetupEnv(
+                                      setupEnvPath,
+                                      isRepair: true,
+                                    ),
+                            icon: const Icon(Icons.build_rounded, size: 18),
+                            label: const Text('重新安装或修复环境'),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
             ),
           ],
         ),
@@ -884,6 +1422,8 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   Widget _buildConfigCard(UtaePalette palette) {
+    final setupOllamaPath = _resolveSetupOllamaScriptPath();
+
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(20),
@@ -892,12 +1432,12 @@ class _SettingsPageState extends State<SettingsPage> {
           children: [
             _buildSectionHeader(
               icon: Icons.tune_rounded,
-              title: '2. 引擎档位与大模型配置（config.json）',
+              title: '制歌方式与翻译服务',
               palette: palette,
             ),
             const SizedBox(height: 16),
             _buildDropdownField(
-              label: '音频分离与对齐档位（audio_profile）',
+              label: '伴奏分离与对轴方式',
               value: _config.audioProfile,
               items: kAudioProfiles
                   .map(
@@ -917,7 +1457,7 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
             const SizedBox(height: 14),
             _buildDropdownField(
-              label: '歌词解析与翻译档位（analysis_profile）',
+              label: '歌词翻译与注解方式',
               value: _config.analysisProfile,
               items: kAnalysisProfiles
                   .map(
@@ -939,7 +1479,7 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
             const SizedBox(height: 14),
             _buildDropdownField(
-              label: '单词/单句发音后端（tts.provider）',
+              label: '单词与例句朗读音色',
               value: _config.tts.provider,
               items: kTtsProviders
                   .map(
@@ -964,9 +1504,9 @@ class _SettingsPageState extends State<SettingsPage> {
             const SizedBox(height: 8),
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
-              title: const Text('启用国内 HuggingFace 镜像加速（use_cn_mirror）'),
+              title: const Text('使用国内下载加速'),
               subtitle: Text(
-                '下载 Whisper / 模型权重时使用 hf-mirror.com，兼容系统代理',
+                '下载语音识别与分离模型时自动走国内镜像，速度更快',
                 style: TextStyle(fontSize: 12, color: palette.textSecondary),
               ),
               value: _config.useCnMirror,
@@ -977,18 +1517,18 @@ class _SettingsPageState extends State<SettingsPage> {
             const Divider(height: 24),
             if (_config.analysisProfile == 'cloud_llm') ...[
               const Text(
-                '云端大模型配置（deepseek.* OpenAI 兼容协议）',
+                '在线翻译服务配置',
                 style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
               ),
               const SizedBox(height: 12),
               _buildDropdownField(
-                label: '大模型厂商预设（provider）',
+                label: '服务商',
                 value: _config.deepseek.provider,
                 items: kLlmProviderPresets
                     .map(
-                      (p) => DropdownMenuItem<String>(
-                        value: p.id,
-                        child: Text('${p.displayName} (${p.id})'),
+                      (preset) => DropdownMenuItem<String>(
+                        value: preset.id,
+                        child: Text(preset.displayName),
                       ),
                     )
                     .toList(),
@@ -1001,7 +1541,7 @@ class _SettingsPageState extends State<SettingsPage> {
               TextField(
                 controller: _baseUrlController,
                 decoration: const InputDecoration(
-                  labelText: 'Base URL（base_url）',
+                  labelText: '接口地址',
                   hintText: 'https://api.deepseek.com',
                   border: OutlineInputBorder(),
                 ),
@@ -1010,7 +1550,7 @@ class _SettingsPageState extends State<SettingsPage> {
               TextField(
                 controller: _modelController,
                 decoration: const InputDecoration(
-                  labelText: '模型名称（model）',
+                  labelText: '模型名称',
                   hintText: 'deepseek-chat',
                   border: OutlineInputBorder(),
                 ),
@@ -1020,11 +1560,11 @@ class _SettingsPageState extends State<SettingsPage> {
                 controller: _apiKeyController,
                 obscureText: _obscureApiKey,
                 decoration: InputDecoration(
-                  labelText: 'API Key（api_key）',
-                  hintText: '留空时可由系统环境变量 / 未跟踪 .env 提供',
+                  labelText: 'API 密钥',
+                  hintText: '粘贴你的 API 密钥（留空则读取系统环境变量）',
                   border: const OutlineInputBorder(),
                   suffixIcon: IconButton(
-                    tooltip: _obscureApiKey ? '显示明文' : '隐藏密钥',
+                    tooltip: _obscureApiKey ? '显示密钥' : '隐藏密钥',
                     onPressed: () {
                       setState(() => _obscureApiKey = !_obscureApiKey);
                     },
@@ -1038,21 +1578,21 @@ class _SettingsPageState extends State<SettingsPage> {
               ),
             ] else if (_config.analysisProfile == 'local_llm') ...[
               const Text(
-                '本地大模型配置（local_llm.*）',
+                '本地大模型配置',
                 style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
               ),
               const SizedBox(height: 12),
               _buildDropdownField(
-                label: '本地运行方式（local_llm.mode）',
+                label: '连接方式',
                 value: _config.localLlm.mode,
                 items: const [
                   DropdownMenuItem(
                     value: 'openai_server',
-                    child: Text('openai_server — 连接本机 Ollama / llama.cpp 服务（零编译首选）'),
+                    child: Text('连接本机服务（Ollama / llama.cpp，推荐）'),
                   ),
                   DropdownMenuItem(
                     value: 'gguf',
-                    child: Text('gguf — 内置 llama-cpp-python 加载本地 GGUF 模型'),
+                    child: Text('直接加载本地 GGUF 模型文件'),
                   ),
                 ],
                 onChanged: (v) {
@@ -1066,10 +1606,60 @@ class _SettingsPageState extends State<SettingsPage> {
               ),
               const SizedBox(height: 12),
               if (_config.localLlm.mode == 'openai_server') ...[
+                if (_isDesktop) ...[
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: palette.surfaceSubtle,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: palette.borderSubtle),
+                    ),
+                    child: Wrap(
+                      spacing: 10,
+                      runSpacing: 8,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        if (setupOllamaPath != null)
+                          FilledButton.tonalIcon(
+                            onPressed: _busyEngineTask
+                                ? null
+                                : () =>
+                                    _confirmAndRunSetupOllama(setupOllamaPath),
+                            icon: const Icon(Icons.download_rounded, size: 18),
+                            label: const Text('一键安装并配置 Ollama'),
+                          ),
+                        OutlinedButton.icon(
+                          onPressed:
+                              _detectingOllama ? null : _detectOllamaModels,
+                          icon: _detectingOllama
+                              ? const SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child:
+                                      CircularProgressIndicator(strokeWidth: 2),
+                                )
+                              : const Icon(Icons.radar_rounded, size: 18),
+                          label: Text(
+                            _detectingOllama ? '正在检测...' : '自动检测已装模型',
+                          ),
+                        ),
+                        TextButton.icon(
+                          key: const Key('settings_ollama_guide_btn'),
+                          onPressed: _showOllamaManualGuideDialog,
+                          icon: const Icon(Icons.menu_book_rounded, size: 18),
+                          label: const Text('查看手动安装教程'),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                ],
                 TextField(
                   controller: _localLlmUrlController,
                   decoration: const InputDecoration(
-                    labelText: '本地服务地址（local_llm.base_url）',
+                    labelText: '本机服务地址',
+                    hintText: 'http://127.0.0.1:11434/v1',
                     border: OutlineInputBorder(),
                   ),
                 ),
@@ -1077,7 +1667,8 @@ class _SettingsPageState extends State<SettingsPage> {
                 TextField(
                   controller: _localLlmModelController,
                   decoration: const InputDecoration(
-                    labelText: '本地模型名（local_llm.model）',
+                    labelText: '模型名称',
+                    hintText: 'qwen2.5:7b',
                     border: OutlineInputBorder(),
                   ),
                 ),
@@ -1085,7 +1676,8 @@ class _SettingsPageState extends State<SettingsPage> {
                 TextField(
                   controller: _localLlmGgufController,
                   decoration: const InputDecoration(
-                    labelText: 'GGUF 文件路径（local_llm.gguf_path，留空自动扫描 models/gguf/）',
+                    labelText: 'GGUF 模型文件路径',
+                    hintText: '留空时自动在模型目录中查找',
                     border: OutlineInputBorder(),
                   ),
                 ),
@@ -1100,7 +1692,7 @@ class _SettingsPageState extends State<SettingsPage> {
                   border: Border.all(color: palette.borderSubtle),
                 ),
                 child: Text(
-                  '当前为纯本地免 API 模式（local_nlp）：无需配置任何大模型 API Key，使用本地日语分词与内置离线词典。',
+                  '当前为离线词典模式：无需联网，也无需填写任何密钥，使用本机日语分词与内置词典自动标注假名和释义。',
                   style: TextStyle(color: palette.textSecondary),
                 ),
               ),
@@ -1117,7 +1709,7 @@ class _SettingsPageState extends State<SettingsPage> {
                         child: CircularProgressIndicator(strokeWidth: 2),
                       )
                     : const Icon(Icons.save_rounded, size: 18),
-                label: Text(_savingConfig ? '正在保存...' : '保存配置'),
+                label: Text(_savingConfig ? '正在保存...' : '保存设置'),
               ),
             ),
           ],
@@ -1141,7 +1733,7 @@ class _SettingsPageState extends State<SettingsPage> {
           children: [
             _buildSectionHeader(
               icon: Icons.health_and_safety_rounded,
-              title: '3. 一键体检',
+              title: '电脑环境检测',
               palette: palette,
             ),
             const SizedBox(height: 14),
@@ -1158,7 +1750,7 @@ class _SettingsPageState extends State<SettingsPage> {
                           child: CircularProgressIndicator(strokeWidth: 2),
                         )
                       : const Icon(Icons.memory_rounded, size: 18),
-                  label: Text(_runningProbe ? '正在体检...' : '硬件体检（--probe）'),
+                  label: Text(_runningProbe ? '正在检测...' : '检测电脑配置'),
                 ),
                 FilledButton.tonalIcon(
                   onPressed:
@@ -1170,11 +1762,7 @@ class _SettingsPageState extends State<SettingsPage> {
                           child: CircularProgressIndicator(strokeWidth: 2),
                         )
                       : const Icon(Icons.fact_check_rounded, size: 18),
-                  label: Text(
-                    _runningCheck
-                        ? '正在校验...'
-                        : '深度配置校验（--check-config --deep）',
-                  ),
+                  label: Text(_runningCheck ? '正在检查...' : '检查当前设置'),
                 ),
               ],
             ),
@@ -1215,9 +1803,9 @@ class _SettingsPageState extends State<SettingsPage> {
     final rec = report.recommendedPreset;
     final gpuDesc = hw.nvidiaGpu.detected
         ? '${hw.nvidiaGpu.name} (${hw.nvidiaGpu.vramMb} MB) · CUDA ${hw.nvidiaGpu.cudaAvailable ? '可用' : '未就绪'}'
-        : '未检测到 NVIDIA 独显';
+        : '未检测到 NVIDIA 独立显卡';
     final dmlDesc = hw.directml.ortDirectmlInstalled
-        ? 'DirectML 运行时已装 · ONNX 模型${hw.directml.separatorModelPresent ? '已就位' : '未放置'}'
+        ? 'DirectML 运行时已就绪 · 分离模型${hw.directml.separatorModelPresent ? '已就位' : '未下载'}'
         : '未安装 DirectML 运行时';
     final ollamaDesc = hw.localLlmService.running
         ? '运行中 (${hw.localLlmService.serviceType}) · ${hw.localLlmService.models.length} 个模型'
@@ -1237,7 +1825,7 @@ class _SettingsPageState extends State<SettingsPage> {
           Row(
             children: [
               Text(
-                '硬件体检结果',
+                '电脑配置检测结果',
                 style: TextStyle(
                   fontWeight: FontWeight.w700,
                   color: palette.textPrimary,
@@ -1255,17 +1843,17 @@ class _SettingsPageState extends State<SettingsPage> {
           ),
           const SizedBox(height: 10),
           _buildInfoRow(
-            'CPU / 内存',
-            '${hw.cpuCores} 核 · 物理内存 ${hw.ramTotalMb} MB（可用 ${hw.ramAvailableMb} MB）',
+            '处理器与内存',
+            '${hw.cpuCores} 核 · 内存 ${hw.ramTotalMb} MB（可用 ${hw.ramAvailableMb} MB）',
             palette,
           ),
           const SizedBox(height: 4),
-          _buildInfoRow('NVIDIA GPU', gpuDesc, palette),
+          _buildInfoRow('NVIDIA 显卡', gpuDesc, palette),
           const SizedBox(height: 4),
-          _buildInfoRow('DirectML', dmlDesc, palette),
+          _buildInfoRow('普通显卡加速', dmlDesc, palette),
           const SizedBox(height: 4),
           _buildInfoRow(
-            'FFmpeg',
+            '音频处理组件',
             hw.ffmpeg.available ? '可用 (${hw.ffmpeg.path})' : '未检测到',
             palette,
           ),
@@ -1280,7 +1868,7 @@ class _SettingsPageState extends State<SettingsPage> {
           if (rec != null) ...[
             const Divider(height: 20),
             Text(
-              '引擎推荐档位：audio_profile=${rec.audioProfile} · analysis_profile=${rec.analysisProfile} · tts=${rec.ttsProvider}（${rec.estimatedTimeDesc}）',
+              '推荐方案：${_audioProfileShortLabel(rec.audioProfile)} · ${_analysisProfileShortLabel(rec.analysisProfile)} · ${_ttsProviderShortLabel(rec.ttsProvider)}（${rec.estimatedTimeDesc}）',
               style: TextStyle(fontSize: 13, color: palette.textSecondary),
             ),
           ],
@@ -1307,7 +1895,7 @@ class _SettingsPageState extends State<SettingsPage> {
           Row(
             children: [
               Text(
-                '深度配置校验结果',
+                '当前设置检查结果',
                 style: TextStyle(
                   fontWeight: FontWeight.w700,
                   color: palette.textPrimary,
@@ -1317,7 +1905,7 @@ class _SettingsPageState extends State<SettingsPage> {
               _buildStatusPill(
                 label: report.ok
                     ? '全部通过'
-                    : '发现 ${report.errors.length} 项错误',
+                    : '发现 ${report.errors.length} 项问题',
                 bg: report.ok ? palette.successBg : palette.dangerBg,
                 fg: report.ok ? palette.successFg : palette.dangerFg,
               ),
@@ -1406,10 +1994,10 @@ class _SettingsPageState extends State<SettingsPage> {
           children: [
             _buildSectionHeader(
               icon: Icons.storage_rounded,
-              title: '4. 外置模型管理',
+              title: '模型缓存管理',
               palette: palette,
               trailing: IconButton(
-                tooltip: '刷新磁盘占用',
+                tooltip: '刷新占用空间',
                 onPressed: _busyEngineTask ? null : _refreshModelsSize,
                 icon: const Icon(Icons.refresh_rounded, size: 20),
               ),
@@ -1422,7 +2010,7 @@ class _SettingsPageState extends State<SettingsPage> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        'Utae_Data/models/ 当前磁盘占用',
+                        '已下载模型占用空间',
                         style: TextStyle(
                           fontSize: 12,
                           color: palette.textSecondary,
@@ -1456,7 +2044,7 @@ class _SettingsPageState extends State<SettingsPage> {
                         )
                       : const Icon(Icons.delete_sweep_rounded, size: 18),
                   label: Text(
-                    _cleaningModels ? '正在清理...' : '清理外置模型（--clean-models）',
+                    _cleaningModels ? '正在清理...' : '清理模型缓存',
                   ),
                 ),
               ],

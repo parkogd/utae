@@ -105,10 +105,10 @@ jobs:
           # 1. 复制 Flutter Release 运行时与 utae.exe
           Copy-Item -Path "app/build/windows/x64/runner/Release/*" -Destination $stage -Recurse -Force
 
-          # 2. 复制精简 engine/ 源码与 setup_env.bat（严格排除 .venv、缓存与密钥）
+          # 2. 复制精简 engine/ 源码与初始化脚本（严格排除 .venv、缓存与密钥）
           $engineDest = Join-Path $stage "engine"
           New-Item -ItemType Directory -Path $engineDest | Out-Null
-          $rootFiles = @("main.py", "pyproject.toml", "uv.lock", "setup_env.bat", "config.example.json", ".python-version")
+          $rootFiles = @("main.py", "pyproject.toml", "uv.lock", "setup_env.bat", "setup_ollama.bat", "config.example.json", ".python-version")
           foreach ($f in $rootFiles) {
             $src = Join-Path "engine" $f
             if (Test-Path $src) { Copy-Item -Path $src -Destination $engineDest -Force }

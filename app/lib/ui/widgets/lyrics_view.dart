@@ -349,14 +349,9 @@ class _LyricsViewState extends State<LyricsView> {
                           line.translationNatural,
                           textAlign: TextAlign.center,
                           style: TextStyle(
-                            fontFamily: 'NotoSansJP',
-                            fontFamilyFallback: kUtaeFontFallback,
                             fontSize: isActive ? 17 : 15.5,
                             fontWeight:
                                 isActive ? FontWeight.w600 : FontWeight.w500,
-                            fontVariations: [
-                              FontVariation('wght', isActive ? 600 : 500),
-                            ],
                             color: isActive
                                 ? palette.textPrimary.withValues(alpha: 0.92)
                                 : palette.textPrimary.withValues(alpha: 0.76),
@@ -396,8 +391,6 @@ class _LyricsViewState extends State<LyricsView> {
                                 maxLines: 2,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
-                                  fontFamily: 'NotoSansJP',
-                                  fontFamilyFallback: kUtaeFontFallback,
                                   fontSize: 12.5,
                                   color: palette.textSecondary,
                                   height: 1.35,

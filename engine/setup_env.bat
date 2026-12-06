@@ -3,8 +3,13 @@ chcp 65001 >nul
 setlocal enabledelayedexpansion
 
 echo ============================================================
-echo   Utae 电脑端制歌引擎环境初始化 (多后端按需安装)
+echo   Utae 电脑端制歌环境一键初始化
 echo ============================================================
+echo.
+echo   本窗口将自动为 Utae 配置独立的制歌运行环境（包含独立 Python
+echo   与音频处理组件，不会影响电脑上已安装的其他软件）。
+echo   首次安装需要下载组件，大约需要 3～10 分钟，请耐心等待。
+echo.
 
 set "ENGINE_DIR=%~dp0"
 if "%ENGINE_DIR:~-1%"=="\" set "ENGINE_DIR=%ENGINE_DIR:~0,-1%"
@@ -13,7 +18,7 @@ REM 强制 copy 模式，防止 Windows 上目录联接/Junction 触发 uv tramp
 set "UV_LINK_MODE=copy"
 
 REM 将 uv 常见安装路径临时追加到当前会话 PATH（避免刚装完未重启终端找不到）
-set "PATH=%USERPROFILE%\.local\bin;%USERPROFILE%\.cargo\bin;%PATH%"
+set "PATH=%USERPROFILE%\.local\bin;%USERPROFILE%\.cargo\bin;%LOCALAPPDATA%\Microsoft\WinGet\Links;%PATH%"
 
 REM 解析命令行参数
 set "AUDIO_EXTRA=cuda"
@@ -67,34 +72,75 @@ for %%A in (%*) do (
     if /I "%%~A"=="--no-pause" set "NO_PAUSE=1"
 )
 
-REM 自动查找或一键安装 uv
+REM ============================================================
+REM [步骤 1/3] 检查并自动安装环境管理工具 uv（双通道兜底）
+REM ============================================================
 where uv >nul 2>&1
+if not errorlevel 1 goto :uv_ready
+
+echo [步骤 1/3] 未检测到环境管理工具 uv，正在自动安装...
+echo            （安装完成后会自动准备独立 Python，不会改动系统环境）
+echo.
+echo [通道 1/2] 正在通过官方脚本安装 uv...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://astral.sh/uv/install.ps1 | iex"
+set "PATH=%USERPROFILE%\.local\bin;%USERPROFILE%\.cargo\bin;%LOCALAPPDATA%\Microsoft\WinGet\Links;%PATH%"
+
+where uv >nul 2>&1
+if not errorlevel 1 goto :uv_ready
+
+echo.
+echo [通道 1 失败] 正在尝试通过 Windows 应用包管理器（winget）安装 uv...
+where winget >nul 2>&1
 if errorlevel 1 (
-    echo [提示] 未检测到 uv，正在自动下载安装独立包管理器 uv（随后将自动拉取独立 Python 3.11，不污染系统 Python）...
-    powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://astral.sh/uv/install.ps1 | iex"
-    set "PATH=%USERPROFILE%\.local\bin;%USERPROFILE%\.cargo\bin;%PATH%"
-    where uv >nul 2>&1
-    if errorlevel 1 (
-        echo.
-        echo [错误] 自动安装 uv 失败，可能由于网络受限或当前处于离线环境。
-        echo        离线/手动安装指引：
-        echo        1. 请在联网设备访问 https://docs.astral.sh/uv/getting-started/installation/ 或 GitHub Releases 下载 uv.exe；
-        echo        2. 将 uv.exe 放入 %USERPROFILE%\.local\bin\ 目录，或加入系统 PATH；
-        echo        3. 重新运行本脚本（国内网络建议追加 --cn-mirror 参数）。
-        set "EXIT_CODE=1"
-        goto :finish
-    )
+    echo [提示] 当前系统未检测到 winget，无法使用通道 2。
+    goto :uv_install_failed
 )
 
-REM 未显式指定音频档位时，自动探测是否存在 NVIDIA GPU
+winget install --id astral-sh.uv -e --accept-source-agreements --accept-package-agreements
+set "PATH=%USERPROFILE%\.local\bin;%USERPROFILE%\.cargo\bin;%LOCALAPPDATA%\Microsoft\WinGet\Links;%PATH%"
+
+where uv >nul 2>&1
+if not errorlevel 1 goto :uv_ready
+
+REM 额外扫描 WinGet Packages 目录，防止某些系统未立即生成 Links 软链
+for /d %%D in ("%LOCALAPPDATA%\Microsoft\WinGet\Packages\astral-sh.uv*") do (
+    if exist "%%~D\uv.exe" set "PATH=%%~D;%PATH%"
+)
+
+where uv >nul 2>&1
+if not errorlevel 1 goto :uv_ready
+
+:uv_install_failed
+echo.
+echo ============================================================
+echo [安装中断] 未能自动安装环境管理工具 uv
+echo ============================================================
+echo   这通常是由于网络暂时无法连接下载源，或当前处于离线状态。
+echo   您可以按以下方式手动完成：
+echo   1. 检查网络连接或开启加速器后，重新运行本脚本；
+echo   2. 或用浏览器访问 https://docs.astral.sh/uv/getting-started/installation/
+echo      下载 Windows 版 uv.exe；
+echo   3. 将下载好的 uv.exe 放到以下文件夹中：
+echo      %USERPROFILE%\.local\bin\
+echo   4. 放好后重新打开本脚本即可继续自动安装。
+echo.
+set "EXIT_CODE=1"
+goto :finish
+
+:uv_ready
+echo [步骤 1/3] 环境管理工具 uv 已就绪：
+uv --version
+echo.
+
+REM 未显式指定音频档位时，自动探测是否存在 NVIDIA 显卡
 if "%EXPLICIT_AUDIO%"=="0" (
     nvidia-smi >nul 2>&1
     if errorlevel 1 (
         set "AUDIO_EXTRA=cpu"
-        echo [硬件] 未检测到 NVIDIA GPU，已自动切换为 CPU 通用档（如需 CUDA 请手动传入 --cuda）
+        echo [硬件检测] 未检测到 NVIDIA 独立显卡，将为您安装通用 CPU 版本（稳定兼容，速度稍慢）。
     ) else (
         set "AUDIO_EXTRA=cuda"
-        echo [硬件] 检测到 NVIDIA GPU，已自动选择 CUDA 加速档
+        echo [硬件检测] 检测到 NVIDIA 显卡，将为您安装 GPU 加速版本（制歌速度更快）。
     )
 )
 
@@ -106,66 +152,64 @@ if "%WITH_TTS%"=="1" set "UV_EXTRAS=!UV_EXTRAS! --extra local-tts"
 
 set "UV_INDEX_ARGS="
 if "%CN_MIRROR%"=="1" (
-    echo [镜像] 已启用国内 PyPI 与 HuggingFace 镜像加速（兼容系统代理）
+    echo [加速镜像] 已启用国内镜像源，下载组件将更稳定快速。
     set "UV_INDEX_ARGS=--default-index https://pypi.tuna.tsinghua.edu.cn/simple"
     if "%HF_ENDPOINT%"=="" set "HF_ENDPOINT=https://hf-mirror.com"
 )
 
 echo.
-echo [重要] 重跑行为提示：本脚本使用 `uv sync`（精确同步）。
-echo        重新运行时，只会保留本次命令行所选的扩展组；上次安装但本次未指定的可选组
-echo        （例如 --with-llm / --with-tts / 其他音频档位）会被自动卸载。
-echo        如需保留，请在每次运行时重复指定相同参数，例如：setup_env.bat cuda --with-llm --with-tts
-echo [重要] 程序运行（Flutter 客户端 / 命令行）请直接使用 engine\.venv\Scripts\python.exe engine\main.py，
-echo        或 `uv run --no-sync --frozen`，切勿使用不带 --no-sync 的 `uv run`/`uv sync` 以免改动已装环境。
+echo [说明] 本次安装将同步所选功能组件（扩展组:%UV_EXTRAS%）。
+echo        若日后重新运行本脚本，环境会按当次所选配置自动更新。
 echo.
-
-echo [1/3] 检测到 uv 版本：
-uv --version
-
-echo [2/3] 正在使用 uv 初始化 Python 3.11 隔离环境 (扩展组:%UV_EXTRAS%)...
+echo [步骤 2/3] 正在下载并配置制歌运行环境（首次约需 3～10 分钟，请勿关闭窗口）...
 uv sync --project "%ENGINE_DIR%" %UV_INDEX_ARGS% %UV_EXTRAS%
 if errorlevel 1 (
-    echo [错误] uv sync 失败，请检查网络连接、系统代理或尝试追加 --cn-mirror 参数。
+    echo.
+    echo [错误] 组件下载或环境配置失败。
+    echo        请检查网络连接，或尝试加上 --cn-mirror 参数重试。
     set "EXIT_CODE=1"
     goto :finish
 )
 
-echo [3/3] 正在自检已安装环境...
+echo.
+echo [步骤 3/3] 正在检查制歌环境是否正常工作...
 if /I "%AUDIO_EXTRA%"=="cuda" (
-    uv run --no-sync --project "%ENGINE_DIR%" python -c "import torch; ok = torch.cuda.is_available(); print('PyTorch:', torch.__version__, '| CUDA可用:', ok, '| GPU:', torch.cuda.get_device_name(0) if ok else 'N/A')"
+    uv run --no-sync --project "%ENGINE_DIR%" python -c "import torch; ok = torch.cuda.is_available(); print('PyTorch:', torch.__version__, '| GPU 加速可用:', ok, '| 显卡:', torch.cuda.get_device_name(0) if ok else '未检测到')"
 ) else (
-    uv run --no-sync --project "%ENGINE_DIR%" python -c "import sys, scipy, numpy; print('Python:', sys.version.split()[0], '| 基础音频依赖就绪')"
+    uv run --no-sync --project "%ENGINE_DIR%" python -c "import sys, scipy, numpy; print('Python:', sys.version.split()[0], '| 基础音频组件就绪')"
 )
 if errorlevel 1 (
-    echo [警告] 环境自检出现异常，请运行 main.py --probe 或 --check-config 查看详细诊断。
+    echo [警告] 环境自检未通过，您可以回到软件查看诊断信息或重新运行本脚本。
     set "EXIT_CODE=1"
     goto :finish
 )
 
 if /I "%AUDIO_EXTRA%"=="directml" (
-    echo [DirectML] 正在检查 onnxruntime 是否提供 DmlExecutionProvider...
+    echo [DirectML] 正在检查显卡 DirectML 加速支持...
     uv run --no-sync --project "%ENGINE_DIR%" python -c "import sys, onnxruntime as ort; p = ort.get_available_providers(); print('onnxruntime', ort.__version__, p); sys.exit(0 if 'DmlExecutionProvider' in p else 3)"
     if errorlevel 1 (
-        echo [错误] 未检测到 DmlExecutionProvider。可能是 CPU 版 onnxruntime 覆盖了 onnxruntime-directml。
-        echo        请执行：uv pip uninstall --python "%ENGINE_DIR%\.venv\Scripts\python.exe" onnxruntime
-        echo        然后：  uv pip install --python "%ENGINE_DIR%\.venv\Scripts\python.exe" --reinstall onnxruntime-directml
-        echo        或改用 local_cpu 档位（setup_env.bat cpu，100%% 稳定兜底）。
+        echo [错误] 未检测到 DirectML 加速模块，可能是普通 CPU 版本覆盖了 DirectML 版本。
+        echo        请尝试依次执行以下命令修复，或改用通用 CPU 档位（setup_env.bat cpu）：
+        echo        uv pip uninstall --python "%ENGINE_DIR%\.venv\Scripts\python.exe" onnxruntime
+        echo        uv pip install --python "%ENGINE_DIR%\.venv\Scripts\python.exe" --reinstall onnxruntime-directml
         set "EXIT_CODE=1"
         goto :finish
     )
-    echo [DirectML] 提示：local_directml 需自备「单波形输入 [1,2,samples] -^> 波形输出」的 Demucs ONNX 模型，
-    echo            放入 {data_dir}\models\onnx\ ；不满足时请使用 local_cpu。
+    echo [DirectML] 提示：DirectML 模式需要将兼容的 Demucs ONNX 模型放入数据目录的 models\onnx\ 文件夹；
+    echo            如无该模型，建议改用通用 CPU 模式。
 )
 
 if "%WITH_LLM%"=="1" (
-    echo [local-llm] 正在检查 llama-cpp-python GPU offload 支持...
-    uv run --no-sync --project "%ENGINE_DIR%" python -c "import llama_cpp; print('llama-cpp-python', llama_cpp.__version__, '| GPU offload:', llama_cpp.llama_supports_gpu_offload())"
-    echo [local-llm] 提示：零编译首选方案是 Ollama，设置 local_llm.mode=openai_server 即可，无需本扩展组。
+    echo [本地大模型] 正在检查 llama-cpp-python 显卡加速支持...
+    uv run --no-sync --project "%ENGINE_DIR%" python -c "import llama_cpp; print('llama-cpp-python', llama_cpp.__version__, '| GPU 加速支持:', llama_cpp.llama_supports_gpu_offload())"
+    echo [本地大模型] 提示：更推荐使用 Ollama（无需编译、即装即用），可运行 setup_ollama.bat 一键配置。
 )
 
 echo.
-echo [完成] Utae 制歌引擎隔离环境已就绪！
+echo ============================================================
+echo   [安装完成] Utae 制歌环境已全部准备就绪！
+echo   您现在可以关闭本窗口，回到 Utae 软件中点击「刷新状态」开始制歌。
+echo ============================================================
 set "EXIT_CODE=0"
 
 :finish

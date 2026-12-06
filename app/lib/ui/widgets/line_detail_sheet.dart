@@ -211,6 +211,8 @@ class _LineDetailSheetState extends State<LineDetailSheet> {
                     Text(
                       line.original,
                       style: TextStyle(
+                        fontFamily: 'NotoSansJP',
+                        fontFamilyFallback: kUtaeFontFallback,
                         fontSize: 18,
                         fontWeight: FontWeight.w600,
                         height: 1.45,

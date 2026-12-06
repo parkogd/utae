@@ -101,6 +101,28 @@ class StorageService {
   bool get hasConfiguredDataDir =>
       _dataDir != null && _dataDir!.trim().isNotEmpty;
 
+  /// 推荐非 C 盘的默认外部数据目录（不改变 [initDataDir] 行为，严禁写死 C 盘）。
+  String? suggestDefaultDataDir({String? executablePathOverride}) {
+    if (!Platform.isWindows) return null;
+
+    final exePath =
+        (executablePathOverride ?? Platform.resolvedExecutable).trim();
+    final driveMatch = RegExp(r'^([a-zA-Z]):').firstMatch(exePath);
+    final driveLetter = driveMatch?.group(1)?.toUpperCase();
+    if (driveLetter != null &&
+        driveLetter != 'C' &&
+        Directory('$driveLetter:\\').existsSync()) {
+      return '$driveLetter:\\Utae_Data';
+    }
+
+    for (final letter in const ['D', 'E', 'F', 'G']) {
+      if (Directory('$letter:\\').existsSync()) {
+        return '$letter:\\Utae_Data';
+      }
+    }
+    return null;
+  }
+
   /// 初始化数据目录：
   /// - 若已通过构造函数指定（如单测），直接返回；
   /// - Windows：读取上次保存的外部目录（若不存在或未配置，返回 null 交由 UI 引导用户选择）；

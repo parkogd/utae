@@ -520,6 +520,8 @@ class _StudyBookPageState extends State<StudyBookPage> {
                     Text(
                       item.line.original,
                       style: TextStyle(
+                        fontFamily: 'NotoSansJP',
+                        fontFamilyFallback: kUtaeFontFallback,
                         fontSize: 17,
                         fontWeight: FontWeight.w600,
                         height: 1.45,
@@ -649,6 +651,8 @@ class _StudyBookPageState extends State<StudyBookPage> {
                         Text(
                           entry.surface,
                           style: TextStyle(
+                            fontFamily: 'NotoSansJP',
+                            fontFamilyFallback: kUtaeFontFallback,
                             fontSize: 21,
                             fontWeight: FontWeight.w700,
                             color: palette.textPrimary,
@@ -658,6 +662,8 @@ class _StudyBookPageState extends State<StudyBookPage> {
                           Text(
                             entry.reading,
                             style: TextStyle(
+                              fontFamily: 'NotoSansJP',
+                              fontFamilyFallback: kUtaeFontFallback,
                               fontSize: 14,
                               fontWeight: FontWeight.w500,
                               color: palette.rubyText,
@@ -739,6 +745,8 @@ class _StudyBookPageState extends State<StudyBookPage> {
                               Text(
                                 entry.lineOriginal,
                                 style: TextStyle(
+                                  fontFamily: 'NotoSansJP',
+                                  fontFamilyFallback: kUtaeFontFallback,
                                   fontSize: 13,
                                   height: 1.4,
                                   color: palette.textSecondary,

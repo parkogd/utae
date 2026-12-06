@@ -62,13 +62,13 @@ class EngineEnvironmentStatus {
       case EngineEnvironmentSource.manual:
         return '手动指定';
       case EngineEnvironmentSource.bundled:
-        return '程序内置目录';
+        return '内置环境';
       case EngineEnvironmentSource.devParent:
-        return '开发工作区自动探测';
+        return '自动识别';
       case EngineEnvironmentSource.systemPath:
-        return usesUv ? '系统 PATH (uv)' : '系统 PATH (python)';
+        return usesUv ? '系统环境 (uv)' : '系统环境';
       case EngineEnvironmentSource.missing:
-        return '未就绪';
+        return '尚未安装';
     }
   }
 }

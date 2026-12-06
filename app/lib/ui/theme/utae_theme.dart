@@ -1,7 +1,20 @@
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-/// 全局统一中日文字体回退链。
+/// 标准简体中文 UI 字体家族与回退链（避免日文字体混排导致汉字字形拼凑畸形）。
+const String kUtaeUiFontFamily = 'Microsoft YaHei UI';
+
+const List<String> kUtaeUiFontFallback = <String>[
+  'Microsoft YaHei UI',
+  'Microsoft YaHei',
+  'PingFang SC',
+  'Noto Sans SC',
+  'Noto Sans CJK SC',
+  'NotoSansJP',
+  'sans-serif',
+];
+
+/// 日语正文与假名专用字体回退链（对外保持 `kUtaeFontFallback` 兼容导出）。
 const List<String> kUtaeFontFallback = <String>[
   'NotoSansJP',
   'Yu Gothic UI',
@@ -240,8 +253,8 @@ class UtaeTheme {
       useMaterial3: true,
       brightness: brightness,
       colorScheme: colorScheme,
-      fontFamily: 'NotoSansJP',
-      fontFamilyFallback: kUtaeFontFallback,
+      fontFamily: kUtaeUiFontFamily,
+      fontFamilyFallback: kUtaeUiFontFallback,
       scaffoldBackgroundColor: palette.canvasBg,
       extensions: <ThemeExtension<dynamic>>[palette],
       appBarTheme: AppBarTheme(
@@ -284,15 +297,15 @@ class UtaeTheme {
         labelStyle: TextStyle(
           fontSize: 12,
           color: palette.textPrimary,
-          fontFamily: 'NotoSansJP',
-          fontFamilyFallback: kUtaeFontFallback,
+          fontFamily: kUtaeUiFontFamily,
+          fontFamilyFallback: kUtaeUiFontFallback,
         ),
         secondaryLabelStyle: TextStyle(
           fontSize: 12,
           color: palette.accent,
           fontWeight: FontWeight.w600,
-          fontFamily: 'NotoSansJP',
-          fontFamilyFallback: kUtaeFontFallback,
+          fontFamily: kUtaeUiFontFamily,
+          fontFamilyFallback: kUtaeUiFontFallback,
         ),
         checkmarkColor: palette.accent,
       ),
@@ -321,8 +334,8 @@ class UtaeTheme {
         textStyle: TextStyle(
           fontSize: 13,
           color: palette.textPrimary,
-          fontFamily: 'NotoSansJP',
-          fontFamilyFallback: kUtaeFontFallback,
+          fontFamily: kUtaeUiFontFamily,
+          fontFamilyFallback: kUtaeUiFontFallback,
         ),
       ),
       snackBarTheme: SnackBarThemeData(
@@ -332,8 +345,8 @@ class UtaeTheme {
         contentTextStyle: const TextStyle(
           color: Color(0xFFF8FAFC),
           fontSize: 13,
-          fontFamily: 'NotoSansJP',
-          fontFamilyFallback: kUtaeFontFallback,
+          fontFamily: kUtaeUiFontFamily,
+          fontFamilyFallback: kUtaeUiFontFallback,
         ),
         actionTextColor: const Color(0xFF5EEAD4),
         shape: RoundedRectangleBorder(

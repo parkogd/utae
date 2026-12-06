@@ -559,7 +559,7 @@ class _LibraryPageState extends State<LibraryPage> {
           if (isDesktop)
             IconButton(
               visualDensity: VisualDensity.compact,
-              tooltip: '引擎设置与体检中心',
+              tooltip: '设置',
               onPressed: _openSettings,
               icon: const Icon(Icons.settings_rounded),
             ),

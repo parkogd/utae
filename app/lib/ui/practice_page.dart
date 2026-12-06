@@ -24,11 +24,15 @@ class PracticePage extends StatefulWidget {
   final LoadedSongBundle initialBundle;
   final int? initialLineIndex;
 
+  /// 可选注入音频引擎（默认自动创建并由页面管理生命周期；便于 Widget 测试注入 Mock 引擎）。
+  final AudioEngine? audioEngine;
+
   const PracticePage({
     super.key,
     required this.storage,
     required this.initialBundle,
     this.initialLineIndex,
+    this.audioEngine,
   });
 
   @override
@@ -42,6 +46,7 @@ class _PracticePageState extends State<PracticePage> {
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
 
   late final AudioEngine _engine;
+  late final bool _ownsEngine;
   late UserNotes _notes;
   late List<EffectiveLineTiming> _timings;
   VocabBook _vocabBook = VocabBook.empty();
@@ -82,7 +87,9 @@ class _PracticePageState extends State<PracticePage> {
         initialIdx < _song.lines.length) {
       _selectedLineIndex = initialIdx;
     }
-    _engine = AudioEngine();
+    final injectedEngine = widget.audioEngine;
+    _ownsEngine = injectedEngine == null;
+    _engine = injectedEngine ?? AudioEngine();
     _loopCycleSub = _engine.loopCycleStream.listen((_) {
       if (!mounted) return;
       final nextSpeed = _progressiveTrainer.onLoopCompleted();
@@ -1026,7 +1033,9 @@ class _PracticePageState extends State<PracticePage> {
     _loopCycleSub?.cancel();
     _tapSyncFocusNode.dispose();
     unawaited(widget.storage.saveUserNotes(_notes));
-    _engine.dispose();
+    if (_ownsEngine) {
+      _engine.dispose();
+    }
     super.dispose();
   }
 
@@ -1467,7 +1476,7 @@ class _PracticePageState extends State<PracticePage> {
   /// 区域 3：底部悬浮圆角播放坞（骑边主播放键 + 可折叠 + 人声/伴奏分开竖直编排）。
   Widget _buildFloatingDock(UtaePalette palette) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 26, 12, 14),
+      padding: const EdgeInsets.fromLTRB(12, 2, 12, 14),
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 780),
         child: ListenableBuilder(
@@ -1483,56 +1492,60 @@ class _PracticePageState extends State<PracticePage> {
             return Stack(
               clipBehavior: Clip.none,
               children: [
-                Container(
-                  width: double.infinity,
-                  padding: EdgeInsets.fromLTRB(
-                    16,
-                    _isDockCollapsed ? 22 : 26,
-                    16,
-                    _isDockCollapsed ? 10 : 14,
-                  ),
-                  decoration: BoxDecoration(
-                    color: palette.surfaceCard,
-                    borderRadius: BorderRadius.circular(20),
-                    border: Border.all(color: palette.borderSubtle),
-                    boxShadow: [
-                      BoxShadow(
-                        color: palette.shadowColor,
-                        blurRadius: 22,
-                        offset: const Offset(0, 8),
-                      ),
-                    ],
-                  ),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      // 第 1 行：进度条
-                      _buildDockProgressRow(
-                        palette: palette,
-                        st: st,
-                        curMs: curMs,
-                        maxMs: maxMs,
-                      ),
-                      if (!_isDockCollapsed) ...[
-                        const SizedBox(height: 6),
-                        // 第 2 行：保调变速 + 分开竖直编排人声/伴奏 + 预设胶囊
-                        _buildDockMixerRow(palette: palette, st: st),
-                        const SizedBox(height: 10),
-                        Divider(height: 1, color: palette.borderSubtle),
-                        const SizedBox(height: 10),
-                        // 第 3 行：歌词对轴 + A-B 片段循环 + 四层歌词 + 更多调节
-                        _buildDockActionRow(palette: palette, st: st),
+                Padding(
+                  padding: const EdgeInsets.only(top: 24),
+                  child: Container(
+                    width: double.infinity,
+                    padding: EdgeInsets.fromLTRB(
+                      16,
+                      _isDockCollapsed ? 22 : 26,
+                      16,
+                      _isDockCollapsed ? 10 : 14,
+                    ),
+                    decoration: BoxDecoration(
+                      color: palette.surfaceCard,
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(color: palette.borderSubtle),
+                      boxShadow: [
+                        BoxShadow(
+                          color: palette.shadowColor,
+                          blurRadius: 22,
+                          offset: const Offset(0, 8),
+                        ),
                       ],
-                    ],
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        // 第 1 行：进度条
+                        _buildDockProgressRow(
+                          palette: palette,
+                          st: st,
+                          curMs: curMs,
+                          maxMs: maxMs,
+                        ),
+                        if (!_isDockCollapsed) ...[
+                          const SizedBox(height: 6),
+                          // 第 2 行：保调变速 + 分开竖直编排人声/伴奏 + 预设胶囊
+                          _buildDockMixerRow(palette: palette, st: st),
+                          const SizedBox(height: 10),
+                          Divider(height: 1, color: palette.borderSubtle),
+                          const SizedBox(height: 10),
+                          // 第 3 行：歌词对轴 + A-B 片段循环 + 四层歌词 + 更多调节
+                          _buildDockActionRow(palette: palette, st: st),
+                        ],
+                      ],
+                    ),
                   ),
                 ),
-                // 顶部正中骑边主播放/暂停键（直径 48px）
+                // 顶部正中骑边主播放/暂停键（直径 48px，完整落在父 Stack 盒内避免上半圆点击穿透）
                 Positioned(
-                  top: -24,
+                  top: 0,
                   left: 0,
                   right: 0,
                   child: Center(
                     child: Container(
+                      key: const Key('practice_play_pause_button'),
                       width: 48,
                       height: 48,
                       decoration: BoxDecoration(
@@ -1566,9 +1579,9 @@ class _PracticePageState extends State<PracticePage> {
                     ),
                   ),
                 ),
-                // 右上角折叠/展开双箭头
+                // 右上角折叠/展开双箭头（保持相对白色卡片顶部 4px）
                 Positioned(
-                  top: 4,
+                  top: 28,
                   right: 6,
                   child: IconButton(
                     tooltip: _isDockCollapsed ? '展开播放控制坞' : '折叠播放控制坞',
