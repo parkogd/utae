@@ -187,6 +187,72 @@ jobs:
             Get-ChildItem -Path $engineDest -Recurse -File -Include "*.pyc","*.pyo" | Remove-Item -Force
           }
 
+          # 2.2 随包内置 Windows 静态编译版 FFmpeg（解决纯裸机首次制歌时 static-ffmpeg 偷连 GitHub 卡死在 2%）
+          $ffmpegBinDir = Join-Path $engineDest "bin"
+          New-Item -ItemType Directory -Force -Path $ffmpegBinDir | Out-Null
+          $ffmpegZip = Join-Path $env:RUNNER_TEMP "ffmpeg-win64.zip"
+          $ffmpegExtractDir = Join-Path $env:RUNNER_TEMP "ffmpeg-extract"
+          if (Test-Path $ffmpegZip) { Remove-Item -Path $ffmpegZip -Force }
+          if (Test-Path $ffmpegExtractDir) { Remove-Item -Path $ffmpegExtractDir -Recurse -Force }
+
+          $ffmpegUrls = @(
+            "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
+          )
+          $ffmpegDownloaded = $false
+          for ($i = 0; $i -lt $ffmpegUrls.Count; $i++) {
+            $url = $ffmpegUrls[$i]
+            try {
+              Write-Host "Downloading Windows x64 FFmpeg from source $($i + 1): $url"
+              Invoke-WebRequest -Uri $url -OutFile $ffmpegZip
+              $ffmpegDownloaded = $true
+              break
+            } catch {
+              if ($i -lt ($ffmpegUrls.Count - 1)) {
+                Write-Host "Source $($i + 1) failed ($($_.Exception.Message)), falling back to source $($i + 2)..."
+              } else {
+                throw "Failed to download Windows x64 FFmpeg from all mirror sources. Last error: $($_.Exception.Message)"
+              }
+            }
+          }
+          if (-not $ffmpegDownloaded -or -not (Test-Path $ffmpegZip)) {
+            throw "Windows x64 FFmpeg archive was not downloaded: $ffmpegZip"
+          }
+
+          Expand-Archive -Path $ffmpegZip -DestinationPath $ffmpegExtractDir -Force
+          $ffmpegExeSrc = Get-ChildItem -Path $ffmpegExtractDir -Recurse -File -Filter "ffmpeg.exe" | Select-Object -First 1
+          $ffprobeExeSrc = Get-ChildItem -Path $ffmpegExtractDir -Recurse -File -Filter "ffprobe.exe" | Select-Object -First 1
+          if (-not $ffmpegExeSrc -or -not $ffprobeExeSrc) {
+            throw "Could not locate ffmpeg.exe or ffprobe.exe inside extracted FFmpeg archive."
+          }
+          Copy-Item -Path $ffmpegExeSrc.FullName -Destination (Join-Path $ffmpegBinDir "ffmpeg.exe") -Force
+          Copy-Item -Path $ffprobeExeSrc.FullName -Destination (Join-Path $ffmpegBinDir "ffprobe.exe") -Force
+
+          $siblingDirs = @($ffmpegExeSrc.DirectoryName, $ffprobeExeSrc.DirectoryName) | Sort-Object -Unique
+          foreach ($dir in $siblingDirs) {
+            Get-ChildItem -Path $dir -File -Filter "*.dll" -ErrorAction SilentlyContinue | ForEach-Object {
+              Copy-Item -Path $_.FullName -Destination $ffmpegBinDir -Force
+            }
+          }
+
+          $bundledFfmpeg = Join-Path $ffmpegBinDir "ffmpeg.exe"
+          $bundledFfprobe = Join-Path $ffmpegBinDir "ffprobe.exe"
+          if (-not (Test-Path $bundledFfmpeg) -or -not (Test-Path $bundledFfprobe)) {
+            throw "Missing bundled ffmpeg.exe or ffprobe.exe in $ffmpegBinDir"
+          }
+          $ffmpegVersionOutput = & $bundledFfmpeg -version
+          if ($LASTEXITCODE -ne 0) {
+            throw "Bundled ffmpeg.exe -version check failed with exit code $LASTEXITCODE."
+          }
+          Write-Host "Bundled FFmpeg version: $($ffmpegVersionOutput | Select-Object -First 1)"
+          foreach ($binName in @("ffmpeg.exe", "ffprobe.exe")) {
+            $binFile = Get-Item -Path (Join-Path $ffmpegBinDir $binName)
+            Write-Host ("  - engine/bin/{0} ({1:N0} bytes)" -f $binFile.Name, $binFile.Length)
+          }
+
+          if (Test-Path $ffmpegZip) { Remove-Item -Path $ffmpegZip -Force }
+          if (Test-Path $ffmpegExtractDir) { Remove-Item -Path $ffmpegExtractDir -Recurse -Force }
+
           # 2.5 复制 Windows 防火墙一键放行脚本到根目录
           if (Test-Path "installer/allow_firewall.bat") {
             Copy-Item -Path "installer/allow_firewall.bat" -Destination (Join-Path $stage "allow_firewall.bat") -Force

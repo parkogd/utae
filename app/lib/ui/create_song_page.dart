@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 
 import '../models/engine_models.dart';
@@ -130,11 +131,18 @@ class _CreateSongPageState extends State<CreateSongPage> {
 
   void _showSnack(String msg, {bool isError = false}) {
     final palette = UtaePalette.of(context);
-    ScaffoldMessenger.of(context).showSnackBar(
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(
       SnackBar(
-        content: Text(
-          msg,
-          style: isError ? TextStyle(color: palette.dangerFg) : null,
+        content: ConstrainedBox(
+          constraints: const BoxConstraints(maxHeight: 140),
+          child: SingleChildScrollView(
+            child: SelectableText(
+              msg,
+              style: isError ? TextStyle(color: palette.dangerFg) : null,
+            ),
+          ),
         ),
         backgroundColor: isError ? palette.dangerBg : null,
       ),
@@ -1496,13 +1504,79 @@ class _CreateSongPageState extends State<CreateSongPage> {
                     color: palette.dangerFg.withValues(alpha: 0.45),
                   ),
                 ),
-                child: SelectableText(
-                  err,
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    color: palette.dangerFg,
-                    height: 1.45,
-                  ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(
+                          Icons.error_outline_rounded,
+                          size: 16,
+                          color: palette.dangerFg,
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            '错误信息',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w700,
+                              color: palette.dangerFg,
+                            ),
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: '复制报错',
+                          visualDensity: VisualDensity.compact,
+                          padding: EdgeInsets.zero,
+                          constraints: const BoxConstraints(
+                            minWidth: 28,
+                            minHeight: 28,
+                          ),
+                          onPressed: () async {
+                            await Clipboard.setData(ClipboardData(text: err));
+                            if (!mounted) return;
+                            _showSnack('已复制报错信息');
+                          },
+                          icon: Icon(
+                            Icons.copy_rounded,
+                            size: 16,
+                            color: palette.dangerFg,
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                        IconButton(
+                          tooltip: '关闭提示',
+                          visualDensity: VisualDensity.compact,
+                          padding: EdgeInsets.zero,
+                          constraints: const BoxConstraints(
+                            minWidth: 28,
+                            minHeight: 28,
+                          ),
+                          onPressed: () => setState(() => _taskError = null),
+                          icon: Icon(
+                            Icons.close_rounded,
+                            size: 16,
+                            color: palette.dangerFg,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxHeight: 160),
+                      child: SingleChildScrollView(
+                        child: SelectableText(
+                          err,
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            color: palette.dangerFg,
+                            height: 1.45,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ],

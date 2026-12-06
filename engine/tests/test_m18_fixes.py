@@ -830,3 +830,84 @@ async def test_strict_serial_unloads_gpu_backends_when_job_fails(tmp_path: Path)
     assert rc == 1
     # 异常分支即时卸载（早于批处理 finally 的统一卸载）：至少出现两次 sep 卸载
     assert unloaded.count("sep") >= 2 and unloaded.count("aln") >= 2
+
+
+# ---------------------------------------------------------------------------
+# 10. 随包内置 FFmpeg 优先与 yt-dlp 死代理自动直连重试
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_ffmpeg_prefers_bundled_engine_bin(monkeypatch, tmp_path: Path) -> None:
+    """engine/bin/ 存在随包 FFmpeg 时应优先返回，不触发 static_ffmpeg 兜底。"""
+    is_win = sys.platform == "win32" or bool(audio_utils.shutil.which("cmd"))
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(parents=True)
+    ff_file = bin_dir / ("ffmpeg.exe" if is_win else "ffmpeg")
+    fp_file = bin_dir / ("ffprobe.exe" if is_win else "ffprobe")
+    ff_file.write_bytes(b"fake-ffmpeg")
+    fp_file.write_bytes(b"fake-ffprobe")
+
+    fake_core_file = tmp_path / "core" / "audio_utils.py"
+    fake_core_file.parent.mkdir(parents=True)
+    fake_core_file.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(audio_utils, "__file__", str(fake_core_file))
+    monkeypatch.setattr(audio_utils, "_CACHED_FFMPEG", None)
+
+    def _fail_static_ffmpeg() -> None:
+        raise AssertionError("命中随包内置 FFmpeg 时不应触发 static_ffmpeg")
+
+    monkeypatch.setitem(sys.modules, "static_ffmpeg", SimpleNamespace(add_paths=_fail_static_ffmpeg))
+
+    try:
+        ff, fp = audio_utils.resolve_ffmpeg_binaries("")
+        assert Path(ff) == ff_file
+        assert Path(fp) == fp_file
+    finally:
+        audio_utils._CACHED_FFMPEG = None
+
+
+def test_inspect_media_retries_direct_on_proxy_error(monkeypatch) -> None:
+    """首次遇到不可用代理报错时，应自动以 proxy='' 绕过代理直连重试并成功返回。"""
+    from core.downloader import inspect_media_from_url
+    from core.models import BilibiliConfig
+
+    received_opts: list[dict] = []
+
+    class _FakeYoutubeDL:
+        def __init__(self, opts: dict) -> None:
+            self.opts = dict(opts)
+            received_opts.append(self.opts)
+
+        def __enter__(self) -> "_FakeYoutubeDL":
+            return self
+
+        def __exit__(self, exc_type, exc, tb) -> None:
+            return None
+
+        def extract_info(self, url: str, download: bool = False) -> dict:
+            assert download is False
+            if len(received_opts) == 1:
+                raise RuntimeError("Unable to connect to proxy: 127.0.0.1:7890 [WinError 10061]")
+            assert self.opts.get("proxy") == ""
+            return {
+                "title": "夜に駆ける",
+                "uploader": "YOASOBI",
+                "duration": 261.5,
+                "thumbnail": "https://example.com/thumb.jpg",
+            }
+
+    monkeypatch.setitem(sys.modules, "yt_dlp", SimpleNamespace(YoutubeDL=_FakeYoutubeDL))
+
+    info = inspect_media_from_url("https://www.bilibili.com/video/BV1xx411c7mD", BilibiliConfig())
+    assert len(received_opts) == 2
+    assert received_opts[0].get("socket_timeout") == 20
+    assert received_opts[0].get("retries") == 3
+    assert received_opts[0].get("fragment_retries") == 3
+    assert "proxy" not in received_opts[0]
+    assert received_opts[1].get("proxy") == ""
+    assert info["title"] == "夜に駆ける"
+    assert info["artist"] == "YOASOBI"
+    assert info["duration_sec"] == 261.5
+    assert info["source_type"] == "url"
+    assert info["thumbnail_url"] == "https://example.com/thumb.jpg"

@@ -59,6 +59,38 @@ def _resolve_yt_dlp_cachedir() -> str | bool:
     return False
 
 
+def _is_proxy_connection_error(exc: Exception) -> bool:
+    """判断异常是否由不可用的系统代理连接失败导致。"""
+    msg = str(exc).lower()
+    if (
+        "unable to connect to proxy" in msg
+        or "proxyerror" in msg
+        or "cannot connect to proxy" in msg
+    ):
+        return True
+    return "proxy" in msg and "10061" in msg
+
+
+def _extract_info_with_proxy_fallback(
+    yt_dlp_mod: Any,
+    url: str,
+    opts: dict[str, Any],
+    *,
+    download: bool,
+) -> Any:
+    """执行 yt-dlp extract_info，遇到死代理连接失败时自动绕过代理直连重试一次。"""
+    try:
+        with yt_dlp_mod.YoutubeDL(opts) as ydl:
+            return ydl.extract_info(url, download=download)
+    except Exception as exc:
+        if opts.get("proxy") != "" and _is_proxy_connection_error(exc):
+            logger.warning("检测到系统代理不可用，正在尝试绕过代理直连重试...")
+            direct_opts = {**opts, "proxy": ""}
+            with yt_dlp_mod.YoutubeDL(direct_opts) as ydl:
+                return ydl.extract_info(url, download=download)
+        raise
+
+
 def build_yt_dlp_options(
     work_dir: Path,
     bilibili_cfg: BilibiliConfig,
@@ -77,6 +109,9 @@ def build_yt_dlp_options(
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,
+        "socket_timeout": 20,
+        "retries": 3,
+        "fragment_retries": 3,
         "cachedir": _resolve_yt_dlp_cachedir(),
         "ffmpeg_location": ffmpeg_dir,
         "http_headers": {
@@ -132,8 +167,7 @@ def acquire_from_url(
             on_progress(1.0, "音频流下载完成")
 
     opts = build_yt_dlp_options(work_dir, bilibili_cfg, ffmpeg_path=ffmpeg_path, progress_hook=_hook)
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True)
+    info = _extract_info_with_proxy_fallback(yt_dlp, url, opts, download=True)
 
     if not info:
         raise RuntimeError(f"yt-dlp 未能解析该链接: {url}")
@@ -275,6 +309,9 @@ def inspect_media_from_url(
         "no_warnings": True,
         "noprogress": True,
         "skip_download": True,
+        "socket_timeout": 20,
+        "retries": 3,
+        "fragment_retries": 3,
         "cachedir": _resolve_yt_dlp_cachedir(),
         "http_headers": {
             "User-Agent": (
@@ -287,8 +324,7 @@ def inspect_media_from_url(
     }
     _apply_bilibili_cookie_options(opts, bilibili_cfg)
 
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(cleaned_url, download=False)
+    info = _extract_info_with_proxy_fallback(yt_dlp, cleaned_url, opts, download=False)
 
     if not isinstance(info, dict) or not info:
         raise RuntimeError(f"yt-dlp 未能解析该链接的元数据: {cleaned_url}")

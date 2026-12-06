@@ -28,6 +28,7 @@ def resolve_ffmpeg_binaries(configured_path: str = "") -> tuple[str, str]:
 
     查找顺序：
     1. config.json 中配置的 ffmpeg_path（支持传目录或可执行文件）
+    1.5 随包内置 engine/bin/ 目录
     2. 系统 PATH 中的 ffmpeg / ffprobe
     3. static-ffmpeg 内置二进制兜底
     """
@@ -46,6 +47,16 @@ def resolve_ffmpeg_binaries(configured_path: str = "") -> tuple[str, str]:
             fp = p.with_name(p.name.replace("ffmpeg", "ffprobe"))
         if ff.is_file():
             return str(ff), str(fp if fp.is_file() else ff)
+
+    # 1.5 随包内置 engine/bin/ 目录
+    bundled_bin_dir = Path(__file__).resolve().parent.parent / "bin"
+    is_win = sys.platform == "win32" or bool(shutil.which("cmd"))
+    bundled_ff = bundled_bin_dir / ("ffmpeg.exe" if is_win else "ffmpeg")
+    bundled_fp = bundled_bin_dir / ("ffprobe.exe" if is_win else "ffprobe")
+    if bundled_ff.is_file() and bundled_fp.is_file():
+        _CACHED_FFMPEG = (str(bundled_ff), str(bundled_fp))
+        logger.info("已启用随包内置 FFmpeg: %s", bundled_ff)
+        return _CACHED_FFMPEG
 
     # 2. 系统 PATH
     sys_ff = shutil.which("ffmpeg")
