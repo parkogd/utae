@@ -1782,19 +1782,89 @@ class VocalAligner:
             use_cn_mirror=self._use_cn_mirror,
             on_progress=dl_progress,
         )
-        model_ref = str(local_model_dir) if local_model_dir is not None else model_size
 
-        logger.info(
-            "正在加载 faster-whisper 模型 %s (device=%s, compute_type=%s)...",
-            model_ref,
-            device,
-            compute_type,
-        )
-        self._model = WhisperModel(
-            model_ref,
-            device=device,
-            compute_type=compute_type,
-        )
+        # 1. 命中或刚从国内镜像下载至 {data_dir}/models/whisper/... -> 100% 纯离线加载
+        if local_model_dir is not None:
+            if on_progress is not None:
+                on_progress(0.10, f"正在载入语音对齐模型到内存 ({model_size})...")
+            logger.info(
+                "正在离线加载 faster-whisper 本地模型 %s (device=%s, compute_type=%s)...",
+                local_model_dir,
+                device,
+                compute_type,
+            )
+            self._model = WhisperModel(
+                str(local_model_dir),
+                device=device,
+                compute_type=compute_type,
+                local_files_only=True,
+            )
+            return
+
+        # 2. 未命中 models/whisper/：先尝试 0 网络本地 HuggingFace 缓存，避免重复联网检查卡顿
+        try:
+            logger.info(
+                "尝试离线加载本地缓存 faster-whisper 模型 %s (device=%s, compute_type=%s)...",
+                model_size,
+                device,
+                compute_type,
+            )
+            self._model = WhisperModel(
+                model_size,
+                device=device,
+                compute_type=compute_type,
+                local_files_only=True,
+            )
+            if on_progress is not None:
+                on_progress(0.10, f"正在载入语音对齐模型到内存 ({model_size})...")
+            return
+        except Exception as local_exc:
+            logger.debug("本地 HF 缓存未命中 %s，准备尝试联网加载: %s", model_size, local_exc)
+
+        # 3. 本地缓存不存在 -> 尝试联网拉取 HF，若失败且未试过国内镜像则自动触发魔搭兜底下载
+        try:
+            logger.info(
+                "正在联网加载 faster-whisper 模型 %s (device=%s, compute_type=%s)...",
+                model_size,
+                device,
+                compute_type,
+            )
+            self._model = WhisperModel(
+                model_size,
+                device=device,
+                compute_type=compute_type,
+            )
+            return
+        except Exception as online_exc:
+            if not self._use_cn_mirror:
+                logger.warning(
+                    "联网拉取 HuggingFace Whisper 模型 %s 失败，自动尝试阿里魔搭国内镜像兜底下载: %s",
+                    model_size,
+                    online_exc,
+                )
+                fallback_dir = ensure_whisper_model_cached(
+                    model_size,
+                    data_dir=self._data_dir,
+                    use_cn_mirror=True,
+                    on_progress=dl_progress,
+                )
+                if fallback_dir is not None:
+                    if on_progress is not None:
+                        on_progress(0.10, f"正在载入语音对齐模型到内存 ({model_size})...")
+                    logger.info(
+                        "魔搭兜底下载成功，正在离线加载 faster-whisper 模型 %s (device=%s, compute_type=%s)...",
+                        fallback_dir,
+                        device,
+                        compute_type,
+                    )
+                    self._model = WhisperModel(
+                        str(fallback_dir),
+                        device=device,
+                        compute_type=compute_type,
+                        local_files_only=True,
+                    )
+                    return
+            raise
 
     def transcribe_vocals(
         self,

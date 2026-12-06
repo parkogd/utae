@@ -305,7 +305,7 @@ class EngineConfigModel {
   const EngineConfigModel({
     this.audioProfile = 'local_cuda',
     this.analysisProfile = 'cloud_llm',
-    this.useCnMirror = false,
+    this.useCnMirror = true,
     this.ffmpegPath = '',
     this.deepseek = const DeepSeekConfigModel(),
     this.localLlm = const LocalLlmConfigModel(),
@@ -322,7 +322,7 @@ class EngineConfigModel {
           kAudioProfiles.contains(rawAudio) ? rawAudio : 'local_cuda',
       analysisProfile:
           kAnalysisProfiles.contains(rawAnalysis) ? rawAnalysis : 'cloud_llm',
-      useCnMirror: _asBool(json['use_cn_mirror'], false),
+      useCnMirror: _asBool(json['use_cn_mirror'], true),
       ffmpegPath: _asString(json['ffmpeg_path'], ''),
       deepseek: DeepSeekConfigModel.fromJson(_asMap(json['deepseek'])),
       localLlm: LocalLlmConfigModel.fromJson(_asMap(json['local_llm'])),

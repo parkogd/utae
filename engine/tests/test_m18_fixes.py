@@ -1025,6 +1025,7 @@ def test_ensure_whisper_model_cached_downloads_from_modelscope(
 
     config_bytes = b'{"model_type": "whisper"}'
     tokenizer_bytes = b'{"version": "1.0"}'
+    vocab_bytes = b"a\nb\n"
     model_bytes = b"W" * (1024 * 1024 + 64)
     repo = model_cache.MODELSCOPE_WHISPER_REPOS["large-v3-turbo"]
 
@@ -1046,6 +1047,7 @@ def test_ensure_whisper_model_cached_downloads_from_modelscope(
                             {"Name": "configuration.json", "Path": "configuration.json", "Type": "blob", "Size": 24},
                             {"Name": "config.json", "Path": "config.json", "Type": "blob", "Size": len(config_bytes)},
                             {"Name": "tokenizer.json", "Path": "tokenizer.json", "Type": "blob", "Size": len(tokenizer_bytes)},
+                            {"Name": "vocabulary.txt", "Path": "vocabulary.txt", "Type": "blob", "Size": len(vocab_bytes)},
                             {"Name": "model.bin", "Path": "model.bin", "Type": "blob", "Size": len(model_bytes)},
                         ]
                     },
@@ -1055,6 +1057,8 @@ def test_ensure_whisper_model_cached_downloads_from_modelscope(
             return httpx.Response(200, content=config_bytes, headers={"Content-Length": str(len(config_bytes))})
         if url == f"https://modelscope.cn/models/{repo}/resolve/master/tokenizer.json":
             return httpx.Response(200, content=tokenizer_bytes, headers={"Content-Length": str(len(tokenizer_bytes))})
+        if url == f"https://modelscope.cn/models/{repo}/resolve/master/vocabulary.txt":
+            return httpx.Response(200, content=vocab_bytes, headers={"Content-Length": str(len(vocab_bytes))})
         if url == f"https://modelscope.cn/models/{repo}/resolve/master/model.bin":
             return httpx.Response(200, content=model_bytes, headers={"Content-Length": str(len(model_bytes))})
         raise AssertionError(f"意外请求了不应下载的 URL: {url}")
@@ -1078,8 +1082,9 @@ def test_ensure_whisper_model_cached_downloads_from_modelscope(
     assert local_dir == expected_dir
     assert (expected_dir / "config.json").read_bytes() == config_bytes
     assert (expected_dir / "tokenizer.json").read_bytes() == tokenizer_bytes
+    assert (expected_dir / "vocabulary.txt").read_bytes() == vocab_bytes
     assert (expected_dir / "model.bin").read_bytes() == model_bytes
-    assert len(requested_urls) == 4
+    assert len(requested_urls) == 5
     assert progress_events
     assert progress_events[-1][0] == pytest.approx(1.0)
     assert "正在从国内镜像下载语音对齐模型..." in progress_events[-1][1]
@@ -1091,4 +1096,86 @@ def test_ensure_whisper_model_cached_downloads_from_modelscope(
         use_cn_mirror=True,
     )
     assert local_dir_again == expected_dir
-    assert len(requested_urls) == 4
+    assert len(requested_urls) == 5
+
+
+def test_vocal_aligner_offline_cache_and_modelscope_fallback(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """验证 VocalAligner 命中本地目录时纯离线加载，以及 use_cn_mirror=False 联网 HF 失败时自动回退魔搭兜底。"""
+    from core import aligner as aligner_mod
+    from core.models import WhisperConfig
+
+    # --- 场景 1：本地 models/whisper/small 完整命中 -> 直接 local_files_only=True 纯离线加载 ---
+    data_dir_a = tmp_path / "data_a"
+    cached_dir = data_dir_a / "models" / "whisper" / "small"
+    cached_dir.mkdir(parents=True)
+    (cached_dir / "model.bin").write_bytes(b"M" * (1024 * 1024 + 16))
+    (cached_dir / "config.json").write_text("{}", encoding="utf-8")
+    (cached_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+    (cached_dir / "vocabulary.txt").write_text("a\nb\n", encoding="utf-8")
+
+    calls_a: list[tuple[str, dict]] = []
+
+    class _FakeWhisperA:
+        def __init__(self, model_ref: str, **kwargs) -> None:
+            calls_a.append((model_ref, dict(kwargs)))
+
+    monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=_FakeWhisperA))
+
+    progress_a: list[tuple[float, str]] = []
+    va_a = aligner_mod.VocalAligner(
+        WhisperConfig(model_size="small", device="cpu"),
+        force_cpu=True,
+        data_dir=data_dir_a,
+        use_cn_mirror=True,
+    )
+    va_a._ensure_loaded(on_progress=lambda r, m: progress_a.append((r, m)))
+
+    assert len(calls_a) == 1
+    assert calls_a[0][0] == str(cached_dir)
+    assert calls_a[0][1]["local_files_only"] is True
+    assert any("正在载入语音对齐模型到内存 (small)..." in m for _, m in progress_a)
+
+    # --- 场景 2：use_cn_mirror=False 且 HF 本地/联网均失败 -> 自动回退魔搭兜底下载并纯离线加载 ---
+    data_dir_b = tmp_path / "data_b"
+    fallback_dir = data_dir_b / "models" / "whisper" / "small"
+    ensure_calls: list[bool] = []
+
+    def _fake_ensure_whisper(model_size: str, *, data_dir=None, use_cn_mirror: bool = True, on_progress=None):
+        ensure_calls.append(use_cn_mirror)
+        if not use_cn_mirror:
+            return None
+        fallback_dir.mkdir(parents=True, exist_ok=True)
+        return fallback_dir
+
+    monkeypatch.setattr(aligner_mod, "ensure_whisper_model_cached", _fake_ensure_whisper)
+
+    calls_b: list[tuple[str, dict]] = []
+
+    class _FakeWhisperB:
+        def __init__(self, model_ref: str, **kwargs) -> None:
+            calls_b.append((model_ref, dict(kwargs)))
+            if model_ref == "small":
+                if kwargs.get("local_files_only"):
+                    raise FileNotFoundError("local HF cache miss")
+                raise ConnectionError("WinError 10061: HF unreachable")
+
+    monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=_FakeWhisperB))
+
+    va_b = aligner_mod.VocalAligner(
+        WhisperConfig(model_size="small", device="cpu"),
+        force_cpu=True,
+        data_dir=data_dir_b,
+        use_cn_mirror=False,
+    )
+    va_b._ensure_loaded()
+
+    assert ensure_calls == [False, True]
+    assert len(calls_b) == 3
+    # 1) 尝试本地 HF 缓存 local_files_only=True
+    assert calls_b[0][0] == "small" and calls_b[0][1].get("local_files_only") is True
+    # 2) 尝试联网 HF
+    assert calls_b[1][0] == "small" and "local_files_only" not in calls_b[1][1]
+    # 3) 魔搭兜底下载后纯离线加载
+    assert calls_b[2][0] == str(fallback_dir) and calls_b[2][1].get("local_files_only") is True

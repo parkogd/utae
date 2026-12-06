@@ -115,14 +115,37 @@ class DemucsSeparator:
 
             dl_progress = _map_dl_progress
 
-        ensure_demucs_model_cached(
+        cached_ok = ensure_demucs_model_cached(
             self._config.model_name,
             use_cn_mirror=self._use_cn_mirror,
             on_progress=dl_progress,
         )
 
+        if on_progress is not None:
+            on_progress(0.05, f"正在载入人声分离模型到内存 ({self._config.model_name})...")
+
         logger.info("正在加载 Demucs 模型 %s (%s)...", self._config.model_name, self._device)
-        model = get_model(self._config.model_name)
+        model = None
+        if cached_ok:
+            try:
+                from demucs.pretrained import REMOTE_ROOT, _parse_remote_files
+                from demucs.repo import AnyModelRepo, BagOnlyRepo, RemoteRepo
+
+                models = _parse_remote_files(REMOTE_ROOT / "files.txt")
+                model_repo = RemoteRepo(models)
+                bag_repo = BagOnlyRepo(REMOTE_ROOT, model_repo)
+                model = AnyModelRepo(model_repo, bag_repo).get_model(self._config.model_name)
+                model.eval()
+            except Exception as exc:
+                logger.warning(
+                    "纯离线加载 Demucs 模型 %s 失败，回退至 get_model(): %s",
+                    self._config.model_name,
+                    exc,
+                )
+                model = None
+
+        if model is None:
+            model = get_model(self._config.model_name)
         model.to(self._device)
         model.eval()
         self._model = model

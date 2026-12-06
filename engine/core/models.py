@@ -392,7 +392,7 @@ class EngineConfig(BaseModel):
 
     audio_profile: AudioProfile = "local_cuda"
     analysis_profile: AnalysisProfile = "cloud_llm"
-    use_cn_mirror: bool = False
+    use_cn_mirror: bool = True
     deepseek: DeepSeekConfig = Field(default_factory=DeepSeekConfig)
     local_llm: LocalLLMConfig = Field(default_factory=LocalLLMConfig)
     local_nlp: LocalNLPConfig = Field(default_factory=LocalNLPConfig)

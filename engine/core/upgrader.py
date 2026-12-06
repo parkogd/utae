@@ -85,8 +85,16 @@ async def upgrade_song_audio(
 
     owns_sep = separator is None
     owns_align = aligner is None
-    sep_backend = separator or create_separation_backend(config, data_dir=data_dir)
-    align_backend = aligner or create_alignment_backend(config)
+    sep_backend = separator or create_separation_backend(
+        config,
+        data_dir=data_dir,
+        use_cn_mirror=config.use_cn_mirror,
+    )
+    align_backend = aligner or create_alignment_backend(
+        config,
+        data_dir=data_dir,
+        use_cn_mirror=config.use_cn_mirror,
+    )
 
     tmp_root = Path(tempfile.mkdtemp(prefix=f"utae_upgrade_audio_{song_id}_"))
     try:
@@ -463,7 +471,11 @@ async def realign_song(
         logger.debug("探测音轨时长失败，回退使用 song_data.meta.duration_ms=%d", duration_ms)
 
     owns_align = aligner is None
-    align_backend = aligner or create_alignment_backend(config)
+    align_backend = aligner or create_alignment_backend(
+        config,
+        data_dir=data_dir,
+        use_cn_mirror=config.use_cn_mirror,
+    )
 
     try:
         if reporter:

@@ -201,6 +201,30 @@ def _fetch_modelscope_json(url: str) -> dict:
         raise
 
 
+def _is_transient_download_error(exc: Exception) -> bool:
+    """判断下载异常是否属于可重试的瞬时网络超时/中断错误。"""
+    if isinstance(exc, (httpx.TransportError, httpx.StreamError, TimeoutError, OSError)):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code >= 500:
+        return True
+    return False
+
+
+def _is_whisper_dir_complete(target_dir: Path) -> bool:
+    """校验本地 faster-whisper 模型目录是否完整（含权重、配置、分词器与词表）。"""
+    model_bin = target_dir / "model.bin"
+    return (
+        model_bin.is_file()
+        and model_bin.stat().st_size > _MIN_MODEL_FILE_BYTES
+        and (target_dir / "config.json").is_file()
+        and (target_dir / "tokenizer.json").is_file()
+        and (
+            (target_dir / "vocabulary.txt").is_file()
+            or (target_dir / "vocabulary.json").is_file()
+        )
+    )
+
+
 def _download_file_stream(
     url: str,
     target_path: Path,
@@ -267,13 +291,24 @@ def _download_file_stream(
                 pass
             raise
 
-    try:
-        return _attempt(bypass_proxy=False)
-    except Exception as exc:
-        if _is_proxy_error(exc):
-            logger.warning("下载 %s 遇到系统代理异常，尝试绕过代理直连重试: %s", url, exc)
-            return _attempt(bypass_proxy=True)
-        raise
+    def _run_once() -> int:
+        try:
+            return _attempt(bypass_proxy=False)
+        except Exception as exc:
+            if _is_proxy_error(exc):
+                logger.warning("下载 %s 遇到系统代理异常，尝试绕过代理直连重试: %s", url, exc)
+                return _attempt(bypass_proxy=True)
+            raise
+
+    for attempt_idx in range(2):
+        try:
+            return _run_once()
+        except Exception as exc:
+            if attempt_idx == 0 and _is_transient_download_error(exc):
+                logger.warning("下载 %s 遇到瞬时网络超时/中断，自动重试一次: %s", url, exc)
+                continue
+            raise
+    raise RuntimeError(f"下载失败: {url}")
 
 
 def ensure_demucs_model_cached(
@@ -357,13 +392,7 @@ def ensure_whisper_model_cached(
         base = Path(os.environ.get("HF_HOME") or (Path.home() / ".cache" / "huggingface")).parent
         target_dir = base / "whisper" / safe_name
 
-    model_bin = target_dir / "model.bin"
-    if (
-        model_bin.is_file()
-        and model_bin.stat().st_size > _MIN_MODEL_FILE_BYTES
-        and (target_dir / "config.json").is_file()
-        and (target_dir / "tokenizer.json").is_file()
-    ):
+    if _is_whisper_dir_complete(target_dir):
         return target_dir
 
     if not use_cn_mirror:
@@ -431,9 +460,12 @@ def ensure_whisper_model_cached(
             actual_bytes = _download_file_stream(file_url, dest_path, on_bytes=_on_bytes)
             completed_bytes += actual_bytes if actual_bytes > 0 else file_size
 
-        if (target_dir / "model.bin").is_file():
+        if _is_whisper_dir_complete(target_dir):
             return target_dir
-        logger.warning("国内镜像下载 Whisper 模型 %s 完成后缺少 model.bin，将回退默认源", model_size)
+        logger.warning(
+            "国内镜像下载 Whisper 模型 %s 完成后文件不完整（缺少 model.bin/config.json/tokenizer.json/vocabulary），将回退默认源",
+            model_size,
+        )
         return None
     except Exception as exc:
         logger.warning("从国内镜像下载 Whisper 模型 %s 失败，将回退默认源: %s", model_size, exc)

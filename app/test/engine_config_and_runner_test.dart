@@ -31,7 +31,8 @@ void main() {
       expect(cfg.audioProfile, defaults.audioProfile);
       expect(cfg.audioProfile, 'local_cuda');
       expect(cfg.analysisProfile, 'cloud_llm');
-      expect(cfg.useCnMirror, isFalse);
+      expect(defaults.useCnMirror, isTrue);
+      expect(cfg.useCnMirror, isTrue);
       expect(cfg.deepseek.provider, 'deepseek');
       expect(cfg.deepseek.baseUrl, 'https://api.deepseek.com');
       expect(cfg.deepseek.model, 'deepseek-chat');
@@ -39,6 +40,25 @@ void main() {
       expect(cfg.tts.provider, 'auto');
       expect(presetForLlmProvider('glm').defaultModel, 'glm-4-flash');
       expect(await storage.calculateModelsDirSizeBytes(), 0);
+    });
+
+    test('显式配置 use_cn_mirror: false 时正确反序列化为 false', () async {
+      expect(
+        EngineConfigModel.fromJson(const <String, dynamic>{}).useCnMirror,
+        isTrue,
+      );
+      expect(
+        EngineConfigModel.fromJson(const {'use_cn_mirror': false}).useCnMirror,
+        isFalse,
+      );
+
+      final configFile = File(storage.configFilePath);
+      await configFile.writeAsString(
+        jsonEncode({'use_cn_mirror': false}),
+        encoding: utf8,
+      );
+      final loaded = await storage.loadEngineConfig();
+      expect(loaded.useCnMirror, isFalse);
     });
 
     test('修改保存保留未知键与高级段，且 API Key 读写准确并脱敏 toString', () async {
