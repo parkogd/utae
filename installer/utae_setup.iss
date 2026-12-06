@@ -395,10 +395,16 @@ begin
     BaseDataDir := '';
   LocalVenvDir := ExpandConstant('{app}\engine\.venv');
 
+#if VER >= 0x06060000
+  Form := CreateCustomForm(620, 436, False, False);
+#else
   Form := CreateCustomForm;
+#endif
   try
+#if VER < 0x06060000
     Form.ClientWidth := ScaleX(620);
     Form.ClientHeight := ScaleY(436);
+#endif
     Form.BorderStyle := bsDialog;
     Form.Position := poScreenCenter;
     Form.Caption := 'Utae 卸载清理选项';
