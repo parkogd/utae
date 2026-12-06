@@ -3,6 +3,7 @@ name: Build Utae (Windows & Android)
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -47,7 +48,7 @@ jobs:
         run: flutter test
 
   build-windows:
-    name: Build Windows Portable (.zip)
+    name: Build Windows (Portable & Installer)
     needs: test
     runs-on: windows-latest
     steps:
@@ -118,6 +119,11 @@ jobs:
             Get-ChildItem -Path $engineDest -Recurse -File -Include "*.pyc","*.pyo" | Remove-Item -Force
           }
 
+          # 2.5 复制 Windows 防火墙一键放行脚本到根目录
+          if (Test-Path "installer/allow_firewall.bat") {
+            Copy-Item -Path "installer/allow_firewall.bat" -Destination (Join-Path $stage "allow_firewall.bat") -Force
+          }
+
           # 3. 打包为 ZIP
           $zipPath = Join-Path $PWD "Utae-Windows-Portable.zip"
           if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
@@ -128,6 +134,78 @@ jobs:
         with:
           name: Utae-Windows-Portable
           path: Utae-Windows-Portable.zip
+          retention-days: 30
+
+      - name: Build Windows Installer (Utae-Windows-Setup.exe)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stage = Join-Path $PWD "Utae-Windows-Portable"
+          if (-not (Test-Path $stage)) {
+            throw "Staging directory not found: $stage"
+          }
+
+          # 自动确定版本号：v* 标签去除 v 前缀，否则读取 app/pubspec.yaml 中 '+' 前版本段
+          $appVersion = "1.0.0"
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $appVersion = $env:GITHUB_REF_NAME -replace '^v', ''
+          } else {
+            $pubspecMatch = Select-String -Path "app/pubspec.yaml" -Pattern '^\s*version:\s*([^\s+]+)' | Select-Object -First 1
+            if ($pubspecMatch) {
+              $appVersion = $pubspecMatch.Matches[0].Groups[1].Value.Trim()
+            }
+          }
+          Write-Host "Resolved Windows Installer AppVersion: $appVersion"
+
+          # 查找 Inno Setup 6 ISCC.exe（缺失时使用 Chocolatey 兜底安装）
+          $iscc = $null
+          $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+          if ($cmd) {
+            $iscc = $cmd.Source
+          } elseif (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          } elseif (Test-Path "C:\Program Files\Inno Setup 6\ISCC.exe") {
+            $iscc = "C:\Program Files\Inno Setup 6\ISCC.exe"
+          } else {
+            Write-Host "Inno Setup 6 not found, installing via Chocolatey..."
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to install Inno Setup via Chocolatey (exit code $LASTEXITCODE)."
+            }
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) {
+              $iscc = $cmd.Source
+            } elseif (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") {
+              $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            } elseif (Test-Path "C:\Program Files\Inno Setup 6\ISCC.exe") {
+              $iscc = "C:\Program Files\Inno Setup 6\ISCC.exe"
+            }
+          }
+          if (-not $iscc) {
+            throw "ISCC.exe not found even after Chocolatey install."
+          }
+          Write-Host "Using ISCC: $iscc"
+
+          # 确保 .iss 文件以 UTF-8 BOM 编码供英文系统上的 Inno Setup 6 正确解析中文
+          $issPath = Join-Path $PWD "installer/utae_setup.iss"
+          $issContent = Get-Content -Path $issPath -Raw -Encoding UTF8
+          [System.IO.File]::WriteAllText($issPath, $issContent, [System.Text.UTF8Encoding]::new($true))
+
+          & $iscc "/DSourceDir=$stage" "/DAppVersion=$appVersion" "installer/utae_setup.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC failed with exit code $LASTEXITCODE."
+          }
+          if (-not (Test-Path "dist/Utae-Windows-Setup.exe")) {
+            throw "Expected installer dist/Utae-Windows-Setup.exe was not generated."
+          }
+          $setupSize = (Get-Item "dist/Utae-Windows-Setup.exe").Length
+          Write-Host "Generated dist/Utae-Windows-Setup.exe ($([math]::Round($setupSize / 1MB, 2)) MB)"
+
+      - name: Upload Windows Installer Artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: Utae-Windows-Setup
+          path: dist/Utae-Windows-Setup.exe
           retention-days: 30
 
   build-android:
@@ -184,3 +262,39 @@ jobs:
           name: Utae-Android-APK
           path: Utae-Android.apk
           retention-days: 30
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-android]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v7
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify release assets
+        run: |
+          ls -lh release-assets
+          for f in Utae-Windows-Setup.exe Utae-Windows-Portable.zip Utae-Android.apk; do
+            if [ ! -f "release-assets/$f" ]; then
+              echo "::error::Missing release asset: release-assets/$f"
+              exit 1
+            fi
+          done
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            release-assets/Utae-Windows-Setup.exe \
+            release-assets/Utae-Windows-Portable.zip \
+            release-assets/Utae-Android.apk \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "Utae ${GITHUB_REF_NAME}" \
+            --generate-notes

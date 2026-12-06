@@ -61,6 +61,7 @@ class _SyncDialogState extends State<SyncDialog> {
   SyncServerInfo? _serverInfo;
   String? _selectedHost;
   bool _startingServer = false;
+  bool _firewallBusy = false;
   String? _serverError;
 
   // 仅移动端客户端同步状态
@@ -178,6 +179,132 @@ class _SyncDialogState extends State<SyncDialog> {
     await _stopDesktopServer();
     if (!mounted) return;
     await _startDesktopServer();
+  }
+
+  String _escapePowerShellSingleQuoted(String value) =>
+      value.replaceAll("'", "''");
+
+  String _buildWindowsFirewallCommand(String exePath) {
+    final escapedExe = _escapePowerShellSingleQuoted(exePath);
+    final innerScript =
+        'netsh advfirewall firewall delete rule name="Utae LAN Sync" | Out-Null; '
+        'netsh advfirewall firewall add rule name="Utae LAN Sync" dir=in action=allow '
+        'program="$escapedExe" enable=yes profile=private '
+        'description="Allow Utae desktop to serve on-demand LAN sync for Android"';
+    final escapedInner = _escapePowerShellSingleQuoted(innerScript);
+    return "Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait "
+        "-ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-Command','$escapedInner')";
+  }
+
+  Future<void> _copyFirewallCommand() async {
+    if (!_isDesktop) return;
+    if (!Platform.isWindows) {
+      _showBanner('防火墙放行命令仅适用于 Windows 桌面端', tone: _BannerTone.info);
+      return;
+    }
+    final cmd = _buildWindowsFirewallCommand(Platform.resolvedExecutable);
+    await _copyText(cmd, 'Windows 防火墙放行命令');
+  }
+
+  Future<void> _allowWindowsFirewall() async {
+    if (!_isDesktop || _firewallBusy) return;
+    if (!Platform.isWindows) {
+      _showBanner(
+        '一键放行仅支持 Windows 系统，请在本机防火墙手动放行局域网入站连接',
+        tone: _BannerTone.info,
+      );
+      return;
+    }
+
+    setState(() => _firewallBusy = true);
+    try {
+      final exePath = Platform.resolvedExecutable;
+      final scriptPath = p.join(p.dirname(exePath), 'allow_firewall.bat');
+      final hasScript = await File(scriptPath).exists();
+      final String psCommand;
+
+      if (hasScript) {
+        final escapedScript = _escapePowerShellSingleQuoted(scriptPath);
+        final escapedExe = _escapePowerShellSingleQuoted(exePath);
+        psCommand = r'$q = [char]34; '
+            "\$p = Start-Process -FilePath '$escapedScript' "
+            "-ArgumentList (\$q + '$escapedExe' + \$q + ' /quiet') "
+            '-Verb RunAs -Wait -PassThru; '
+            r'exit $p.ExitCode';
+      } else {
+        final escapedExe = _escapePowerShellSingleQuoted(exePath);
+        final innerScript =
+            'netsh advfirewall firewall delete rule name="Utae LAN Sync" | Out-Null; '
+            'netsh advfirewall firewall add rule name="Utae LAN Sync" dir=in action=allow '
+            'program="$escapedExe" enable=yes profile=private '
+            'description="Allow Utae desktop to serve on-demand LAN sync for Android"; '
+            r'exit $LASTEXITCODE';
+        final escapedInner = _escapePowerShellSingleQuoted(innerScript);
+        psCommand = r"$p = Start-Process -FilePath 'powershell.exe' "
+            "-ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-Command','$escapedInner') "
+            '-Verb RunAs -Wait -PassThru -WindowStyle Hidden; '
+            r'exit $p.ExitCode';
+      }
+
+      final process = await Process.start(
+        'powershell',
+        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psCommand],
+      );
+      final stderrFuture = process.stderr
+          .transform(systemEncoding.decoder)
+          .join();
+      final stdoutDrain = process.stdout.drain<void>();
+      final exitCode = await process.exitCode;
+      final stderrText = (await stderrFuture).trim();
+      await stdoutDrain;
+      if (!mounted) return;
+
+      if (exitCode == 0) {
+        _showBanner(
+          '已添加 Windows 防火墙入站放行规则（Utae LAN Sync，专用网络）',
+          tone: _BannerTone.success,
+        );
+      } else {
+        final lowerErr = stderrText.toLowerCase();
+        final userCanceled = lowerErr.contains('canceled by the user') ||
+            lowerErr.contains('cancelled by the user') ||
+            lowerErr.contains('1223') ||
+            stderrText.contains('操作已被用户取消') ||
+            stderrText.contains('已被用户取消');
+        if (userCanceled) {
+          _showBanner(
+            '已取消管理员授权，未修改防火墙规则；也可点击「复制放行命令」手动执行',
+            tone: _BannerTone.info,
+          );
+        } else {
+          _showBanner(
+            '添加 Windows 防火墙规则失败（退出码 $exitCode），可点击「复制放行命令」在管理员 PowerShell 中手动执行',
+            tone: _BannerTone.error,
+          );
+        }
+      }
+    } catch (e) {
+      if (!mounted) return;
+      final errStr = '$e';
+      final lowerErr = errStr.toLowerCase();
+      if (lowerErr.contains('canceled') ||
+          lowerErr.contains('cancelled') ||
+          lowerErr.contains('1223')) {
+        _showBanner(
+          '已取消管理员授权，未修改防火墙规则',
+          tone: _BannerTone.info,
+        );
+      } else {
+        _showBanner(
+          '触发防火墙放行失败：$e，可点击「复制放行命令」手动执行',
+          tone: _BannerTone.error,
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _firewallBusy = false);
+      }
+    }
   }
 
   // =========================================================================
@@ -703,20 +830,85 @@ class _SyncDialogState extends State<SyncDialog> {
               color: palette.infoBg,
               borderRadius: BorderRadius.circular(10),
             ),
-            child: Row(
+            child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Icon(Icons.wifi_rounded, size: 16, color: palette.infoFg),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    '请确保电脑与手机连接同一 Wi-Fi；若手机无法连接，请检查 Windows 防火墙放行或临时关闭代理软件的局域网拦截。',
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: palette.infoFg,
-                      height: 1.4,
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Icon(Icons.wifi_rounded, size: 16, color: palette.infoFg),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        '请确保电脑与手机连接同一 Wi-Fi；若手机无法连接，请检查 Windows 防火墙放行或临时关闭代理软件的局域网拦截。',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: palette.infoFg,
+                          height: 1.4,
+                        ),
+                      ),
                     ),
-                  ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: palette.infoFg,
+                        side: BorderSide(
+                          color: palette.infoFg.withValues(alpha: 0.35),
+                        ),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 6,
+                        ),
+                        minimumSize: Size.zero,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        visualDensity: VisualDensity.compact,
+                        textStyle: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      onPressed: _firewallBusy ? null : _allowWindowsFirewall,
+                      icon: _firewallBusy
+                          ? SizedBox(
+                              width: 13,
+                              height: 13,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: palette.infoFg,
+                              ),
+                            )
+                          : const Icon(Icons.shield_outlined, size: 15),
+                      label: Text(_firewallBusy ? '正在放行…' : '一键放行防火墙'),
+                    ),
+                    OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: palette.infoFg,
+                        side: BorderSide(
+                          color: palette.infoFg.withValues(alpha: 0.35),
+                        ),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 6,
+                        ),
+                        minimumSize: Size.zero,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        visualDensity: VisualDensity.compact,
+                        textStyle: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                      onPressed: _copyFirewallCommand,
+                      icon: const Icon(Icons.copy_rounded, size: 14),
+                      label: const Text('复制放行命令'),
+                    ),
+                  ],
                 ),
               ],
             ),

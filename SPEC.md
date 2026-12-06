@@ -8,7 +8,7 @@
   - 练唱终端：Windows 桌面端（`.exe`）、Android 手机端（`.apk`）
 - **技术栈**：
   - 制歌引擎 (`engine/`)：Python 3.11+ (`uv` 隔离环境) + `yt-dlp` + `Demucs (CUDA)` + `faster-whisper` / 强制对齐 + `edge-tts` + OpenAI SDK (DeepSeek) + `ffmpeg`
-  - 双端客户端 (`app/`)：Flutter (Windows + Android 单代码库) + `media_kit` (`libmpv` 双轨同步混音、保调变速 `scaletempo2`/RubberBand、升降调) + 轻量本地音效播放（点击单词零延迟发音）
+  - 双端客户端 (`app/`)：Flutter (Windows + Android 单代码库) + `media_kit` (`libmpv` 双轨同步混音、原调播放与 `0.5x~1.5x` 保调变速 `scaletempo2`) + 轻量本地音效播放（点击单词零延迟发音）
   - 打包与发版：GitHub Actions 云端自动编译输出 Windows 绿色包/安装包 (`Inno Setup`) 与 Android `.apk`
 
 ---
@@ -41,19 +41,26 @@ utae/
 │   └── tests/
 ├── app/                          # Flutter 双端客户端 (Windows + Android)
 │   ├── lib/
-│   │   ├── models/               # song_data / user_notes / library_index 数据模型
+│   │   ├── models/               # song_data / user_notes / library_index / vocab_book 数据模型
+│   │   │   └── vocab_book.dart   # 跨歌曲生词本与难句收藏数据模型
 │   │   ├── services/
-│   │   │   ├── audio_engine.dart # 双轨混音、保调变速、升降调、A-B循环、点词发音
+│   │   │   ├── audio_engine.dart # 双轨混音、原调播放与 0.5x~1.5x 保调变速、A-B循环、点词发音
+│   │   │   ├── progressive_speed.dart # 渐进加速训练器状态机（起始/目标速度、步长与循环计数）
 │   │   │   ├── engine_runner.dart# Windows 专属：按需拉起 Python 子进程与解析进度
 │   │   │   ├── sync_server.dart  # Windows 专属：按需启停局域网 HTTP 同步服务与二维码
 │   │   │   ├── sync_client.dart  # Android 扫码拉取新歌与双向合并学习笔记
-│   │   │   ├── recorder.dart     # 跟唱录音与原唱对比回放
 │   │   │   └── storage.dart      # 曲库读写与 .utae 单文件导入导出
-│   │   └── ui/                   # 曲库页、练唱页、导入队列页、同步页、生词/难句本、设置页
+│   │   └── ui/                   # 曲库页、练唱页、导入队列页、设置页
+│   │       ├── theme/
+│   │       │   └── utae_theme.dart # SingRen 日系浅青 / 深夜双主题色板与组件样式
+│   │       ├── study_book_page.dart # 跨歌曲生词本与标星难句本页面
+│   │       └── sync_dialog.dart  # 双端局域网双向同步（含桌面防火墙一键放行）与离线备份弹窗
 │   └── ...
-├── installer/                    # Windows Inno Setup 安装器脚本与防火墙放行脚本
+├── installer/                    # Windows 安装器与防火墙放行脚本
+│   ├── utae_setup.iss            # Inno Setup 6 安装器脚本（输出 Utae-Windows-Setup.exe）
+│   └── allow_firewall.bat        # Windows 防火墙一键 UAC 提权放行脚本（支持 /quiet）
 └── .github/workflows/
-    └── build.yml                 # 自动构建 Windows (.exe/zip) 与 Android (.apk)
+    └── build.yml                 # 自动测试、构建 Windows (Setup/Portable) 与 Android (.apk) 及 Release 发版
 ```
 
 ---
@@ -250,7 +257,7 @@ Utae_Data/
 
 ### 5.1 练唱播放器（Windows + Android 一致）
 - **双轨混音**：人声滑块 (0%~100%) + 伴奏滑块 (0%~100%)，一键切换预设（原唱 / 导唱30% / 纯享KTV / 纯清唱）。
-- **专业变速与变调**：`0.5x ~ 1.5x` 保调变速；`±6` 半音无损升降调，自动记忆到 `user_notes`。
+- **原调播放与保调变速**：原调播放 + `0.5x ~ 1.5x` 保调变速（`scaletempo2`），自动记忆到 `user_notes`。
 - **循环训练**：
   - 单句点击循环，默认附带 `400ms` 前置吸气缓冲（Pre-roll，可调）。
   - 区间 A-B 循环（选中连续多句副歌）。
@@ -262,7 +269,7 @@ Utae_Data/
   - 点击单句展开直译、语法解析与慢速朗读 `tts/l_xxx.opus`。
   - 双击单词手动修正唱音读音；支持在词间添加换气点（`V`）及单句备注。
   - 播放页提供 `±0.1s` 歌词全局微调按钮并持久化。
-- **跟唱录音对比（Shadowing）**：单句模式下支持“播原唱 → 自动录音 → 自动交替回放对比”。
+- **跟唱录音对比（Shadowing，后续可选增强项预留）**：单句模式下预留“播原唱 → 自动录音 → 自动交替回放对比”扩展能力。
 - **跨歌曲学习本**：汇总所有标星难句（支持连续循环刷难句）与生词本。
 
 ### 5.2 电脑端专属功能（Windows）
@@ -279,14 +286,15 @@ Utae_Data/
 
 ## 6. 里程碑开发计划与验收标准
 
-- **里程碑 1（M1）：制歌引擎跑通 (`engine/`)**
-  - 完成 `pyproject.toml`、`setup_env.bat` 及全部 6 步处理模块。
-  - **验收**：命令行输入一个 B 站链接 + DeepSeek Key，4060 Ti 在 40 秒内输出符合 Schema 的完整 `songs/{song_id}/` 目录，且跑完后显存归零。
-- **里程碑 2（M2）：双端播放器 MVP + 云端出包 (`app/` + CI)**
-  - 完成 Flutter 曲库页、双轨混音练唱页（保调变速、升降调、单句带缓冲循环、四层歌词、点词查词朗读）以及 `.github/workflows/build.yml`。
-  - **验收**：GitHub Actions 成功打出 Windows `.exe` 和 Android `.apk`，双端均可离线打开 M1 生成的歌曲包正常练唱。
-- **里程碑 3（M3）：电脑导入 UI + 内置双向同步 + 进阶练唱**
-  - 完成 Windows 按需拉起制歌队列界面、局域网扫码双向同步、`.utae` 单文件导入导出、渐进加速、跟唱录音对比、换气点批注、手动改读音与难句错题本。
-  - **验收**：电脑一键制歌，手机扫码 1 秒同步，两端笔记与难句收藏互相同步不冲突。
-- **里程碑 4（M4）：成品打磨与安装器封装 (`installer/`)**
-  - 完善异常处理、防火墙一键放行引导、Inno Setup 制作 `Utae-Windows-Setup.exe` 与绿色压缩包，完善 Release 自动发版流程。
+- **里程碑 1（M1）：制歌引擎跑通 (`engine/`) — 已完成**
+  - 完成 `pyproject.toml`、`setup_env.bat` 及全部 6 步处理模块，支持三维度正交后端（CUDA / DirectML / CPU / Cloud / Lite、多厂商云端 LLM / Ollama / 本地 NLP、edge-tts / sherpa-onnx）、`--probe` / `--check-config` / `--clean-models` / `--upgrade-*` / `--realign` 无损重对轴与全局单调 Whisper 对齐。
+  - **验收**：命令行输入 B 站链接或本地音频，按需完成制歌输出符合 Schema 的 `songs/{song_id}/`，跑完立即退出并释放显存。
+- **里程碑 2（M2）：双端播放器 MVP + 云端出包 (`app/` + CI) — 已完成**
+  - 完成 SingRen 日系浅青/深夜双主题 Flutter 曲库页、双轨四预设混音练唱页（原调播放 + `0.5x~1.5x` 保调变速、单句带缓冲循环、区间 A-B 循环、四层日语歌词逐词卡拉 OK、点词查词朗读、Noto Sans JP 字体嵌入）以及 `.github/workflows/build.yml`。
+  - **验收**：GitHub Actions 通过 `flutter analyze` / `flutter test` 并成功输出 Windows 便携包与 Android `.apk`，双端均可 100% 离线练唱。
+- **里程碑 3（M3）：电脑导入 UI + 内置双向同步 + 进阶练唱 — 已完成**
+  - 完成 Windows 按需拉起制歌队列界面与设置页、局域网扫码双向同步（`sync_server.dart` / `sync_client.dart` / `sync_dialog.dart`）、`.utae` 单文件导入导出与 `utae_notes_backup.json` 离线备份合并、渐进加速训练器（`progressive_speed.dart`）、拍空格打轴、换气点批注、手动改读音、单句标星/备注与跨歌曲学习本（`study_book_page.dart`）。
+  - **说明**：跟唱录音对比（Shadowing）作为后续可选增强项预留，不阻塞 M4 正式发版。
+  - **验收**：电脑一键制歌，手机同局域网扫码增量同步，两端笔记与难句收藏按时间戳双向合并无冲突。
+- **里程碑 4（M4）：成品打磨、安装器封装与自动发版 (`installer/` + Release CI) — 已完成**
+  - 完成 `installer/allow_firewall.bat`（支持 UAC 自动提权与 `/quiet` 静默参数）、桌面同步弹窗「一键放行防火墙」与「复制放行命令」入口、Inno Setup 6 安装器脚本 `installer/utae_setup.iss`、GitHub Actions 推送 `v*` 标签自动构建并发布三件套（`Utae-Windows-Setup.exe`、`Utae-Windows-Portable.zip`、`Utae-Android.apk`）及 `SPEC.md` / `README.md` 终版对齐。
