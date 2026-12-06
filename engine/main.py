@@ -33,6 +33,38 @@ import time
 from pathlib import Path
 from typing import Any, TextIO
 
+_DLL_DIR_HANDLES: list[Any] = []
+
+
+def _register_windows_runtime_dll_dirs() -> None:
+    """在 Windows 上预先注册运行时 DLL 搜索目录，避免随包 CRT/依赖加载失败。"""
+    if sys.platform != "win32" or not hasattr(os, "add_dll_directory"):
+        return
+
+    raw_candidates: list[Path] = []
+    try:
+        raw_candidates.append(Path(sys.executable).resolve().parent)
+    except OSError:
+        pass
+    try:
+        raw_candidates.append(Path(__file__).resolve().parent.parent)
+    except OSError:
+        pass
+
+    seen: set[Path] = set()
+    for directory in raw_candidates:
+        if directory in seen:
+            continue
+        seen.add(directory)
+        try:
+            if directory.is_dir():
+                _DLL_DIR_HANDLES.append(os.add_dll_directory(str(directory)))
+        except OSError:
+            pass
+
+
+_register_windows_runtime_dll_dirs()
+
 from core.aligner import (
     AlignmentBackend,
     VocalAligner,

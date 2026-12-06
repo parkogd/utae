@@ -524,10 +524,69 @@ if (-not (Test-Path -LiteralPath $VenvPy)) {
     Finish-Setup -Code 1 -SkipPause $NoPause
 }
 
+# 自动注入随包 VC++ 运行库 DLL（免额外安装系统 VC++ 运行库）
+$AppRoot = Split-Path -Parent $EngineDir
+$VcDllNames = @(
+    "vcruntime140.dll",
+    "vcruntime140_1.dll",
+    "msvcp140.dll",
+    "msvcp140_1.dll",
+    "msvcp140_2.dll",
+    "concrt140.dll",
+    "vcomp140.dll"
+)
+$System32Dir = if (-not [string]::IsNullOrWhiteSpace($env:SystemRoot)) {
+    Join-Path $env:SystemRoot "System32"
+} else {
+    "C:\Windows\System32"
+}
+$CollectedDlls = @()
+foreach ($dllName in $VcDllNames) {
+    $srcPath = $null
+    if (-not [string]::IsNullOrWhiteSpace($AppRoot)) {
+        $appCand = Join-Path $AppRoot $dllName
+        if (Test-Path -LiteralPath $appCand -PathType Leaf) {
+            $srcPath = $appCand
+        }
+    }
+    if ($null -eq $srcPath) {
+        $sysCand = Join-Path $System32Dir $dllName
+        if (Test-Path -LiteralPath $sysCand -PathType Leaf) {
+            $srcPath = $sysCand
+        }
+    }
+    if ($null -ne $srcPath) {
+        $CollectedDlls += $srcPath
+    }
+}
+
+if ($CollectedDlls.Count -gt 0) {
+    $VcTargetDirs = @(
+        (Join-Path $VenvDir "Scripts"),
+        (Join-Path $VenvDir "Lib\site-packages\torch\lib"),
+        (Join-Path $VenvDir "Lib\site-packages\ctranslate2"),
+        (Join-Path $VenvDir "Lib\site-packages\onnxruntime\capi")
+    )
+    $VcCopiedAny = $false
+    foreach ($targetDir in $VcTargetDirs) {
+        if (Test-Path -LiteralPath $targetDir -PathType Container) {
+            foreach ($dllFile in $CollectedDlls) {
+                try {
+                    Copy-Item -LiteralPath $dllFile -Destination $targetDir -Force -ErrorAction Stop
+                    $VcCopiedAny = $true
+                } catch {}
+            }
+        }
+    }
+    if ($VcCopiedAny) {
+        Write-Host "[运行库同步] 已将随包 VC++ 运行库同步至制歌环境，无需额外安装系统运行库。"
+    }
+}
+
 if ($AudioExtra -eq "cuda") {
     & $VenvPy -c "import torch; ok = torch.cuda.is_available(); print('PyTorch:', torch.__version__, '| GPU 加速可用:', ok, '| 显卡:', torch.cuda.get_device_name(0) if ok else '未检测到')"
 } elseif ($AudioExtra -eq "cpu") {
-    & $VenvPy -c "import sys, torch, scipy, numpy; print('Python:', sys.version.split()[0], '| PyTorch(CPU):', torch.__version__, '| 音频组件就绪')"
+    & $VenvPy -c "import sys, torch, scipy, numpy; print('Python:', sys.version.split()[0], '| PyTorch:', torch.__version__, '| CPU 音频组件就绪')"
 } elseif ($AudioExtra -eq "directml") {
     & $VenvPy -c "import sys, scipy, numpy, httpx, pydantic; print('Python:', sys.version.split()[0], '| 基础音频与网络组件就绪')"
 } else {
@@ -536,6 +595,13 @@ if ($AudioExtra -eq "cuda") {
 
 if ($LASTEXITCODE -ne 0) {
     Write-Host "[警告] 环境自检未通过，您可以回到软件查看诊断信息或重新运行本脚本。"
+    if ($AudioExtra -eq "cuda" -or $AudioExtra -eq "cpu") {
+        Write-Host "       若日志出现 c10.dll / WinError 126 等运行库加载错误，请安装微软 VC++ 运行库后重试："
+        Write-Host "       https://aka.ms/vs/17/release/vc_redist.x64.exe"
+    } else {
+        Write-Host "       若日志提示缺少系统运行库（DLL 加载失败），也可尝试安装微软 VC++ 运行库："
+        Write-Host "       https://aka.ms/vs/17/release/vc_redist.x64.exe"
+    }
     Finish-Setup -Code 1 -SkipPause $NoPause
 }
 

@@ -137,7 +137,29 @@ jobs:
             }
           }
 
-          $requiredCrtDlls = @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")
+          # 额外尝试复制 OpenMP 运行库 (vcomp140.dll)
+          $openMpSourceDir = Get-ChildItem -Path "C:\Program Files\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC14*.OpenMP" -Directory -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          $vcompSrc = $null
+          if ($openMpSourceDir) {
+            $candidateVcomp = Join-Path $openMpSourceDir.FullName "vcomp140.dll"
+            if (Test-Path $candidateVcomp) {
+              $vcompSrc = $candidateVcomp
+            }
+          }
+          if (-not $vcompSrc -and (Test-Path "C:\Windows\System32\vcomp140.dll")) {
+            $vcompSrc = "C:\Windows\System32\vcomp140.dll"
+          }
+          if ($vcompSrc) {
+            Write-Host "Found OpenMP runtime DLL: $vcompSrc"
+            Copy-Item -Path $vcompSrc -Destination $stage -Force
+            $copiedCrtDlls += "vcomp140.dll"
+          } else {
+            Write-Host "OpenMP runtime DLL (vcomp140.dll) not found in VS Redist or System32, skipping."
+          }
+
+          $requiredCrtDlls = @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "msvcp140_1.dll")
           foreach ($reqDll in $requiredCrtDlls) {
             $destDll = Join-Path $stage $reqDll
             if (-not (Test-Path $destDll)) {
