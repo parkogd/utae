@@ -24,6 +24,8 @@ SolidCompression=yes
 WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+CloseApplications=yes
+RestartApplications=no
 
 [Languages]
 Name: "default"; MessagesFile: "compiler:Default.isl"
@@ -43,3 +45,21 @@ Name: "{autodesktop}\Utae"; Filename: "{app}\utae.exe"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\utae.exe"; Description: "立即启动 Utae"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Utae LAN Sync"""; Flags: runhidden; RunOnceId: "RemoveUtaeFirewallRule"
+
+[UninstallDelete]
+; 清理安装目录内运行时衍生的 Python 缓存、测试缓存与虚拟环境
+Type: filesandordirs; Name: "{app}\engine\__pycache__"
+Type: filesandordirs; Name: "{app}\engine\core\__pycache__"
+Type: filesandordirs; Name: "{app}\engine\.pytest_cache"
+Type: filesandordirs; Name: "{app}\engine\.venv"
+Type: dirifempty; Name: "{app}\engine\core"
+Type: dirifempty; Name: "{app}\engine"
+Type: dirifempty; Name: "{app}"
+; 清理 Flutter 本地偏好缓存（绝不触碰用户外置 Utae_Data 曲库与笔记目录）
+Type: filesandordirs; Name: "{userappdata}\com.utae\utae"
+Type: dirifempty; Name: "{userappdata}\com.utae"
+Type: filesandordirs; Name: "{localappdata}\com.utae\utae"
+Type: dirifempty; Name: "{localappdata}\com.utae"
