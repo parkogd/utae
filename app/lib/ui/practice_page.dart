@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../models/song_data.dart';
 import '../../models/user_notes.dart';
@@ -30,6 +31,9 @@ class PracticePage extends StatefulWidget {
 }
 
 class _PracticePageState extends State<PracticePage> {
+  static const String _prefPauseMainOnTts = 'utae_pause_main_on_tts';
+  static const String _prefResumeMainAfterTts = 'utae_resume_main_after_tts';
+
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
 
   late final AudioEngine _engine;
@@ -58,7 +62,40 @@ class _PracticePageState extends State<PracticePage> {
     _notes = widget.initialBundle.userNotes;
     _timings = AlignmentCalculator.compute(_song.lines, _notes);
     _engine = AudioEngine();
+    unawaited(_loadTtsPreferences());
     _initAudio();
+  }
+
+  Future<void> _loadTtsPreferences() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final pauseMain = prefs.getBool(_prefPauseMainOnTts) ?? false;
+      final resumeAfter = prefs.getBool(_prefResumeMainAfterTts) ?? true;
+      if (!mounted) return;
+      _engine.setPauseMainOnTts(pauseMain);
+      _engine.setResumeMainAfterTts(resumeAfter);
+    } catch (_) {
+      // 读取偏好失败时回退引擎默认行为
+    }
+  }
+
+  Future<void> _saveBoolPref(String key, bool value) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(key, value);
+    } catch (_) {
+      // 忽略测试环境或存储写入异常
+    }
+  }
+
+  void _onPauseMainOnTtsChanged(bool value) {
+    _engine.setPauseMainOnTts(value);
+    unawaited(_saveBoolPref(_prefPauseMainOnTts, value));
+  }
+
+  void _onResumeMainAfterTtsChanged(bool value) {
+    _engine.setResumeMainAfterTts(value);
+    unawaited(_saveBoolPref(_prefResumeMainAfterTts, value));
   }
 
   Future<void> _initAudio() async {
@@ -1694,6 +1731,8 @@ class _PracticePageState extends State<PracticePage> {
               onClearLoop: _engine.clearLoop,
               showTransport: false,
               showMixerAndSpeed: false,
+              onPauseMainOnTtsChanged: _onPauseMainOnTtsChanged,
+              onResumeMainAfterTtsChanged: _onResumeMainAfterTtsChanged,
             ),
             const SizedBox(height: 14),
             Divider(height: 1, color: palette.borderSubtle),

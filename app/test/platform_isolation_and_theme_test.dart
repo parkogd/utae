@@ -9,6 +9,7 @@ import 'package:utae/ui/create_song_page.dart';
 import 'package:utae/ui/engine_task_dialog.dart';
 import 'package:utae/ui/library_page.dart';
 import 'package:utae/ui/settings_page.dart';
+import 'package:utae/ui/sync_dialog.dart';
 import 'package:utae/ui/theme/utae_theme.dart';
 
 /// 零文件系统副作用的内存曲库存储桩，适用于跨平台 CI Widget 测试。
@@ -263,6 +264,81 @@ void main() {
         expect(find.text('手动指定 python.exe'), findsNothing);
         expect(find.text('硬件体检（--probe）'), findsNothing);
         expect(find.text('深度配置校验（--check-config --deep）'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'SyncDialog 在 360x640 Android 模式下双主题无溢出且不暴露服务端或桌面引擎信息',
+      (tester) async {
+        tester.view.physicalSize = const Size(360, 640);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        final storage = _FakeStorageService();
+
+        await tester.pumpWidget(
+          _wrapWithTheme(
+            Scaffold(
+              body: SyncDialog(
+                storage: storage,
+                isDesktopOverride: false,
+                autoStartServer: false,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(find.text('连接电脑局域网同步'), findsOneWidget);
+        expect(find.text('离线笔记备份'), findsOneWidget);
+        expect(find.textContaining('同步服务运行中'), findsNothing);
+        expect(find.text('局域网扫码双向同步'), findsNothing);
+        expect(find.textContaining('python'), findsNothing);
+
+        // 切换深色主题再次校验无溢出
+        await UtaeThemeController.instance.setMode(ThemeMode.dark);
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(find.text('连接电脑局域网同步'), findsOneWidget);
+        expect(find.text('离线笔记备份'), findsOneWidget);
+        expect(find.textContaining('同步服务运行中'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'SyncDialog 在桌面模式下双主题无溢出并展示局域网扫码双向同步与离线笔记备份',
+      (tester) async {
+        final storage = _FakeStorageService();
+
+        await tester.pumpWidget(
+          _wrapWithTheme(
+            Scaffold(
+              body: SyncDialog(
+                storage: storage,
+                isDesktopOverride: true,
+                autoStartServer: false,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(find.text('局域网扫码双向同步'), findsOneWidget);
+        expect(find.text('离线笔记备份'), findsOneWidget);
+
+        // 切换深色主题再次校验无溢出
+        await UtaeThemeController.instance.setMode(ThemeMode.dark);
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(find.text('局域网扫码双向同步'), findsOneWidget);
+        expect(find.text('离线笔记备份'), findsOneWidget);
       },
     );
   });

@@ -10,6 +10,7 @@ import 'create_song_page.dart';
 import 'engine_task_dialog.dart';
 import 'practice_page.dart';
 import 'settings_page.dart';
+import 'sync_dialog.dart';
 import 'theme/utae_theme.dart';
 
 enum _DesktopSongAction {
@@ -180,6 +181,21 @@ class _LibraryPageState extends State<LibraryPage> {
     );
     if (!mounted) return;
     await _refreshLibrary();
+  }
+
+  Future<void> _openSyncDialog() async {
+    if (!widget.storage.hasConfiguredDataDir) {
+      _showSnack('请先选择 Utae_Data 数据目录后再使用同步与备份');
+      return;
+    }
+    final changed = await SyncDialog.show(
+      context,
+      storage: widget.storage,
+      isDesktopOverride: widget.isDesktopOverride,
+    );
+    if (changed && mounted) {
+      await _refreshLibrary();
+    }
   }
 
   static String _sanitizeFileName(String rawName, {required String fallback}) {
@@ -465,6 +481,19 @@ class _LibraryPageState extends State<LibraryPage> {
               tooltip: '导入 .utae 歌曲包',
               onPressed: _importUtae,
               icon: const Icon(Icons.file_open_rounded),
+            ),
+          if (hasDir && isDesktop)
+            TextButton.icon(
+              onPressed: _openSyncDialog,
+              icon: const Icon(Icons.sync_rounded, size: 18),
+              label: const Text('同步与备份'),
+            )
+          else if (hasDir)
+            IconButton(
+              visualDensity: VisualDensity.compact,
+              tooltip: '同步与备份',
+              onPressed: _openSyncDialog,
+              icon: const Icon(Icons.sync_rounded),
             ),
           ValueListenableBuilder<ThemeMode>(
             valueListenable: UtaeThemeController.instance,

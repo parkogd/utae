@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:utae/services/audio_engine.dart';
@@ -44,6 +45,12 @@ class _MockTrackDriver implements AudioTrackDriver {
   void emitPosition(Duration p) {
     _position = p;
     _posCtrl.add(p);
+  }
+
+  void emitCompleted() {
+    _playing = false;
+    _playCtrl.add(false);
+    _compCtrl.add(true);
   }
 
   @override
@@ -320,6 +327,83 @@ void main() {
       expect(vocals.lastRate, closeTo(0.75, 0.001));
       expect(vocals.lastAudioPitchCorrection, 'yes');
       expect(vocals.lastPitch, closeTo(1.0, 0.0001));
+    });
+
+    test('pauseMainOnTts 为 true 且 resumeMainAfterTts 为默认 true 时，TTS 播完自动恢复主音乐',
+        () async {
+      final tempDir = Directory.systemTemp.createTempSync('utae_tts_resume_');
+      addTearDown(() {
+        if (tempDir.existsSync()) {
+          tempDir.deleteSync(recursive: true);
+        }
+      });
+      final ttsFile = File('${tempDir.path}/sample.opus')
+        ..writeAsBytesSync(<int>[1, 2, 3, 4]);
+
+      await engine.loadSong(
+        audioMode: 'dual',
+        vocalsPath: '/tmp/v.opus',
+        instrumentalPath: '/tmp/i.opus',
+        originalPath: null,
+      );
+      engine.setPauseMainOnTts(true);
+      expect(engine.state.resumeMainAfterTts, isTrue);
+
+      await engine.play();
+      expect(engine.state.isPlaying, isTrue);
+
+      await engine.playTts(ttsFile.path);
+      expect(engine.state.isTtsPlaying, isTrue);
+      expect(engine.state.isPlaying, isFalse);
+
+      tts.emitCompleted();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(engine.state.isTtsPlaying, isFalse);
+      expect(engine.state.isPlaying, isTrue);
+    });
+
+    test('pauseMainOnTts 为 true 且 resumeMainAfterTts 为 false 时，TTS 播完保持暂停不自动续播',
+        () async {
+      final tempDir = Directory.systemTemp.createTempSync('utae_tts_stay_');
+      addTearDown(() {
+        if (tempDir.existsSync()) {
+          tempDir.deleteSync(recursive: true);
+        }
+      });
+      final ttsFile = File('${tempDir.path}/sample.opus')
+        ..writeAsBytesSync(<int>[1, 2, 3, 4]);
+
+      await engine.loadSong(
+        audioMode: 'dual',
+        vocalsPath: '/tmp/v.opus',
+        instrumentalPath: '/tmp/i.opus',
+        originalPath: null,
+      );
+      engine.setPauseMainOnTts(true);
+      engine.setResumeMainAfterTts(false);
+      expect(engine.state.resumeMainAfterTts, isFalse);
+
+      await engine.play();
+      final playCountAfterStart = inst.playCount;
+
+      await engine.playTts(ttsFile.path);
+      expect(engine.state.isTtsPlaying, isTrue);
+      expect(engine.state.isPlaying, isFalse);
+
+      tts.emitCompleted();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(engine.state.isTtsPlaying, isFalse);
+      expect(engine.state.isPlaying, isFalse);
+      expect(inst.playCount, playCountAfterStart);
+
+      // 切换歌曲后仍保留 resumeMainAfterTts 偏好
+      await engine.loadSong(
+        audioMode: 'single',
+        vocalsPath: null,
+        instrumentalPath: null,
+        originalPath: '/tmp/original.opus',
+      );
+      expect(engine.state.resumeMainAfterTts, isFalse);
     });
   });
 }

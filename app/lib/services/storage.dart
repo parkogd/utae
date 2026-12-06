@@ -56,6 +56,34 @@ class UtaePackageException implements Exception {
   String toString() => message;
 }
 
+/// 批量笔记合并结果摘要（供离线导入与局域网双向同步复用）。
+class NotesMergeSummary {
+  final int updatedCount;
+  final int skippedCount;
+
+  /// 所有本地严格更新于传入（或传入未包含）的笔记，供局域网同步双向回传。
+  final Map<String, UserNotes> newerLocalNotes;
+
+  const NotesMergeSummary({
+    required this.updatedCount,
+    required this.skippedCount,
+    this.newerLocalNotes = const {},
+  });
+}
+
+/// 离线笔记备份结果摘要。
+class NotesBackupSummary {
+  final String filePath;
+  final int noteCount;
+  final String exportedAt;
+
+  const NotesBackupSummary({
+    required this.filePath,
+    required this.noteCount,
+    required this.exportedAt,
+  });
+}
+
 /// 外部数据目录（Utae_Data）管理服务：
 /// - 严格遵守动静分离：`songs/` 仅在导入 `.utae` 时写入，日常练唱绝不修改；
 ///   所有个人偏好与手动对轴均写入 `user_data/notes/{song_id}.json`。
@@ -334,12 +362,208 @@ class StorageService {
   }
 
   /// 原子持久化单曲个人学习记录到 `user_data/notes/{song_id}.json`。
-  Future<void> saveUserNotes(UserNotes notes) async {
+  /// [preserveUpdatedAt] 为 true 时保留原有时间戳（用于同步/备份合并，避免覆盖真实修改时间）。
+  Future<void> saveUserNotes(
+    UserNotes notes, {
+    bool preserveUpdatedAt = false,
+  }) async {
     final targetPath = _notesFilePath(notes.songId);
-    final updated = notes.copyWith(updatedAt: UserNotes.utcNowIso());
+    final updated = preserveUpdatedAt && notes.updatedAt.trim().isNotEmpty
+        ? notes
+        : notes.copyWith(updatedAt: UserNotes.utcNowIso());
     const encoder = JsonEncoder.withIndent('  ');
     await _atomicWriteText(targetPath, '${encoder.convert(updated.toJson())}\n');
   }
+
+  /// 扫描 `{dataDir}/user_data/notes/*.json`，批量读取全部合法个人笔记（损坏文件容错跳过）。
+  Future<Map<String, UserNotes>> loadAllUserNotes() async {
+    final notesDir = Directory(p.join(_requireDataDir(), 'user_data', 'notes'));
+    if (!notesDir.existsSync()) {
+      return const {};
+    }
+    final result = <String, UserNotes>{};
+    await for (final entity in notesDir.list(followLinks: false)) {
+      if (entity is! File) continue;
+      final name = p.basename(entity.path);
+      if (name.startsWith('.') || !name.endsWith('.json')) continue;
+      try {
+        final raw = await entity.readAsString(encoding: utf8);
+        if (raw.trim().isEmpty) continue;
+        final decoded = jsonDecode(raw);
+        if (decoded is! Map<String, dynamic>) continue;
+        var note = UserNotes.fromJson(decoded);
+        final fallbackId = name.substring(0, name.length - 5);
+        final songId = note.songId.trim().isNotEmpty ? note.songId.trim() : fallbackId;
+        if (!RegExp(r'^[a-zA-Z0-9_-]+$').hasMatch(songId)) continue;
+        if (note.songId != songId) {
+          note = note.copyWith(songId: songId, updatedAt: note.updatedAt);
+        }
+        result[songId] = note;
+      } catch (_) {
+        // 单个笔记文件损坏时容错跳过，不阻塞其他笔记读取
+      }
+    }
+    return result;
+  }
+
+  /// 判断传入笔记是否严格新于本地笔记（基于 `updatedAt` UTC 毫秒比较，解析失败时按字典序回退）。
+  static bool isIncomingNoteNewer(UserNotes incoming, UserNotes? local) {
+    if (local == null) return true;
+    final incomingRaw = incoming.updatedAt.trim();
+    final localRaw = local.updatedAt.trim();
+    if (incomingRaw.isEmpty) return false;
+    if (localRaw.isEmpty) return true;
+
+    final incomingDt = DateTime.tryParse(incomingRaw);
+    final localDt = DateTime.tryParse(localRaw);
+    if (incomingDt != null && localDt != null) {
+      return incomingDt.toUtc().millisecondsSinceEpoch >
+          localDt.toUtc().millisecondsSinceEpoch;
+    }
+    return incomingRaw.compareTo(localRaw) > 0;
+  }
+
+  /// 按 `updatedAt` 智能双向合并传入笔记：
+  /// - 本地不存在或传入更晚 → 原子写入本地（保留原 `updatedAt`），计入 `updatedCount`；
+  /// - 否则保留本地，计入 `skippedCount`；
+  /// - 同时收集所有「本地严格更新于传入，或传入未包含」的笔记返回，供局域网同步回传。
+  Future<NotesMergeSummary> mergeIncomingNotes(
+    Map<String, UserNotes> incoming,
+  ) async {
+    final localNotes = Map<String, UserNotes>.from(await loadAllUserNotes());
+    var updatedCount = 0;
+    var skippedCount = 0;
+    final newerLocalNotes = <String, UserNotes>{};
+
+    for (final entry in incoming.entries) {
+      final songId = entry.key.trim();
+      if (!RegExp(r'^[a-zA-Z0-9_-]+$').hasMatch(songId)) {
+        skippedCount++;
+        continue;
+      }
+      final note = entry.value.songId == songId
+          ? entry.value
+          : entry.value.copyWith(
+              songId: songId,
+              updatedAt: entry.value.updatedAt,
+            );
+      final local = localNotes[songId];
+      if (isIncomingNoteNewer(note, local)) {
+        await saveUserNotes(note, preserveUpdatedAt: true);
+        localNotes[songId] = note;
+        updatedCount++;
+      } else {
+        skippedCount++;
+        if (local != null && isIncomingNoteNewer(local, note)) {
+          newerLocalNotes[songId] = local;
+        }
+      }
+    }
+
+    for (final entry in localNotes.entries) {
+      if (!incoming.containsKey(entry.key)) {
+        newerLocalNotes[entry.key] = entry.value;
+      }
+    }
+
+    return NotesMergeSummary(
+      updatedCount: updatedCount,
+      skippedCount: skippedCount,
+      newerLocalNotes: Map.unmodifiable(newerLocalNotes),
+    );
+  }
+
+  /// 导出全部本地笔记为标准离线备份 JSON（原子落盘）。
+  Future<File> exportNotesBackup(String outputFilePath) async {
+    final notes = await loadAllUserNotes();
+    final exportedAt = DateTime.now().toUtc().toIso8601String();
+    final payload = <String, dynamic>{
+      'schema_version': 1,
+      'app': 'utae',
+      'exported_at': exportedAt,
+      'notes': notes.map((songId, note) => MapEntry(songId, note.toJson())),
+    };
+    const encoder = JsonEncoder.withIndent('  ');
+    await _atomicWriteText(outputFilePath, '${encoder.convert(payload)}\n');
+    return File(outputFilePath);
+  }
+
+  /// 导入离线笔记备份 JSON，并按 `updatedAt` 智能合并（绝不粗暴覆盖本地更新的笔记）。
+  Future<NotesMergeSummary> importNotesBackup(String inputFilePath) async {
+    final file = File(inputFilePath);
+    if (!file.existsSync()) {
+      throw FileSystemException('找不到笔记备份文件', inputFilePath);
+    }
+    final raw = await file.readAsString(encoding: utf8);
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map<String, dynamic>) {
+      throw const FormatException('笔记备份文件格式无效：根节点必须为 JSON 对象');
+    }
+    final rawNotes = decoded['notes'];
+    if (rawNotes is! Map) {
+      throw const FormatException('笔记备份文件格式无效：缺少 notes 对象');
+    }
+
+    final incoming = <String, UserNotes>{};
+    rawNotes.forEach((key, value) {
+      if (key is String && value is Map) {
+        final noteMap = Map<String, dynamic>.from(value);
+        var note = UserNotes.fromJson(noteMap);
+        if (note.songId.trim().isEmpty) {
+          note = note.copyWith(songId: key, updatedAt: note.updatedAt);
+        }
+        incoming[key] = note;
+      }
+    });
+
+    return mergeIncomingNotes(incoming);
+  }
+
+  /// 将单首歌曲目录打包为标准单文件 `.utae` (ZIP)，原子写入至 [outputFilePath]。
+  Future<File> exportSongAsUtae(String songId, String outputFilePath) async {
+    final safeId = songId.trim();
+    if (!RegExp(r'^[a-zA-Z0-9_-]+$').hasMatch(safeId)) {
+      throw UtaePackageException('非法的 song_id：$songId');
+    }
+    final dirPath = songDirPath(safeId);
+    final dir = Directory(dirPath);
+    final dataFile = File(p.join(dirPath, 'song_data.json'));
+    if (!dir.existsSync() || !dataFile.existsSync()) {
+      throw UtaePackageException('找不到歌曲目录或 song_data.json：$safeId');
+    }
+
+    final archive = Archive();
+    final baseNorm = p.normalize(dir.absolute.path);
+    await for (final entity in dir.list(recursive: true, followLinks: false)) {
+      if (entity is! File) continue;
+      final fileName = p.basename(entity.path);
+      if (fileName.startsWith('.')) continue;
+      final absPath = p.normalize(entity.absolute.path);
+      if (!p.isWithin(baseNorm, absPath)) continue;
+      final relPath = p.relative(absPath, from: baseNorm).replaceAll('\\', '/');
+      final bytes = await entity.readAsBytes();
+      archive.addFile(ArchiveFile(relPath, bytes.length, bytes));
+    }
+
+    final encoded = ZipEncoder().encode(archive);
+    if (encoded == null) {
+      throw UtaePackageException('打包 .utae 压缩包失败：$safeId');
+    }
+
+    final target = File(outputFilePath);
+    await target.parent.create(recursive: true);
+    final tmp = File('$outputFilePath.tmp');
+    await tmp.writeAsBytes(encoded, flush: true);
+    if (target.existsSync()) {
+      await target.delete();
+    }
+    await tmp.rename(target.path);
+    return target;
+  }
+
+  /// [importUtaeFile] 的简短别名，便于同步客户端等调用方使用。
+  Future<SongData> importUtae(String utaeFilePath) =>
+      importUtaeFile(utaeFilePath);
 
   /// 校验并安全解包单文件 `.utae` (ZIP) 至 `{data_dir}/songs/{song_id}/`，防路径穿越（Zip Slip）。
   Future<SongData> importUtaeFile(String utaeFilePath) async {

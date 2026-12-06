@@ -155,6 +155,7 @@ class AudioEngineState {
 
   final bool isTtsPlaying;
   final bool pauseMainOnTts;
+  final bool resumeMainAfterTts;
 
   const AudioEngineState({
     this.isReady = false,
@@ -176,6 +177,7 @@ class AudioEngineState {
     this.abEndLineIndex,
     this.isTtsPlaying = false,
     this.pauseMainOnTts = false,
+    this.resumeMainAfterTts = true,
   });
 
   bool get isDualTrack => audioMode != 'single';
@@ -203,6 +205,7 @@ class AudioEngineState {
     int? abEndLineIndex,
     bool? isTtsPlaying,
     bool? pauseMainOnTts,
+    bool? resumeMainAfterTts,
   }) {
     return AudioEngineState(
       isReady: isReady ?? this.isReady,
@@ -227,6 +230,7 @@ class AudioEngineState {
           clearAbRange ? null : (abEndLineIndex ?? this.abEndLineIndex),
       isTtsPlaying: isTtsPlaying ?? this.isTtsPlaying,
       pauseMainOnTts: pauseMainOnTts ?? this.pauseMainOnTts,
+      resumeMainAfterTts: resumeMainAfterTts ?? this.resumeMainAfterTts,
     );
   }
 }
@@ -344,6 +348,7 @@ class AudioEngine extends ChangeNotifier {
       speed: clampedSpeed,
       preRollMs: _state.preRollMs,
       pauseMainOnTts: _state.pauseMainOnTts,
+      resumeMainAfterTts: _state.resumeMainAfterTts,
     );
     notifyListeners();
 
@@ -706,6 +711,11 @@ class AudioEngine extends ChangeNotifier {
     notifyListeners();
   }
 
+  void setResumeMainAfterTts(bool value) {
+    _state = _state.copyWith(resumeMainAfterTts: value);
+    notifyListeners();
+  }
+
   /// 开启单句循环（自动叠加 preRollMs 吸气缓冲）并立即跳转起播。
   Future<void> startSingleLineLoop({
     required int lineIndex,
@@ -860,7 +870,7 @@ class AudioEngine extends ChangeNotifier {
 
     if (_state.isReady) {
       if (_state.pauseMainOnTts) {
-        if (_wasPlayingBeforeTts) {
+        if (_wasPlayingBeforeTts && _state.resumeMainAfterTts) {
           await play();
         }
       } else {

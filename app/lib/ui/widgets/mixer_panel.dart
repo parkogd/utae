@@ -12,6 +12,8 @@ class MixerPanel extends StatelessWidget {
   final bool compact;
   final bool showTransport;
   final bool showMixerAndSpeed;
+  final ValueChanged<bool>? onPauseMainOnTtsChanged;
+  final ValueChanged<bool>? onResumeMainAfterTtsChanged;
 
   const MixerPanel({
     super.key,
@@ -21,6 +23,8 @@ class MixerPanel extends StatelessWidget {
     this.compact = false,
     this.showTransport = false,
     this.showMixerAndSpeed = true,
+    this.onPauseMainOnTtsChanged,
+    this.onResumeMainAfterTtsChanged,
   });
 
   static String _fmt(Duration d) {
@@ -362,7 +366,7 @@ class MixerPanel extends StatelessWidget {
                   ],
                 ),
               ),
-            if (!compact)
+            if (!compact) ...[
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
                 dense: true,
@@ -379,8 +383,45 @@ class MixerPanel extends StatelessWidget {
                   style: TextStyle(fontSize: 11, color: palette.textSecondary),
                 ),
                 value: st.pauseMainOnTts,
-                onChanged: engine.setPauseMainOnTts,
+                onChanged:
+                    onPauseMainOnTtsChanged ?? engine.setPauseMainOnTts,
               ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                title: Text(
+                  '朗读结束后保持暂停',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    color: st.pauseMainOnTts
+                        ? palette.textPrimary
+                        : palette.textMuted,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+                subtitle: Text(
+                  '开启后点词/单句朗读将直接暂停主音乐，读完不会自动继续播放',
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: st.pauseMainOnTts
+                        ? palette.textSecondary
+                        : palette.textMuted,
+                  ),
+                ),
+                value: !st.resumeMainAfterTts,
+                onChanged: st.pauseMainOnTts
+                    ? (keepPaused) {
+                        final resumeAfter = !keepPaused;
+                        final callback = onResumeMainAfterTtsChanged;
+                        if (callback != null) {
+                          callback(resumeAfter);
+                        } else {
+                          engine.setResumeMainAfterTts(resumeAfter);
+                        }
+                      }
+                    : null,
+              ),
+            ],
           ],
         );
       },
