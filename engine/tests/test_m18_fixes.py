@@ -911,3 +911,184 @@ def test_inspect_media_retries_direct_on_proxy_error(monkeypatch) -> None:
     assert info["duration_sec"] == 261.5
     assert info["source_type"] == "url"
     assert info["thumbnail_url"] == "https://example.com/thumb.jpg"
+
+
+# ---------------------------------------------------------------------------
+# 11. ModelScope 国内模型镜像加速下载与离线缓存校验
+# ---------------------------------------------------------------------------
+
+
+def test_ensure_demucs_model_cached_downloads_and_verifies_sha256(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """模拟 ModelScope 下载 Demucs 权重：校验 SHA256、落盘、上报进度且二次命中缓存。"""
+    import hashlib
+
+    from core import model_cache
+
+    torch_home = tmp_path / "torch_cache"
+    monkeypatch.setenv("TORCH_HOME", str(torch_home))
+
+    payload = b"D" * (1024 * 1024 + 32)
+    sha_prefix = hashlib.sha256(payload).hexdigest()[:8]
+    ckpt_name = "955717e8-8726e21a.th"
+    monkeypatch.setitem(
+        model_cache.DEMUCS_MODEL_CHECKPOINTS,
+        "htdemucs",
+        [(ckpt_name, sha_prefix)],
+    )
+
+    requested_urls: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        assert str(request.url) == f"{model_cache.MODELSCOPE_DEMUCS_BASE_URL}/{ckpt_name}"
+        return httpx.Response(
+            200,
+            content=payload,
+            headers={"Content-Length": str(len(payload))},
+        )
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        model_cache.httpx,
+        "Client",
+        lambda *a, **kw: real_client(*a, transport=httpx.MockTransport(_handler), **kw),
+    )
+
+    progress_events: list[tuple[float, str]] = []
+    ok = model_cache.ensure_demucs_model_cached(
+        "htdemucs",
+        use_cn_mirror=True,
+        on_progress=lambda ratio, msg: progress_events.append((ratio, msg)),
+    )
+
+    target_file = torch_home / "hub" / "checkpoints" / ckpt_name
+    assert ok is True
+    assert target_file.is_file()
+    assert target_file.read_bytes() == payload
+    assert not target_file.with_name(f"{ckpt_name}.part").exists()
+    assert len(requested_urls) == 1
+    assert progress_events
+    assert progress_events[-1][0] == pytest.approx(1.0)
+    assert "正在从国内镜像下载人声分离模型..." in progress_events[-1][1]
+
+    # 二次调用直接命中本地缓存，不再发起网络请求
+    ok_again = model_cache.ensure_demucs_model_cached("htdemucs", use_cn_mirror=True)
+    assert ok_again is True
+    assert len(requested_urls) == 1
+
+
+def test_ensure_demucs_model_cached_rejects_bad_sha256(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """SHA256 校验失败时必须删除 .part 临时文件并返回 False。"""
+    from core import model_cache
+
+    torch_home = tmp_path / "torch_cache"
+    monkeypatch.setenv("TORCH_HOME", str(torch_home))
+
+    ckpt_name = "955717e8-8726e21a.th"
+    monkeypatch.setitem(
+        model_cache.DEMUCS_MODEL_CHECKPOINTS,
+        "htdemucs",
+        [(ckpt_name, "00000000")],
+    )
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        bad_payload = b"corrupted-checkpoint-bytes" * 64
+        return httpx.Response(
+            200,
+            content=bad_payload,
+            headers={"Content-Length": str(len(bad_payload))},
+        )
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        model_cache.httpx,
+        "Client",
+        lambda *a, **kw: real_client(*a, transport=httpx.MockTransport(_handler), **kw),
+    )
+
+    ok = model_cache.ensure_demucs_model_cached("htdemucs", use_cn_mirror=True)
+    target_file = torch_home / "hub" / "checkpoints" / ckpt_name
+    assert ok is False
+    assert not target_file.exists()
+    assert not target_file.with_name(f"{ckpt_name}.part").exists()
+
+
+def test_ensure_whisper_model_cached_downloads_from_modelscope(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """模拟 ModelScope repo/files API 与流式下载 Whisper 模型，并验证二次命中本地目录。"""
+    from core import model_cache
+
+    config_bytes = b'{"model_type": "whisper"}'
+    tokenizer_bytes = b'{"version": "1.0"}'
+    model_bytes = b"W" * (1024 * 1024 + 64)
+    repo = model_cache.MODELSCOPE_WHISPER_REPOS["large-v3-turbo"]
+
+    requested_urls: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        requested_urls.append(url)
+        if url == f"https://modelscope.cn/api/v1/models/{repo}/repo/files":
+            return httpx.Response(
+                200,
+                json={
+                    "Code": 200,
+                    "Data": {
+                        "Files": [
+                            {"Name": "subdir", "Path": "subdir", "Type": "tree", "Size": 0},
+                            {"Name": ".gitattributes", "Path": ".gitattributes", "Type": "blob", "Size": 16},
+                            {"Name": "README.md", "Path": "README.md", "Type": "blob", "Size": 32},
+                            {"Name": "configuration.json", "Path": "configuration.json", "Type": "blob", "Size": 24},
+                            {"Name": "config.json", "Path": "config.json", "Type": "blob", "Size": len(config_bytes)},
+                            {"Name": "tokenizer.json", "Path": "tokenizer.json", "Type": "blob", "Size": len(tokenizer_bytes)},
+                            {"Name": "model.bin", "Path": "model.bin", "Type": "blob", "Size": len(model_bytes)},
+                        ]
+                    },
+                },
+            )
+        if url == f"https://modelscope.cn/models/{repo}/resolve/master/config.json":
+            return httpx.Response(200, content=config_bytes, headers={"Content-Length": str(len(config_bytes))})
+        if url == f"https://modelscope.cn/models/{repo}/resolve/master/tokenizer.json":
+            return httpx.Response(200, content=tokenizer_bytes, headers={"Content-Length": str(len(tokenizer_bytes))})
+        if url == f"https://modelscope.cn/models/{repo}/resolve/master/model.bin":
+            return httpx.Response(200, content=model_bytes, headers={"Content-Length": str(len(model_bytes))})
+        raise AssertionError(f"意外请求了不应下载的 URL: {url}")
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        model_cache.httpx,
+        "Client",
+        lambda *a, **kw: real_client(*a, transport=httpx.MockTransport(_handler), **kw),
+    )
+
+    progress_events: list[tuple[float, str]] = []
+    local_dir = model_cache.ensure_whisper_model_cached(
+        "large-v3-turbo",
+        data_dir=tmp_path,
+        use_cn_mirror=True,
+        on_progress=lambda ratio, msg: progress_events.append((ratio, msg)),
+    )
+
+    expected_dir = tmp_path / "models" / "whisper" / "large-v3-turbo"
+    assert local_dir == expected_dir
+    assert (expected_dir / "config.json").read_bytes() == config_bytes
+    assert (expected_dir / "tokenizer.json").read_bytes() == tokenizer_bytes
+    assert (expected_dir / "model.bin").read_bytes() == model_bytes
+    assert len(requested_urls) == 4
+    assert progress_events
+    assert progress_events[-1][0] == pytest.approx(1.0)
+    assert "正在从国内镜像下载语音对齐模型..." in progress_events[-1][1]
+
+    # 二次调用直接命中本地完整目录，不再触发网络请求
+    local_dir_again = model_cache.ensure_whisper_model_cached(
+        "large-v3-turbo",
+        data_dir=tmp_path,
+        use_cn_mirror=True,
+    )
+    assert local_dir_again == expected_dir
+    assert len(requested_urls) == 4

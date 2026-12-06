@@ -100,15 +100,40 @@ logger = logging.getLogger(__name__)
 def _build_separator(config: EngineConfig, data_dir: Path, audio_profile: str) -> SeparationBackend:
     if audio_profile == "local_cuda":
         # 走模块级 DemucsSeparator 保持既有 monkeypatch 测试 100% 兼容
-        return DemucsSeparator(config.demucs, ffmpeg_path=config.ffmpeg_path, force_cpu=False)
-    return create_separation_backend(config, data_dir=data_dir, audio_profile=audio_profile)
+        return DemucsSeparator(
+            config.demucs,
+            ffmpeg_path=config.ffmpeg_path,
+            force_cpu=False,
+            use_cn_mirror=config.use_cn_mirror,
+        )
+    return create_separation_backend(
+        config,
+        data_dir=data_dir,
+        audio_profile=audio_profile,
+        use_cn_mirror=config.use_cn_mirror,
+    )
 
 
-def _build_aligner(config: EngineConfig, audio_profile: str) -> AlignmentBackend:
+def _build_aligner(
+    config: EngineConfig,
+    audio_profile: str,
+    *,
+    data_dir: Path | None = None,
+) -> AlignmentBackend:
     if audio_profile == "local_cuda":
         # 走模块级 VocalAligner 保持既有 monkeypatch 测试 100% 兼容
-        return VocalAligner(config.whisper, force_cpu=False)
-    return create_alignment_backend(config, audio_profile=audio_profile)
+        return VocalAligner(
+            config.whisper,
+            force_cpu=False,
+            data_dir=data_dir,
+            use_cn_mirror=config.use_cn_mirror,
+        )
+    return create_alignment_backend(
+        config,
+        audio_profile=audio_profile,
+        data_dir=data_dir,
+        use_cn_mirror=config.use_cn_mirror,
+    )
 
 
 def _build_analyzer(config: EngineConfig, data_dir: Path, analysis_profile: str) -> AnalysisBackend:
@@ -236,6 +261,7 @@ async def process_single_job(
         # ------------------------------------------------------------------
         # Step 2: 可插拔人声/伴奏分离（或单轨归一化） (0.18 -> 0.48)
         # ------------------------------------------------------------------
+        reporter.emit(job_id, "separating", 0.19, "正在准备人声分离...")
         sep_result = await asyncio.to_thread(
             separator.separate,
             media.audio_path,
@@ -419,7 +445,7 @@ async def run_batch_jobs(
 
     # 预先按默认配置构造，确保与既有单测（即使首曲缺词也会校验 unload）行为一致
     default_sep = _build_separator(config, data_dir, config.audio_profile)
-    default_align = _build_aligner(config, config.audio_profile)
+    default_align = _build_aligner(config, config.audio_profile, data_dir=data_dir)
     sep_cache[config.audio_profile] = default_sep
     align_cache[config.audio_profile] = default_align
 
@@ -434,7 +460,7 @@ async def run_batch_jobs(
             if eff_audio not in sep_cache:
                 sep_cache[eff_audio] = _build_separator(config, data_dir, eff_audio)
             if eff_audio not in align_cache:
-                align_cache[eff_audio] = _build_aligner(config, eff_audio)
+                align_cache[eff_audio] = _build_aligner(config, eff_audio, data_dir=data_dir)
 
             analyzer: AnalysisBackend | None = None
             if eff_analysis != "cloud_llm":

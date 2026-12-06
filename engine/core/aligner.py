@@ -17,6 +17,7 @@ from rapidfuzz import fuzz
 
 from core import ensure_cuda_dll_paths
 from core.lyrics_fetcher import RawLyricLine, TimedWord
+from core.model_cache import ensure_whisper_model_cached
 from core.models import (
     AlignmentQuality,
     CloudAudioConfig,
@@ -1719,9 +1720,18 @@ def align_tokens_for_line(
 class VocalAligner:
     """可复用的本地 faster-whisper 纯人声听写与对齐器（按硬件自动选 CUDA/CPU 与模型尺寸）。"""
 
-    def __init__(self, config: WhisperConfig, *, force_cpu: bool = False) -> None:
+    def __init__(
+        self,
+        config: WhisperConfig,
+        *,
+        force_cpu: bool = False,
+        data_dir: str | Path | None = None,
+        use_cn_mirror: bool = True,
+    ) -> None:
         self._config = config
         self._force_cpu = force_cpu
+        self._data_dir = data_dir
+        self._use_cn_mirror = use_cn_mirror
         self._model = None
         self.uses_gpu_vram: bool = (not force_cpu) and config.device.startswith("cuda")
 
@@ -1744,7 +1754,10 @@ class VocalAligner:
             model_size = "small"
         return "cpu", "int8", model_size
 
-    def _ensure_loaded(self) -> None:
+    def _ensure_loaded(
+        self,
+        on_progress: Callable[[float, str], None] | None = None,
+    ) -> None:
         if self._model is not None:
             return
         ensure_cuda_dll_paths()
@@ -1753,14 +1766,32 @@ class VocalAligner:
         device, compute_type, model_size = self._resolve_device_and_model()
         self.uses_gpu_vram = device == "cuda"
 
+        dl_progress: Callable[[float, str], None] | None = None
+        if on_progress is not None:
+            on_progress(0.02, f"正在准备语音对齐模型 ({model_size})...")
+
+            def _map_dl_progress(ratio: float, msg: str) -> None:
+                clamped = max(0.0, min(1.0, ratio))
+                on_progress(0.02 + 0.08 * clamped, msg)
+
+            dl_progress = _map_dl_progress
+
+        local_model_dir = ensure_whisper_model_cached(
+            model_size,
+            data_dir=self._data_dir,
+            use_cn_mirror=self._use_cn_mirror,
+            on_progress=dl_progress,
+        )
+        model_ref = str(local_model_dir) if local_model_dir is not None else model_size
+
         logger.info(
             "正在加载 faster-whisper 模型 %s (device=%s, compute_type=%s)...",
-            model_size,
+            model_ref,
             device,
             compute_type,
         )
         self._model = WhisperModel(
-            model_size,
+            model_ref,
             device=device,
             compute_type=compute_type,
         )
@@ -1773,7 +1804,7 @@ class VocalAligner:
         on_progress: Callable[[float, str], None] | None = None,
     ) -> list[WhisperWord]:
         """在纯人声轨上提取带毫秒时间戳的词级听写结果。"""
-        self._ensure_loaded()
+        self._ensure_loaded(on_progress=on_progress)
         assert self._model is not None
 
         if on_progress:
@@ -1940,13 +1971,25 @@ def create_alignment_backend(
     config: EngineConfig,
     *,
     audio_profile: str | None = None,
+    data_dir: str | Path | None = None,
+    use_cn_mirror: bool = True,
 ) -> AlignmentBackend:
     """根据 audio_profile 创建对应的对齐后端实例。"""
     profile = audio_profile or config.audio_profile
     if profile == "local_cuda":
-        return VocalAligner(config.whisper, force_cpu=False)
+        return VocalAligner(
+            config.whisper,
+            force_cpu=False,
+            data_dir=data_dir,
+            use_cn_mirror=use_cn_mirror,
+        )
     if profile in {"local_directml", "local_cpu"}:
-        return VocalAligner(config.whisper, force_cpu=True)
+        return VocalAligner(
+            config.whisper,
+            force_cpu=True,
+            data_dir=data_dir,
+            use_cn_mirror=use_cn_mirror,
+        )
     if profile == "cloud_full":
         return CloudWhisperAligner(config.cloud_audio)
     if profile == "lite_single":

@@ -25,7 +25,7 @@ from core.audio_utils import (
     normalize_single_track,
     probe_audio_info,
 )
-from core.model_cache import get_model_cache_paths
+from core.model_cache import ensure_demucs_model_cached, get_model_cache_paths
 from core.models import AudioMode, CloudAudioConfig, DemucsConfig, EngineConfig
 
 logger = logging.getLogger(__name__)
@@ -76,15 +76,20 @@ class DemucsSeparator:
         ffmpeg_path: str = "",
         *,
         force_cpu: bool = False,
+        use_cn_mirror: bool = True,
     ) -> None:
         self._config = config
         self._ffmpeg_path = ffmpeg_path
         self._force_cpu = force_cpu
+        self._use_cn_mirror = use_cn_mirror
         self._model = None
         self._device: str = "cpu"
         self.uses_gpu_vram: bool = (not force_cpu) and config.device.startswith("cuda")
 
-    def _ensure_loaded(self) -> None:
+    def _ensure_loaded(
+        self,
+        on_progress: Callable[[float, str], None] | None = None,
+    ) -> None:
         if self._model is not None:
             return
         import torch
@@ -99,6 +104,22 @@ class DemucsSeparator:
         self.uses_gpu_vram = self._device.startswith("cuda")
         if (not self._force_cpu) and self._config.device.startswith("cuda") and not want_cuda:
             logger.warning("未检测到可用 CUDA，Demucs 将回退到 CPU 模式。")
+
+        dl_progress: Callable[[float, str], None] | None = None
+        if on_progress is not None:
+            on_progress(0.01, f"正在准备人声分离模型 ({self._config.model_name})...")
+
+            def _map_dl_progress(ratio: float, msg: str) -> None:
+                clamped = max(0.0, min(1.0, ratio))
+                on_progress(0.01 + 0.04 * clamped, msg)
+
+            dl_progress = _map_dl_progress
+
+        ensure_demucs_model_cached(
+            self._config.model_name,
+            use_cn_mirror=self._use_cn_mirror,
+            on_progress=dl_progress,
+        )
 
         logger.info("正在加载 Demucs 模型 %s (%s)...", self._config.model_name, self._device)
         model = get_model(self._config.model_name)
@@ -118,7 +139,7 @@ class DemucsSeparator:
         import torch
         from demucs.apply import apply_model
 
-        self._ensure_loaded()
+        self._ensure_loaded(on_progress=on_progress)
         assert self._model is not None
 
         out_dir = Path(output_dir)
@@ -733,13 +754,24 @@ def create_separation_backend(
     *,
     data_dir: str | Path,
     audio_profile: str | None = None,
+    use_cn_mirror: bool = True,
 ) -> SeparationBackend:
     """根据 audio_profile 创建对应的人声分离后端实例。"""
     profile = audio_profile or config.audio_profile
     if profile == "local_cuda":
-        return DemucsSeparator(config.demucs, ffmpeg_path=config.ffmpeg_path, force_cpu=False)
+        return DemucsSeparator(
+            config.demucs,
+            ffmpeg_path=config.ffmpeg_path,
+            force_cpu=False,
+            use_cn_mirror=use_cn_mirror,
+        )
     if profile == "local_cpu":
-        return DemucsSeparator(config.demucs, ffmpeg_path=config.ffmpeg_path, force_cpu=True)
+        return DemucsSeparator(
+            config.demucs,
+            ffmpeg_path=config.ffmpeg_path,
+            force_cpu=True,
+            use_cn_mirror=use_cn_mirror,
+        )
     if profile == "local_directml":
         return LocalONNXDirectMLSeparator(
             config.demucs, data_dir=data_dir, ffmpeg_path=config.ffmpeg_path
