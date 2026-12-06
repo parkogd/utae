@@ -291,8 +291,8 @@ class _SettingsPageState extends State<SettingsPage> {
                 children: [
                   Text(
                     isRepair
-                        ? '将打开独立窗口重新同步并修复默认组件（Python 3.11 独立环境、语音识别与人声分离组件），不会影响电脑上已有的其他软件，也不会删除你的歌曲和练唱记录。'
-                        : '程序将打开独立窗口，自动安装制歌所需的 Python 3.11 独立环境和语音识别、人声分离组件，并按你的显卡自动选择加速模式。整个过程不会影响电脑上已有的其他软件，大约需要几分钟。',
+                        ? '将打开独立窗口重新同步并修复默认组件（Python 3.11 独立环境、语音识别与人声分离组件），不会影响电脑上已有的其他软件，也不会删除你的歌曲和练唱记录。安装前会自动检测你的电脑显卡配置，安装完成后会自动匹配并保存最适合本机的默认档位。'
+                        : '程序将打开独立窗口，自动安装制歌所需的 Python 3.11 独立环境和语音识别、人声分离组件。安装前会自动检测你的电脑显卡配置，安装完成后会自动匹配并保存最适合本机的默认档位。整个过程不会影响电脑上已有的其他软件，大约需要几分钟。',
                     style: TextStyle(
                       fontSize: 13.5,
                       height: 1.5,
@@ -377,6 +377,8 @@ class _SettingsPageState extends State<SettingsPage> {
       }
     }
 
+    final effectiveDataDir = widget.storage.dataDir?.trim();
+
     try {
       await Process.start(
         'cmd',
@@ -386,6 +388,10 @@ class _SettingsPageState extends State<SettingsPage> {
           'Utae 一键安装制歌环境',
           scriptPath,
           if (useCnMirror) '--cn-mirror',
+          if (effectiveDataDir != null && effectiveDataDir.isNotEmpty) ...[
+            '--data-dir',
+            effectiveDataDir,
+          ],
         ],
         workingDirectory: p.dirname(scriptPath),
       );
