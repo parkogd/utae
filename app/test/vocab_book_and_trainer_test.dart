@@ -158,10 +158,10 @@ void main() {
 
     test('exportNotesBackup / importNotesBackup 往返包含 vocab_book 且兼容旧备份',
         () async {
-      final note = UserNotes(
+      const note = UserNotes(
         songId: 'song_01',
         updatedAt: '2026-12-06T09:00:00Z',
-        starredLines: const ['l_001'],
+        starredLines: ['l_001'],
       );
       await storage.saveUserNotes(note, preserveUpdatedAt: true);
 
