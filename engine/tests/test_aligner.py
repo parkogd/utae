@@ -692,3 +692,61 @@ def test_align_plain_text_lyrics_anchors_uneven_whisper_windows() -> None:
     assert drafts[2].start_ms == 30_000
     assert drafts[2].end_ms == 34_000
     assert drafts[0].end_ms <= drafts[1].start_ms <= drafts[1].end_ms <= drafts[2].start_ms <= drafts[2].end_ms
+
+
+def test_local_refine_shifts_end_ms_and_never_collapses_line_to_300ms() -> None:
+    """回归测试（群青赞歌实测场景）：局部精校后移句首时必须同步更新句尾，绝不压成 300ms 残废句。"""
+    # 前两句旧 LRC 比真实人声早约 1710ms；后三句与人声零偏移，确保全局 offset_ms 稳定为 0，
+    # 专门验证 _refine_timed_drafts_with_whisper 的局部句首/句尾联合精校。
+    lyrics = [
+        RawLyricLine(text="繋がっていたいって", start_ms=22_400, end_ms=24_100),
+        RawLyricLine(text="信じられる言葉", start_ms=24_100, end_ms=25_800),
+        RawLyricLine(text="静かな夜に星が降る", start_ms=30_000, end_ms=33_000),
+        RawLyricLine(text="君の名前を呼んでいる", start_ms=34_000, end_ms=37_000),
+        RawLyricLine(text="朝焼けの空へ駆け出す", start_ms=38_000, end_ms=41_000),
+    ]
+    whisper_words = [
+        # l_001 真实唱词 24110..25830（含轻微尾词同音误听：いたいって -> 抱いて）
+        WhisperWord(text="繋がって", start_ms=24_110, end_ms=25_050),
+        WhisperWord(text="抱いて", start_ms=25_050, end_ms=25_830),
+        # l_002 真实唱词 25830..27490
+        WhisperWord(text="信じられる", start_ms=25_830, end_ms=26_850),
+        WhisperWord(text="言葉", start_ms=26_850, end_ms=27_490),
+        # 后三句零偏移锚点
+        WhisperWord(text="静かな夜に星が降る", start_ms=30_000, end_ms=33_000),
+        WhisperWord(text="君の名前を呼んでいる", start_ms=34_000, end_ms=37_000),
+        WhisperWord(text="朝焼けの空へ駆け出す", start_ms=38_000, end_ms=41_000),
+    ]
+
+    drafts, applied_offset = align_lines(lyrics, whisper_words, duration_ms=60_000)
+    assert abs(applied_offset) <= 200
+
+    # l_001 起点贴近 24110、终点贴近 25830，时长 >= 1400ms（绝不被压成 300ms）
+    assert 23_900 <= drafts[0].start_ms <= 24_300
+    assert 25_600 <= drafts[0].end_ms <= 26_050
+    assert (drafts[0].end_ms - drafts[0].start_ms) >= 1_400
+
+    # l_002 起点贴近 25830、终点贴近 27490，时长 >= 1400ms
+    assert 25_650 <= drafts[1].start_ms <= 26_050
+    assert 27_250 <= drafts[1].end_ms <= 27_700
+    assert (drafts[1].end_ms - drafts[1].start_ms) >= 1_400
+    assert drafts[0].end_ms <= drafts[1].start_ms
+
+    # 逐词对齐后所有 token 均有严格正时长，无 0ms 堆叠
+    tokens_l1 = [
+        TokenItem(surface="繋がって", reading="つながって", romaji="tsunagatte", start_ms=0, end_ms=0),
+        TokenItem(surface="いたい", reading="いたい", romaji="itai", start_ms=0, end_ms=0),
+        TokenItem(surface="って", reading="って", romaji="tte", start_ms=0, end_ms=0),
+    ]
+    tokens_l2 = [
+        TokenItem(surface="信じられる", reading="しんじられる", romaji="shinjirareru", start_ms=0, end_ms=0),
+        TokenItem(surface="言葉", reading="ことば", romaji="kotoba", start_ms=0, end_ms=0),
+    ]
+    for draft, raw_tokens in ((drafts[0], tokens_l1), (drafts[1], tokens_l2)):
+        aligned = align_tokens_for_line(draft, raw_tokens, whisper_words)
+        prev_end = draft.start_ms
+        for tok in aligned:
+            assert tok.end_ms > tok.start_ms, f"发现 0ms 堆叠 token: {tok}"
+            assert draft.start_ms <= tok.start_ms <= tok.end_ms <= draft.end_ms
+            assert tok.start_ms >= prev_end
+            prev_end = tok.end_ms

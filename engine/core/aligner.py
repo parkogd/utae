@@ -398,11 +398,14 @@ def _clamp_yrc_words_to_line(draft: AlignedLineDraft, *, shift_ms: int = 0) -> N
 def _match_line_in_local_window(
     line_text: str,
     win_words: list[WhisperWord],
-) -> tuple[float, int, int] | None:
-    """在局部窗口 Whisper 词流中匹配单句歌词，返回 (覆盖率, matched_start, matched_end)。"""
+    *,
+    duration_ms: int = 0,
+) -> tuple[float, int, int, int, int] | None:
+    """在局部窗口 Whisper 词流中匹配单句歌词，返回 (覆盖率, est_start, est_end, lead_unmatched, tail_unmatched)。"""
     if not win_words:
         return None
-    best: tuple[float, int, int] | None = None
+    win_last_end = max(w.end_ms for w in win_words)
+    best: tuple[float, int, int, int, int] | None = None
     for use_kakasi in (False, True):
         if use_kakasi and _get_kakasi() is None:
             continue
@@ -423,11 +426,39 @@ def _match_line_in_local_window(
         coverage = matched_chars / len(line_norm)
         first_idx = blocks[0].b
         last_idx = blocks[-1].b + blocks[-1].size - 1
-        matched_start = grid_times[first_idx][0]
-        matched_end = grid_times[last_idx][1]
-        if matched_start <= matched_end:
-            if best is None or coverage > best[0]:
-                best = (coverage, matched_start, matched_end)
+        raw_start = grid_times[first_idx][0]
+        raw_end = grid_times[last_idx][1]
+        if raw_start > raw_end:
+            continue
+
+        lead_unmatched = blocks[0].a
+        tail_unmatched = len(line_norm) - (blocks[-1].a + blocks[-1].size)
+        matched_span_chars = (blocks[-1].a + blocks[-1].size) - blocks[0].a
+        if matched_span_chars > 0 and raw_end > raw_start:
+            char_ms = max(90.0, min(380.0, (raw_end - raw_start) / max(1, matched_span_chars)))
+        else:
+            char_ms = 180.0
+
+        if lead_unmatched == 0:
+            est_start = raw_start
+        else:
+            est_start = max(0, raw_start - int(round(lead_unmatched * char_ms)))
+
+        if tail_unmatched == 0:
+            est_end = raw_end
+        else:
+            est_end = raw_end + int(round(tail_unmatched * char_ms))
+            # 若窗口末词紧随在 raw_end 之后且接近外推终点，用窗口末词边界避免过度外推
+            if win_last_end > raw_end and est_end > win_last_end and (est_end - win_last_end) <= 600:
+                est_end = win_last_end
+            if duration_ms > 0:
+                est_end = min(duration_ms, est_end)
+
+        est_end = max(est_start, est_end)
+        if best is None or coverage > best[0] or (
+            coverage == best[0] and (lead_unmatched + tail_unmatched) < (best[3] + best[4])
+        ):
+            best = (coverage, est_start, est_end, lead_unmatched, tail_unmatched)
     return best
 
 
@@ -436,48 +467,65 @@ def _refine_timed_drafts_with_whisper(
     whisper_words: list[WhisperWord],
     duration_ms: int,
 ) -> None:
-    """对带时间戳草稿逐句在 ±2500ms 局部窗口内精校句首并收口长间奏死亮尾。"""
+    """对带时间戳草稿逐句在 ±2800ms 局部窗口内精校句首与句尾，并收口长间奏死亮尾。"""
     if not drafts or not whisper_words:
         return
+    safe_dur = max(0, int(duration_ms))
     for draft in drafts:
         orig_start = draft.start_ms
         orig_end = draft.end_ms
-        orig_dur = orig_end - orig_start
+        orig_dur = max(0, orig_end - orig_start)
         win_words = [
             w
             for w in whisper_words
-            if w.end_ms >= orig_start - 2500 and w.start_ms <= orig_end + 2500
+            if w.end_ms >= orig_start - 2800 and w.start_ms <= orig_end + 2800
         ]
-        matched = _match_line_in_local_window(draft.original, win_words)
+        matched = _match_line_in_local_window(
+            draft.original,
+            win_words,
+            duration_ms=safe_dur,
+        )
         if matched is None:
             continue
-        coverage, matched_start, matched_end = matched
-        if coverage < 0.55 or matched_start > matched_end:
+        coverage, est_start, est_end, _lead_unmatched, tail_unmatched = matched
+        if coverage < 0.50 or est_start > est_end:
             continue
 
-        # 1. 在 |delta_start| <= 2200ms 护栏内微调 start_ms，并同步平移 yrc_words
-        delta_start = matched_start - orig_start
-        if abs(delta_start) <= 2200:
-            new_start = max(0, min(duration_ms, matched_start))
-            actual_shift = new_start - draft.start_ms
-            if actual_shift != 0:
-                draft.start_ms = new_start
-                if draft.end_ms < draft.start_ms + 300:
-                    draft.end_ms = min(duration_ms, draft.start_ms + 300)
-                if draft.yrc_words:
-                    draft.yrc_words = [
-                        TimedWord(
-                            text=yw.text,
-                            start_ms=max(0, min(duration_ms, yw.start_ms + actual_shift)),
-                            end_ms=max(0, min(duration_ms, yw.end_ms + actual_shift)),
-                        )
-                        for yw in draft.yrc_words
-                    ]
+        # 1. 在 |delta_start| <= 2400ms 护栏内精校 start_ms，并同步更新 end_ms（严禁只移句首不移句尾）
+        delta_start = est_start - orig_start
+        if abs(delta_start) <= 2400:
+            new_start = max(0, min(safe_dur, est_start)) if safe_dur > 0 else max(0, est_start)
+            actual_shift = new_start - orig_start
+            shifted_end_raw = orig_end + actual_shift
+            if safe_dur > 0:
+                shifted_end = max(min(safe_dur, new_start + 300), min(safe_dur, shifted_end_raw))
+                whisper_end = max(min(safe_dur, new_start + 300), min(safe_dur, est_end))
+            else:
+                shifted_end = max(new_start + 300, shifted_end_raw)
+                whisper_end = max(new_start + 300, est_end)
 
-        # 2. 原行持续 >= 6000ms 且实际尾词结束远早于 end_ms 时收口，消除长间奏死亮
-        if orig_dur >= 6000 and matched_end + 350 < draft.end_ms:
-            capped_end = max(draft.start_ms + 500, matched_end + 350)
-            draft.end_ms = min(duration_ms, capped_end) if duration_ms > 0 else capped_end
+            new_end = shifted_end
+            if tail_unmatched <= 3 and (whisper_end - new_start) >= 400:
+                if orig_dur >= 6000 and whisper_end + 350 < shifted_end:
+                    # 原行含长间奏死亮尾时收口至真实尾词 + 350ms
+                    capped_end = max(new_start + 500, whisper_end + 350)
+                    new_end = min(safe_dur, capped_end) if safe_dur > 0 else capped_end
+                else:
+                    # 正常演唱行：在合理句长上界内直接采用 Whisper 实测唱完时间
+                    max_allowed_end = new_start + max(orig_dur + 2000, 5000)
+                    if whisper_end <= max_allowed_end:
+                        new_end = whisper_end
+
+            draft.start_ms = new_start
+            draft.end_ms = max(new_start, new_end)
+            if draft.yrc_words:
+                _clamp_yrc_words_to_line(draft, shift_ms=actual_shift)
+        elif orig_dur >= 6000 and tail_unmatched <= 3 and est_end + 350 < draft.end_ms:
+            # 句首超护栏未动，但原行含长间奏死亮尾且尾词可靠时仍收口
+            capped_end = max(draft.start_ms + 500, est_end + 350)
+            draft.end_ms = min(safe_dur, capped_end) if safe_dur > 0 else capped_end
+            if draft.yrc_words:
+                _clamp_yrc_words_to_line(draft)
 
         draft.whisper_heard = _collect_whisper_text_in_window(
             whisper_words, draft.start_ms, draft.end_ms
@@ -617,8 +665,32 @@ def _apply_anchors_and_interpolate(
 
         left_ms = safe_start if seg_l == 0 else tokens[seg_l - 1].end_ms
         right_ms = safe_end if seg_r == n - 1 else tokens[seg_r + 1].start_ms
-        right_ms = max(left_ms, right_ms)
-        _distribute_tokens_by_weight(tokens[seg_l : seg_r + 1], left_ms, right_ms)
+        if right_ms <= left_ms:
+            # 防止句尾/句首未命中 token 因相邻锚点顶满句界而退化为 0ms 堆叠
+            if (
+                seg_r == n - 1
+                and seg_l > 0
+                and (tokens[seg_l - 1].end_ms - tokens[seg_l - 1].start_ms) >= 200
+            ):
+                _distribute_tokens_by_weight(
+                    tokens[seg_l - 1 : seg_r + 1],
+                    tokens[seg_l - 1].start_ms,
+                    safe_end,
+                )
+            elif (
+                seg_l == 0
+                and seg_r + 1 < n
+                and (tokens[seg_r + 1].end_ms - tokens[seg_r + 1].start_ms) >= 200
+            ):
+                _distribute_tokens_by_weight(
+                    tokens[seg_l : seg_r + 2],
+                    safe_start,
+                    tokens[seg_r + 1].end_ms,
+                )
+            else:
+                _distribute_tokens_by_weight(tokens[seg_l : seg_r + 1], left_ms, left_ms)
+        else:
+            _distribute_tokens_by_weight(tokens[seg_l : seg_r + 1], left_ms, right_ms)
 
     _enforce_token_bounds(tokens, safe_start, safe_end)
 
@@ -892,11 +964,21 @@ def align_lines(
             if cur.start_ms < prev.start_ms:
                 shift = prev.end_ms - cur.start_ms
                 cur.start_ms = prev.end_ms
-                if cur.end_ms < cur.start_ms:
-                    cur.end_ms = min(duration_ms, cur.start_ms + 500)
+                cur.end_ms = max(cur.start_ms, min(duration_ms, cur.end_ms + shift))
+                if cur.end_ms < cur.start_ms + 300:
+                    cur.end_ms = min(duration_ms, cur.start_ms + 300)
                 _clamp_yrc_words_to_line(cur, shift_ms=shift)
             elif cur.start_ms < prev.end_ms:
-                prev.end_ms = max(prev.start_ms, cur.start_ms)
+                if cur.start_ms >= prev.start_ms + 300:
+                    prev.end_ms = cur.start_ms
+                else:
+                    # 避免把上一句压扁至 <300ms：保住上一句最小有效时长并顺推当前句起点
+                    prev.end_ms = min(prev.end_ms, max(prev.start_ms + 300, cur.start_ms))
+                    shift = prev.end_ms - cur.start_ms
+                    if shift > 0:
+                        cur.start_ms = prev.end_ms
+                        cur.end_ms = max(cur.start_ms, min(duration_ms, cur.end_ms + shift))
+                        _clamp_yrc_words_to_line(cur, shift_ms=shift)
                 _clamp_yrc_words_to_line(prev)
                 if cur.end_ms < cur.start_ms:
                     cur.end_ms = min(duration_ms, cur.start_ms + 500)

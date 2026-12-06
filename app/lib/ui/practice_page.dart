@@ -167,6 +167,32 @@ class _PracticePageState extends State<PracticePage> {
     _updateNotes(prev, recordUndo: false);
   }
 
+  void _resetAllAlignment() {
+    if (_notes.lyricsOffsetMs == 0 && _notes.lineTimeOverrides.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('当前没有手动对齐记录'),
+          duration: Duration(seconds: 2),
+        ),
+      );
+      return;
+    }
+    final next = _notes.copyWith(
+      lyricsOffsetMs: 0,
+      lineTimeOverrides: const [],
+    );
+    _updateNotes(next, recordUndo: true);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: const Text('已重置全部手动对齐（可点撤销恢复）'),
+        action: SnackBarAction(
+          label: '撤销',
+          onPressed: _undoAlignment,
+        ),
+      ),
+    );
+  }
+
   void _onLineTap(int index) {
     if (index < 0 || index >= _timings.length) return;
     setState(() => _selectedLineIndex = index);
@@ -560,6 +586,8 @@ class _PracticePageState extends State<PracticePage> {
     final offsetText = offsetMs == 0
         ? '0ms'
         : '${offsetMs > 0 ? '+' : ''}${offsetMs}ms';
+    final hasManualAlignment =
+        offsetMs != 0 || _notes.lineTimeOverrides.isNotEmpty;
 
     return Container(
       width: double.infinity,
@@ -622,6 +650,22 @@ class _PracticePageState extends State<PracticePage> {
               onPressed: () =>
                   setState(() => _cascadeAlignMode = !_cascadeAlignMode),
             ),
+            if (hasManualAlignment) ...[
+              const SizedBox(width: 6),
+              OutlinedButton.icon(
+                onPressed: _resetAllAlignment,
+                style: OutlinedButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  foregroundColor: Colors.amberAccent,
+                  side: BorderSide(
+                    color: Colors.amberAccent.withValues(alpha: 0.55),
+                  ),
+                ),
+                icon: const Icon(Icons.restart_alt_rounded, size: 15),
+                label: const Text('重置对齐', style: TextStyle(fontSize: 12)),
+              ),
+            ],
             if (_alignmentUndoStack.isNotEmpty) ...[
               const SizedBox(width: 6),
               TextButton.icon(
