@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -12,6 +13,13 @@ import '../services/engine_runner.dart';
 import '../services/storage.dart';
 import 'theme/utae_theme.dart';
 
+enum _EnvInstallProfile {
+  auto,
+  cuda,
+  cpu,
+  lite,
+}
+
 /// Windows/桌面端专属设置页。
 ///
 /// 包含 4 个分区卡片：
@@ -23,12 +31,14 @@ class SettingsPage extends StatefulWidget {
   final StorageService storage;
   final EngineRunner? engineRunner;
   final bool? isDesktopOverride;
+  final String? setupEnvScriptPathOverride;
 
   const SettingsPage({
     super.key,
     required this.storage,
     this.engineRunner,
     this.isDesktopOverride,
+    this.setupEnvScriptPathOverride,
   });
 
   @override
@@ -252,106 +262,419 @@ class _SettingsPageState extends State<SettingsPage> {
     return null;
   }
 
-  String? _resolveSetupEnvScriptPath() =>
-      _resolveEngineScriptPath('setup_env.bat');
+  String? _resolveSetupEnvScriptPath() {
+    if (!_isDesktop) return null;
+    final overridePath = widget.setupEnvScriptPathOverride?.trim();
+    if (overridePath != null && overridePath.isNotEmpty) {
+      return overridePath;
+    }
+    if (!Platform.isWindows) return null;
+    final candidates = <String>[];
+    final engineDir = _envStatus?.engineDir;
+    if (engineDir != null && engineDir.trim().isNotEmpty) {
+      candidates.add(p.join(engineDir, 'setup_env.ps1'));
+      candidates.add(p.join(engineDir, 'setup_env.bat'));
+    }
+    final exeDir = p.dirname(Platform.resolvedExecutable);
+    if (exeDir.trim().isNotEmpty) {
+      candidates.add(p.join(exeDir, 'engine', 'setup_env.ps1'));
+      candidates.add(p.join(exeDir, 'engine', 'setup_env.bat'));
+    }
+    for (final candidate in candidates) {
+      if (File(candidate).existsSync()) {
+        return candidate;
+      }
+    }
+    return null;
+  }
 
   String? _resolveSetupOllamaScriptPath() =>
       _resolveEngineScriptPath('setup_ollama.bat');
+
+  Widget _buildEnvProfileOptionCard({
+    required Key cardKey,
+    required bool selected,
+    required String title,
+    required String subtitle,
+    required String badgeLabel,
+    required bool isAccentBadge,
+    required UtaePalette palette,
+    required VoidCallback onTap,
+  }) {
+    final badgeBg = isAccentBadge
+        ? (selected ? palette.surfaceCard : palette.accentSoft)
+        : palette.surfaceCard;
+    final badgeFg = isAccentBadge ? palette.accent : palette.textSecondary;
+    final badgeBorder =
+        isAccentBadge ? palette.accentBorder : palette.borderSubtle;
+
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        key: cardKey,
+        borderRadius: BorderRadius.circular(12),
+        onTap: onTap,
+        child: Container(
+          width: double.infinity,
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+          decoration: BoxDecoration(
+            color: selected ? palette.accentSoft : palette.surfaceSubtle,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(
+              color: selected ? palette.accent : palette.borderSubtle,
+              width: selected ? 1.5 : 1,
+            ),
+          ),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(top: 1),
+                child: Icon(
+                  selected
+                      ? Icons.radio_button_checked_rounded
+                      : Icons.radio_button_off_rounded,
+                  size: 20,
+                  color: selected ? palette.accent : palette.textMuted,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Text(
+                          title,
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w700,
+                            color: palette.textPrimary,
+                          ),
+                        ),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: badgeBg,
+                            borderRadius: BorderRadius.circular(20),
+                            border: Border.all(color: badgeBorder),
+                          ),
+                          child: Text(
+                            badgeLabel,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                              color: badgeFg,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      subtitle,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        height: 1.45,
+                        color: palette.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 
   Future<void> _confirmAndRunSetupEnv(
     String scriptPath, {
     bool isRepair = false,
   }) async {
-    if (!_isDesktop || !Platform.isWindows || _busyEngineTask) return;
+    final hasScriptOverride =
+        widget.setupEnvScriptPathOverride?.trim().isNotEmpty ?? false;
+    if (!_isDesktop ||
+        (!Platform.isWindows && !hasScriptOverride) ||
+        _busyEngineTask) {
+      return;
+    }
+    var selectedProfile = _EnvInstallProfile.auto;
     final hasDataDir = widget.storage.hasConfiguredDataDir;
     final recommendedDir =
         hasDataDir ? null : widget.storage.suggestDefaultDataDir();
     var applyRecommendedDir = recommendedDir != null;
     var useCnMirror = true;
+    String? customEnvDir;
 
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) {
         final dialogPalette = UtaePalette.of(ctx);
         return StatefulBuilder(
-          builder: (ctx, setDialogState) => AlertDialog(
-            backgroundColor: dialogPalette.surfaceCard,
-            title: Text(
-              isRepair ? '重新安装或修复环境' : '一键安装制歌环境',
-              style: TextStyle(
-                fontWeight: FontWeight.w700,
-                color: dialogPalette.textPrimary,
+          builder: (ctx, setDialogState) {
+            final configuredDataDir = widget.storage.dataDir?.trim();
+            final String? effectiveDataDirPreview =
+                (configuredDataDir != null && configuredDataDir.isNotEmpty)
+                    ? configuredDataDir
+                    : (applyRecommendedDir ? recommendedDir?.trim() : null);
+            final bool followsDataDir = effectiveDataDirPreview != null &&
+                effectiveDataDirPreview.isNotEmpty;
+            final String defaultRuntimeDir =
+                (effectiveDataDirPreview != null &&
+                        effectiveDataDirPreview.isNotEmpty)
+                    ? p.join(effectiveDataDirPreview, 'runtime')
+                    : p.dirname(scriptPath);
+            final String? trimmedCustomEnvDir = customEnvDir?.trim();
+            final bool hasCustomEnvDir =
+                trimmedCustomEnvDir != null && trimmedCustomEnvDir.isNotEmpty;
+            final String displayEnvDir =
+                (trimmedCustomEnvDir != null && trimmedCustomEnvDir.isNotEmpty)
+                    ? trimmedCustomEnvDir
+                    : defaultRuntimeDir;
+
+            return AlertDialog(
+              backgroundColor: dialogPalette.surfaceCard,
+              title: Text(
+                isRepair ? '重新安装或修复制歌环境' : '选择要安装的制歌环境',
+                style: TextStyle(
+                  fontWeight: FontWeight.w700,
+                  color: dialogPalette.textPrimary,
+                ),
               ),
-            ),
-            content: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 460),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    isRepair
-                        ? '将打开独立窗口重新同步并修复默认组件（Python 3.11 独立环境、语音识别与人声分离组件），不会影响电脑上已有的其他软件，也不会删除你的歌曲和练唱记录。安装前会自动检测你的电脑显卡配置，安装完成后会自动匹配并保存最适合本机的默认档位。'
-                        : '程序将打开独立窗口，自动安装制歌所需的 Python 3.11 独立环境和语音识别、人声分离组件。安装前会自动检测你的电脑显卡配置，安装完成后会自动匹配并保存最适合本机的默认档位。整个过程不会影响电脑上已有的其他软件，大约需要几分钟。',
-                    style: TextStyle(
-                      fontSize: 13.5,
-                      height: 1.5,
-                      color: dialogPalette.textSecondary,
-                    ),
-                  ),
-                  if (!hasDataDir && recommendedDir != null) ...[
-                    const SizedBox(height: 12),
-                    CheckboxListTile(
-                      value: applyRecommendedDir,
-                      contentPadding: EdgeInsets.zero,
-                      controlAffinity: ListTileControlAffinity.leading,
-                      activeColor: dialogPalette.accent,
-                      title: Text(
-                        '同时将曲库默认存放在 $recommendedDir（不占 C 盘）',
+              content: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 520),
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '安装过程会在软件内自动完成，不会影响电脑上已有的其他软件，也不会删除你的歌曲和练唱记录。',
                         style: TextStyle(
-                          fontSize: 13.5,
-                          color: dialogPalette.textPrimary,
+                          fontSize: 13,
+                          height: 1.5,
+                          color: dialogPalette.textSecondary,
                         ),
                       ),
-                      onChanged: (value) {
-                        setDialogState(
-                          () => applyRecommendedDir = value ?? true,
-                        );
-                      },
-                    ),
-                  ],
-                  const SizedBox(height: 6),
-                  CheckboxListTile(
-                    value: useCnMirror,
-                    contentPadding: EdgeInsets.zero,
-                    controlAffinity: ListTileControlAffinity.leading,
-                    activeColor: dialogPalette.accent,
-                    title: Text(
-                      '使用国内下载加速（推荐）',
-                      style: TextStyle(
-                        fontSize: 13.5,
-                        color: dialogPalette.textPrimary,
+                      const SizedBox(height: 12),
+                      _buildEnvProfileOptionCard(
+                        cardKey: const Key('env_profile_auto'),
+                        selected: selectedProfile == _EnvInstallProfile.auto,
+                        title: '自动检测并推荐',
+                        subtitle: '按本机显卡自动匹配（有 ≥4GB N 卡装显卡加速版，否则装通用 CPU 版）',
+                        badgeLabel: '推荐',
+                        isAccentBadge: true,
+                        palette: dialogPalette,
+                        onTap: () => setDialogState(
+                          () => selectedProfile = _EnvInstallProfile.auto,
+                        ),
                       ),
-                    ),
-                    onChanged: (value) {
-                      setDialogState(() => useCnMirror = value ?? true);
-                    },
+                      const SizedBox(height: 8),
+                      _buildEnvProfileOptionCard(
+                        cardKey: const Key('env_profile_cuda'),
+                        selected: selectedProfile == _EnvInstallProfile.cuda,
+                        title: 'NVIDIA 显卡加速版',
+                        subtitle: '制歌速度最快，完整双轨分离与精准对轴',
+                        badgeLabel: '约 3.5～4 GB',
+                        isAccentBadge: false,
+                        palette: dialogPalette,
+                        onTap: () => setDialogState(
+                          () => selectedProfile = _EnvInstallProfile.cuda,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      _buildEnvProfileOptionCard(
+                        cardKey: const Key('env_profile_cpu'),
+                        selected: selectedProfile == _EnvInstallProfile.cpu,
+                        title: '通用 CPU 兼容版',
+                        subtitle: '所有电脑通用，完整双轨分离与对轴（速度稍慢）',
+                        badgeLabel: '约 480 MB',
+                        isAccentBadge: false,
+                        palette: dialogPalette,
+                        onTap: () => setDialogState(
+                          () => selectedProfile = _EnvInstallProfile.cpu,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      _buildEnvProfileOptionCard(
+                        cardKey: const Key('env_profile_lite'),
+                        selected: selectedProfile == _EnvInstallProfile.lite,
+                        title: '极简轻量版（不分离人声）',
+                        subtitle: '体积极小、下载最快，保留单轨练唱与歌词注音',
+                        badgeLabel: '约 100 MB',
+                        isAccentBadge: false,
+                        palette: dialogPalette,
+                        onTap: () => setDialogState(
+                          () => selectedProfile = _EnvInstallProfile.lite,
+                        ),
+                      ),
+                      if (!hasDataDir && recommendedDir != null) ...[
+                        const SizedBox(height: 12),
+                        CheckboxListTile(
+                          value: applyRecommendedDir,
+                          contentPadding: EdgeInsets.zero,
+                          controlAffinity: ListTileControlAffinity.leading,
+                          activeColor: dialogPalette.accent,
+                          title: Text(
+                            '同时将曲库默认存放在 $recommendedDir（不占 C 盘）',
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              color: dialogPalette.textPrimary,
+                            ),
+                          ),
+                          onChanged: (value) {
+                            setDialogState(
+                              () => applyRecommendedDir = value ?? true,
+                            );
+                          },
+                        ),
+                      ],
+                      const SizedBox(height: 12),
+                      Container(
+                        key: const Key('env_install_dir_section'),
+                        width: double.infinity,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 12,
+                        ),
+                        decoration: BoxDecoration(
+                          color: dialogPalette.surfaceSubtle,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: dialogPalette.borderSubtle),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              crossAxisAlignment: CrossAxisAlignment.center,
+                              children: [
+                                Icon(
+                                  Icons.folder_outlined,
+                                  size: 18,
+                                  color: dialogPalette.accent,
+                                ),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: Text(
+                                    '制歌环境存放位置',
+                                    style: TextStyle(
+                                      fontSize: 13.5,
+                                      fontWeight: FontWeight.w700,
+                                      color: dialogPalette.textPrimary,
+                                    ),
+                                  ),
+                                ),
+                                if (hasCustomEnvDir)
+                                  TextButton(
+                                    style: TextButton.styleFrom(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 8,
+                                        vertical: 4,
+                                      ),
+                                      minimumSize: Size.zero,
+                                      tapTargetSize:
+                                          MaterialTapTargetSize.shrinkWrap,
+                                    ),
+                                    onPressed: () {
+                                      setDialogState(() => customEnvDir = null);
+                                    },
+                                    child: const Text('恢复默认'),
+                                  ),
+                                const SizedBox(width: 4),
+                                OutlinedButton(
+                                  style: OutlinedButton.styleFrom(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                      vertical: 6,
+                                    ),
+                                    minimumSize: Size.zero,
+                                    tapTargetSize:
+                                        MaterialTapTargetSize.shrinkWrap,
+                                  ),
+                                  onPressed: () async {
+                                    final picked = await FilePicker.platform
+                                        .getDirectoryPath(
+                                      dialogTitle: '选择制歌环境存放目录',
+                                    );
+                                    if (picked != null &&
+                                        picked.trim().isNotEmpty &&
+                                        ctx.mounted) {
+                                      setDialogState(
+                                        () => customEnvDir = picked.trim(),
+                                      );
+                                    }
+                                  },
+                                  child: const Text('更改位置'),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 6),
+                            Text(
+                              '独立 Python、运行环境与下载缓存都会统一放在此处，不占 C 盘空间',
+                              style: TextStyle(
+                                fontSize: 12,
+                                height: 1.4,
+                                color: dialogPalette.textSecondary,
+                              ),
+                            ),
+                            const SizedBox(height: 6),
+                            Text(
+                              !hasCustomEnvDir && followsDataDir
+                                  ? '$displayEnvDir（默认与曲库同目录）'
+                                  : displayEnvDir,
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                height: 1.4,
+                                fontWeight: FontWeight.w600,
+                                color: dialogPalette.textPrimary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      CheckboxListTile(
+                        value: useCnMirror,
+                        contentPadding: EdgeInsets.zero,
+                        controlAffinity: ListTileControlAffinity.leading,
+                        activeColor: dialogPalette.accent,
+                        title: Text(
+                          '使用国内高速镜像（阿里云 + 南京大学镜像，免代理直连）',
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            color: dialogPalette.textPrimary,
+                          ),
+                        ),
+                        onChanged: (value) {
+                          setDialogState(() => useCnMirror = value ?? true);
+                        },
+                      ),
+                    ],
                   ),
-                ],
+                ),
               ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.of(ctx).pop(false),
-                child: const Text('取消'),
-              ),
-              FilledButton.icon(
-                onPressed: () => Navigator.of(ctx).pop(true),
-                icon: const Icon(Icons.auto_fix_high_rounded, size: 18),
-                label: const Text('开始安装'),
-              ),
-            ],
-          ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.of(ctx).pop(false),
+                  child: const Text('取消'),
+                ),
+                FilledButton.icon(
+                  onPressed: () => Navigator.of(ctx).pop(true),
+                  icon: const Icon(Icons.auto_fix_high_rounded, size: 18),
+                  label: const Text('开始安装'),
+                ),
+              ],
+            );
+          },
         );
       },
     );
@@ -378,30 +701,67 @@ class _SettingsPageState extends State<SettingsPage> {
     }
 
     final effectiveDataDir = widget.storage.dataDir?.trim();
+    final trimmedCustomEnvDir = customEnvDir?.trim();
+    final String? targetEnvDir =
+        (trimmedCustomEnvDir != null && trimmedCustomEnvDir.isNotEmpty)
+            ? trimmedCustomEnvDir
+            : (effectiveDataDir != null && effectiveDataDir.isNotEmpty
+                ? p.join(effectiveDataDir, 'runtime')
+                : null);
 
-    try {
-      await Process.start(
-        'cmd',
-        [
-          '/c',
-          'start',
-          'Utae 一键安装制歌环境',
-          scriptPath,
-          if (useCnMirror) '--cn-mirror',
-          if (effectiveDataDir != null && effectiveDataDir.isNotEmpty) ...[
-            '--data-dir',
-            effectiveDataDir,
-          ],
-        ],
-        workingDirectory: p.dirname(scriptPath),
-      );
+    final scriptArgs = <String>['--no-pause'];
+    switch (selectedProfile) {
+      case _EnvInstallProfile.auto:
+        break;
+      case _EnvInstallProfile.cuda:
+        scriptArgs.add('--cuda');
+        break;
+      case _EnvInstallProfile.cpu:
+        scriptArgs.add('--cpu');
+        break;
+      case _EnvInstallProfile.lite:
+        scriptArgs.add('--lite');
+        break;
+    }
+    if (useCnMirror) {
+      scriptArgs.add('--cn-mirror');
+    }
+    if (effectiveDataDir != null && effectiveDataDir.isNotEmpty) {
+      scriptArgs.addAll(['--data-dir', effectiveDataDir]);
+    }
+    if (targetEnvDir != null && targetEnvDir.isNotEmpty) {
+      scriptArgs.addAll(['--env-dir', targetEnvDir]);
+    }
+
+    final installedOk = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => _EnvInstallProgressDialog(
+        scriptPath: scriptPath,
+        scriptArgs: scriptArgs,
+        isRepair: isRepair,
+      ),
+    );
+
+    if (!mounted) return;
+    if (installedOk == true) {
+      if (trimmedCustomEnvDir != null && trimmedCustomEnvDir.isNotEmpty) {
+        final customPyPath = p.join(
+          trimmedCustomEnvDir,
+          '.venv',
+          'Scripts',
+          'python.exe',
+        );
+        if (File(customPyPath).existsSync()) {
+          await _runner.saveOverrides(
+            pythonExecutable: customPyPath,
+            engineDir: p.dirname(scriptPath),
+          );
+        }
+      }
+      await _loadAll();
       if (!mounted) return;
-      _showSnack(
-        '已打开安装窗口，等待窗口提示“安装完成”后，点击右上角「重新检测」即可开始制歌。',
-      );
-    } catch (e) {
-      if (!mounted) return;
-      _showSnack('打开安装窗口失败：$e', isError: true);
+      _showSnack('制歌环境安装完成，已自动刷新就绪！', isSuccess: true);
     }
   }
 
@@ -842,15 +1202,25 @@ class _SettingsPageState extends State<SettingsPage> {
     }
   }
 
-  void _showSnack(String msg, {bool isError = false}) {
+  void _showSnack(String msg, {bool isError = false, bool isSuccess = false}) {
     final palette = UtaePalette.of(context);
+    Color? backgroundColor;
+    Color? foregroundColor;
+    if (isError) {
+      backgroundColor = palette.dangerBg;
+      foregroundColor = palette.dangerFg;
+    } else if (isSuccess) {
+      backgroundColor = palette.successBg;
+      foregroundColor = palette.successFg;
+    }
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
           msg,
-          style: isError ? TextStyle(color: palette.dangerFg) : null,
+          style:
+              foregroundColor != null ? TextStyle(color: foregroundColor) : null,
         ),
-        backgroundColor: isError ? palette.dangerBg : null,
+        backgroundColor: backgroundColor,
       ),
     );
   }
@@ -2057,6 +2427,410 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+/// 软件内实时进度安装弹窗：直接托管安装脚本进程、实时流式显示进度与日志，支持一键取消并清理进程树。
+class _EnvInstallProgressDialog extends StatefulWidget {
+  final String scriptPath;
+  final List<String> scriptArgs;
+  final bool isRepair;
+
+  const _EnvInstallProgressDialog({
+    required this.scriptPath,
+    required this.scriptArgs,
+    required this.isRepair,
+  });
+
+  @override
+  State<_EnvInstallProgressDialog> createState() =>
+      _EnvInstallProgressDialogState();
+}
+
+class _EnvInstallProgressDialogState extends State<_EnvInstallProgressDialog> {
+  static const int _maxLogLines = 250;
+  static final RegExp _ansiPattern = RegExp(r'\x1B\[[0-9;]*[a-zA-Z]');
+
+  Process? _process;
+  StreamSubscription<String>? _stdoutSub;
+  StreamSubscription<String>? _stderrSub;
+  final ScrollController _logScrollController = ScrollController();
+
+  final List<String> _logLines = <String>[];
+  String _stdoutPending = '';
+  String _stderrPending = '';
+
+  String _stageText = '正在准备安装程序...';
+  double? _progress;
+  bool _running = true;
+  bool _succeeded = false;
+  bool _cancelled = false;
+  bool _cancelling = false;
+  String? _errorMessage;
+
+  @override
+  void initState() {
+    super.initState();
+    _startProcess();
+  }
+
+  @override
+  void dispose() {
+    _stdoutSub?.cancel();
+    _stderrSub?.cancel();
+    if (_running) {
+      _process?.kill();
+    }
+    _logScrollController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _startProcess() async {
+    try {
+      final isPowerShell =
+          widget.scriptPath.toLowerCase().endsWith('.ps1');
+      final executable = isPowerShell ? 'powershell' : 'cmd';
+      final args = isPowerShell
+          ? <String>[
+              '-NoProfile',
+              '-ExecutionPolicy',
+              'Bypass',
+              '-File',
+              widget.scriptPath,
+              ...widget.scriptArgs,
+            ]
+          : <String>[
+              '/c',
+              widget.scriptPath,
+              ...widget.scriptArgs,
+            ];
+
+      final proc = await Process.start(
+        executable,
+        args,
+        workingDirectory: p.dirname(widget.scriptPath),
+        environment: const <String, String>{
+          'PYTHONIOENCODING': 'utf-8',
+          'PYTHONUTF8': '1',
+          'NO_COLOR': '1',
+        },
+      );
+      if (!mounted) {
+        proc.kill();
+        return;
+      }
+      _process = proc;
+
+      _stdoutSub = proc.stdout
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .listen((chunk) => _handleChunk(chunk, isStderr: false));
+      _stderrSub = proc.stderr
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .listen((chunk) => _handleChunk(chunk, isStderr: true));
+
+      final exitCode = await proc.exitCode;
+      await _stdoutSub?.cancel();
+      await _stderrSub?.cancel();
+      _flushPendingLines();
+
+      if (!mounted) return;
+      setState(() {
+        _running = false;
+        _cancelling = false;
+        if (_cancelled) {
+          _succeeded = false;
+          _stageText = '已取消安装';
+          _progress = 0.0;
+        } else if (exitCode == 0) {
+          _succeeded = true;
+          _stageText = '安装完成！制歌环境已就绪';
+          _progress = 1.0;
+        } else {
+          _succeeded = false;
+          _stageText = '安装未完成，请查看下方日志详情';
+          _progress = 0.0;
+          _errorMessage = '安装程序异常退出（错误码 $exitCode），可复制下方日志排查原因。';
+        }
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _running = false;
+        _succeeded = false;
+        _cancelling = false;
+        _stageText = '启动安装程序失败';
+        _progress = 0.0;
+        _errorMessage = '无法启动安装程序：$e';
+      });
+    }
+  }
+
+  void _handleChunk(String chunk, {required bool isStderr}) {
+    if (!mounted) return;
+    final combined = (isStderr ? _stderrPending : _stdoutPending) + chunk;
+    final segments = combined.split(RegExp(r'\r\n|\n|\r'));
+    final trailing = segments.isNotEmpty ? segments.removeLast() : '';
+    if (isStderr) {
+      _stderrPending = trailing;
+    } else {
+      _stdoutPending = trailing;
+    }
+    if (segments.isEmpty) return;
+
+    var changed = false;
+    for (final rawLine in segments) {
+      final cleaned = rawLine.replaceAll(_ansiPattern, '').trimRight();
+      if (cleaned.trim().isEmpty) continue;
+      _appendLogLineLocked(cleaned);
+      _updateStageFromLine(cleaned);
+      changed = true;
+    }
+    if (changed) {
+      setState(() {});
+      _scrollLogToBottom();
+    }
+  }
+
+  void _flushPendingLines() {
+    var changed = false;
+    for (final pending in [_stdoutPending, _stderrPending]) {
+      final cleaned = pending.replaceAll(_ansiPattern, '').trimRight();
+      if (cleaned.trim().isNotEmpty) {
+        _appendLogLineLocked(cleaned);
+        _updateStageFromLine(cleaned);
+        changed = true;
+      }
+    }
+    _stdoutPending = '';
+    _stderrPending = '';
+    if (changed && mounted) {
+      setState(() {});
+      _scrollLogToBottom();
+    }
+  }
+
+  void _appendLogLineLocked(String line) {
+    _logLines.add(line);
+    if (_logLines.length > _maxLogLines) {
+      _logLines.removeRange(0, _logLines.length - _maxLogLines);
+    }
+  }
+
+  void _updateStageFromLine(String line) {
+    if (line.contains('[步骤 0/3]')) {
+      _stageText = '步骤 0/3：正在检测电脑硬件配置...';
+      _progress = 0.10;
+    } else if (line.contains('[步骤 1/3]')) {
+      _stageText = '步骤 1/3：正在准备环境管理工具 uv...';
+      _progress = 0.25;
+    } else if (line.contains('[步骤 2/3]')) {
+      _stageText = '步骤 2/3：正在高速下载运行环境与组件（请耐心等待）...';
+      _progress = null;
+    } else if (line.contains('[步骤 3/3]')) {
+      _stageText = '步骤 3/3：正在自检环境并自动保存配置...';
+      _progress = 0.88;
+    } else if (line.contains('[安装完成]')) {
+      _stageText = '安装完成！制歌环境已就绪';
+      _progress = 1.0;
+    }
+  }
+
+  void _scrollLogToBottom() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_logScrollController.hasClients) return;
+      _logScrollController.jumpTo(
+        _logScrollController.position.maxScrollExtent,
+      );
+    });
+  }
+
+  Future<void> _cancelInstall() async {
+    if (!_running || _cancelling) return;
+    setState(() {
+      _cancelling = true;
+      _cancelled = true;
+      _stageText = '正在取消安装并清理后台进程...';
+    });
+    final proc = _process;
+    if (proc == null) return;
+    proc.kill();
+    if (Platform.isWindows) {
+      try {
+        await Process.run(
+          'taskkill',
+          ['/F', '/T', '/PID', '${proc.pid}'],
+        );
+      } catch (_) {
+        // 进程可能已退出，忽略清理过程中的异常。
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = UtaePalette.of(context);
+    final Widget statusIcon;
+    final String titleText;
+    if (_running) {
+      statusIcon = SizedBox(
+        width: 20,
+        height: 20,
+        child: CircularProgressIndicator(
+          strokeWidth: 2.4,
+          color: palette.accent,
+        ),
+      );
+      titleText = widget.isRepair ? '正在修复制歌环境' : '正在安装制歌环境';
+    } else if (_succeeded) {
+      statusIcon = Icon(
+        Icons.check_circle_rounded,
+        size: 22,
+        color: palette.successFg,
+      );
+      titleText = '制歌环境安装完成';
+    } else if (_cancelled) {
+      statusIcon = Icon(
+        Icons.cancel_rounded,
+        size: 22,
+        color: palette.warningFg,
+      );
+      titleText = '已取消安装';
+    } else {
+      statusIcon = Icon(
+        Icons.error_rounded,
+        size: 22,
+        color: palette.dangerFg,
+      );
+      titleText = '安装未完成';
+    }
+
+    final errorMessage = _errorMessage;
+
+    return PopScope(
+      canPop: !_running,
+      child: AlertDialog(
+        backgroundColor: palette.surfaceCard,
+        title: Row(
+          children: [
+            statusIcon,
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                titleText,
+                style: TextStyle(
+                  fontWeight: FontWeight.w700,
+                  color: palette.textPrimary,
+                ),
+              ),
+            ),
+          ],
+        ),
+        content: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 560),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                _stageText,
+                style: TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w600,
+                  color: palette.textPrimary,
+                ),
+              ),
+              const SizedBox(height: 10),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(6),
+                child: LinearProgressIndicator(
+                  value: _progress,
+                  minHeight: 7,
+                  backgroundColor: palette.surfaceSubtle,
+                  valueColor: AlwaysStoppedAnimation<Color>(
+                    _succeeded
+                        ? palette.successFg
+                        : (!_running && !_succeeded)
+                            ? palette.dangerFg
+                            : palette.accent,
+                  ),
+                ),
+              ),
+              if (errorMessage != null) ...[
+                const SizedBox(height: 10),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: palette.dangerBg,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(
+                      color: palette.dangerFg.withValues(alpha: 0.4),
+                    ),
+                  ),
+                  child: Text(
+                    errorMessage,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      height: 1.4,
+                      color: palette.dangerFg,
+                    ),
+                  ),
+                ),
+              ],
+              const SizedBox(height: 12),
+              Container(
+                width: double.infinity,
+                height: 240,
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: palette.surfaceSubtle,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: palette.borderSubtle),
+                ),
+                child: Scrollbar(
+                  controller: _logScrollController,
+                  thumbVisibility: true,
+                  child: SingleChildScrollView(
+                    controller: _logScrollController,
+                    child: SelectableText(
+                      _logLines.isEmpty
+                          ? '正在连接安装程序，请稍候...'
+                          : _logLines.join('\n'),
+                      style: TextStyle(
+                        fontSize: 12,
+                        height: 1.45,
+                        fontFamily: 'Consolas',
+                        fontFamilyFallback: const ['monospace'],
+                        color: palette.textPrimary,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          if (_running)
+            OutlinedButton.icon(
+              onPressed: _cancelling ? null : _cancelInstall,
+              icon: const Icon(Icons.stop_circle_outlined, size: 18),
+              label: Text(_cancelling ? '正在取消...' : '取消安装'),
+            )
+          else if (_succeeded)
+            FilledButton.icon(
+              onPressed: () => Navigator.of(context).pop(true),
+              icon: const Icon(Icons.check_rounded, size: 18),
+              label: const Text('完成并刷新'),
+            )
+          else
+            FilledButton(
+              onPressed: () => Navigator.of(context).pop(false),
+              child: const Text('关闭'),
+            ),
+        ],
       ),
     );
   }

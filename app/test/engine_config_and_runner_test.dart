@@ -276,6 +276,58 @@ void main() {
       expect(envShellVenv.usesUv, isFalse);
       expect(envShellVenv.guidanceMessage, contains('缺少核心依赖'));
     });
+
+    test('程序目录仅有 engine/main.py 时自动识别 storage.dataDir/runtime/.venv', () {
+      final exePath = p.join('C:', 'UtaeApp', 'utae.exe');
+      final bundledEngine = p.join('C:', 'UtaeApp', 'engine');
+      final runtimeDir = p.join(tempRoot.path, 'runtime');
+      final runtimeVenvPy = venvPy(runtimeDir);
+
+      // 场景 A: runtime/.venv 完整包含 python 与 httpx/pydantic 核心依赖
+      final runtimeReadyFiles = <String>{
+        p.normalize(p.join(bundledEngine, 'main.py')),
+        p.normalize(runtimeVenvPy),
+        ...venvCoreDeps(runtimeDir),
+      };
+      final rRuntimeReady = EngineRunner(
+        storage: storage,
+        isDesktopOverride: true,
+        resolvedExecutableOverride: exePath,
+        currentDirectoryOverride: p.join('C:', 'UtaeApp'),
+        fileExists: (path) => runtimeReadyFiles.contains(p.normalize(path)),
+        pathFinder: (name) => name == 'uv' ? 'C:/Tools/uv.exe' : null,
+      );
+      final envReady = rRuntimeReady.detectEnvironment();
+      expect(envReady.isReady, isTrue);
+      expect(envReady.source, EngineEnvironmentSource.dataDirRuntime);
+      expect(envReady.sourceLabel, '数据目录独立环境');
+      expect(envReady.usesUv, isFalse);
+      expect(envReady.pythonExecutable, p.normalize(runtimeVenvPy));
+      expect(envReady.engineDir, p.normalize(bundledEngine));
+      expect(
+        envReady.mainScriptPath,
+        p.normalize(p.join(bundledEngine, 'main.py')),
+      );
+
+      // 场景 B: runtime/.venv 为空壳（缺少 httpx/pydantic）时不得误判就绪
+      final runtimeShellFiles = <String>{
+        p.normalize(p.join(bundledEngine, 'main.py')),
+        p.normalize(runtimeVenvPy),
+      };
+      final rRuntimeShell = EngineRunner(
+        storage: storage,
+        isDesktopOverride: true,
+        resolvedExecutableOverride: exePath,
+        currentDirectoryOverride: p.join('C:', 'UtaeApp'),
+        fileExists: (path) => runtimeShellFiles.contains(p.normalize(path)),
+        pathFinder: (name) => name == 'uv' ? 'C:/Tools/uv.exe' : null,
+      );
+      final envShell = rRuntimeShell.detectEnvironment();
+      expect(envShell.isReady, isFalse);
+      expect(envShell.source, EngineEnvironmentSource.missing);
+      expect(envShell.usesUv, isFalse);
+      expect(envShell.guidanceMessage, contains('缺少核心依赖'));
+    });
   });
 
   group('stdout 多形态 JSON 容错与响应模型反序列化测试', () {

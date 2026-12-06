@@ -32,6 +32,7 @@ bool _asBool(Object? raw, [bool fallback = false]) {
 
 enum EngineEnvironmentSource {
   manual,
+  dataDirRuntime,
   bundled,
   devParent,
   systemPath,
@@ -61,6 +62,8 @@ class EngineEnvironmentStatus {
     switch (source) {
       case EngineEnvironmentSource.manual:
         return '手动指定';
+      case EngineEnvironmentSource.dataDirRuntime:
+        return '数据目录独立环境';
       case EngineEnvironmentSource.bundled:
         return '内置环境';
       case EngineEnvironmentSource.devParent:

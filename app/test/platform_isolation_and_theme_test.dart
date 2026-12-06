@@ -431,6 +431,100 @@ void main() {
     );
 
     testWidgets(
+      'SettingsPage 桌面端点击一键安装弹出 4 档自选对话框并支持切换选中态与取消关闭',
+      (tester) async {
+        tester.view.physicalSize = const Size(1280, 960);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        final storage = _FakeStorageService();
+        final runner = EngineRunner(
+          storage: storage,
+          isDesktopOverride: true,
+          fileExists: (_) => false,
+          pathFinder: (_) => null,
+        );
+
+        await tester.pumpWidget(
+          _wrapWithTheme(
+            SettingsPage(
+              storage: storage,
+              engineRunner: runner,
+              isDesktopOverride: true,
+              setupEnvScriptPathOverride: '/fake/engine/setup_env.ps1',
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        final installBtn =
+            find.byKey(const Key('settings_one_click_install_env_btn'));
+        expect(installBtn, findsOneWidget);
+
+        await tester.ensureVisible(installBtn);
+        await tester.tap(installBtn);
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(find.text('选择要安装的制歌环境'), findsOneWidget);
+
+        final autoCard = find.byKey(const Key('env_profile_auto'));
+        final cudaCard = find.byKey(const Key('env_profile_cuda'));
+        final cpuCard = find.byKey(const Key('env_profile_cpu'));
+        final liteCard = find.byKey(const Key('env_profile_lite'));
+        expect(autoCard, findsOneWidget);
+        expect(cudaCard, findsOneWidget);
+        expect(cpuCard, findsOneWidget);
+        expect(liteCard, findsOneWidget);
+
+        expect(find.text('约 3.5～4 GB'), findsOneWidget);
+        expect(find.text('约 480 MB'), findsOneWidget);
+        expect(find.text('约 100 MB'), findsOneWidget);
+        expect(find.byKey(const Key('env_install_dir_section')), findsOneWidget);
+        expect(find.text('制歌环境存放位置'), findsOneWidget);
+        expect(find.text('更改位置'), findsOneWidget);
+
+        expect(
+          find.descendant(
+            of: autoCard,
+            matching: find.byIcon(Icons.radio_button_checked_rounded),
+          ),
+          findsOneWidget,
+        );
+
+        await tester.ensureVisible(cpuCard);
+        await tester.tap(cpuCard);
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(
+          find.descendant(
+            of: cpuCard,
+            matching: find.byIcon(Icons.radio_button_checked_rounded),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: autoCard,
+            matching: find.byIcon(Icons.radio_button_off_rounded),
+          ),
+          findsOneWidget,
+        );
+
+        await tester.tap(find.text('取消'));
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(find.text('选择要安装的制歌环境'), findsNothing);
+      },
+    );
+
+    testWidgets(
       'SyncDialog 在 360x640 Android 模式下双主题无溢出且不暴露服务端或桌面引擎信息',
       (tester) async {
         tester.view.physicalSize = const Size(360, 640);

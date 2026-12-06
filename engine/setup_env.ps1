@@ -80,6 +80,7 @@ $WithTts = $false
 $CnMirror = $false
 $NoPause = $false
 $DataDir = ""
+$EnvDir = ""
 
 for ($i = 0; $i -lt $args.Count; $i++) {
     $rawArg = "$($args[$i])".Trim()
@@ -124,8 +125,58 @@ for ($i = 0; $i -lt $args.Count; $i++) {
         if (-not [string]::IsNullOrWhiteSpace($val)) {
             $DataDir = $val.TrimEnd('\')
         }
+    } elseif ($lowerArg -eq "--env-dir") {
+        if (($i + 1) -lt $args.Count) {
+            $nextVal = "$($args[$i + 1])".Trim()
+            if (-not [string]::IsNullOrWhiteSpace($nextVal)) {
+                $EnvDir = $nextVal.TrimEnd('\')
+            }
+            $i++
+        }
+    } elseif ($lowerArg.StartsWith("--env-dir=")) {
+        $val = $rawArg.Substring(10).Trim()
+        if (-not [string]::IsNullOrWhiteSpace($val)) {
+            $EnvDir = $val.TrimEnd('\')
+        }
     }
 }
+
+# ============================================================
+# 智能决定制歌环境根目录与 .venv 位置（零 C 盘污染）
+# ============================================================
+if (-not [string]::IsNullOrWhiteSpace($EnvDir)) {
+    $RuntimeRoot = $EnvDir
+    try {
+        if (-not (Test-Path -LiteralPath $RuntimeRoot)) {
+            New-Item -ItemType Directory -Path $RuntimeRoot -Force | Out-Null
+        }
+    } catch {
+        Write-Host "[错误] 无法创建指定的制歌环境目录：$RuntimeRoot（$($_.Exception.Message)）"
+        Finish-Setup -Code 1 -SkipPause $NoPause
+    }
+    $VenvDir = Join-Path $RuntimeRoot ".venv"
+    $env:UV_PROJECT_ENVIRONMENT = $VenvDir
+    $env:UV_PYTHON_INSTALL_DIR = Join-Path $RuntimeRoot "python"
+    $env:UV_CACHE_DIR = Join-Path $RuntimeRoot "uv_cache"
+} elseif (-not [string]::IsNullOrWhiteSpace($DataDir)) {
+    $RuntimeRoot = Join-Path $DataDir "runtime"
+    try {
+        if (-not (Test-Path -LiteralPath $RuntimeRoot)) {
+            New-Item -ItemType Directory -Path $RuntimeRoot -Force | Out-Null
+        }
+    } catch {
+        Write-Host "[错误] 无法创建制歌环境目录：$RuntimeRoot（$($_.Exception.Message)）"
+        Finish-Setup -Code 1 -SkipPause $NoPause
+    }
+    $VenvDir = Join-Path $RuntimeRoot ".venv"
+    $env:UV_PROJECT_ENVIRONMENT = $VenvDir
+    $env:UV_PYTHON_INSTALL_DIR = Join-Path $RuntimeRoot "python"
+    $env:UV_CACHE_DIR = Join-Path $RuntimeRoot "uv_cache"
+} else {
+    $RuntimeRoot = $EngineDir
+    $VenvDir = Join-Path $EngineDir ".venv"
+}
+$VenvPy = Join-Path $VenvDir "Scripts\python.exe"
 
 Write-Host "============================================================"
 Write-Host "  Utae 电脑端制歌环境一键初始化"
@@ -163,13 +214,16 @@ try {
     }
 } catch {}
 
-$EngineDrive = ""
+$TargetDrive = ""
 $FreeSpaceGb = $null
 try {
-    $rootPath = [System.IO.Path]::GetPathRoot($EngineDir)
+    $rootPath = [System.IO.Path]::GetPathRoot($RuntimeRoot)
+    if ([string]::IsNullOrWhiteSpace($rootPath)) {
+        $rootPath = [System.IO.Path]::GetPathRoot($EngineDir)
+    }
     if (-not [string]::IsNullOrWhiteSpace($rootPath) -and $rootPath.Length -ge 1) {
         $driveLetter = $rootPath.Substring(0, 1)
-        $EngineDrive = "${driveLetter}:"
+        $TargetDrive = "${driveLetter}:"
         $driveInfo = New-Object System.IO.DriveInfo($driveLetter)
         $FreeSpaceGb = [math]::Round(($driveInfo.AvailableFreeSpace / 1GB), 1)
     }
@@ -216,9 +270,9 @@ if ($null -ne $RamGb) {
     Write-Host "  - 物理内存容量：  未知"
 }
 if ($null -ne $FreeSpaceGb) {
-    Write-Host "  - 引擎所在磁盘：  $EngineDrive（可用空间 $FreeSpaceGb GB）"
+    Write-Host "  - 安装目标磁盘：  ${TargetDrive}（可用空间 $FreeSpaceGb GB）"
 } else {
-    Write-Host "  - 引擎所在磁盘：  $EngineDir"
+    Write-Host "  - 安装目标磁盘：  $RuntimeRoot"
 }
 if ($HasNvidiaGpu) {
     Write-Host "  - 独立显卡检测：  $GpuName（显存 $GpuVramMb MB）"
@@ -226,9 +280,10 @@ if ($HasNvidiaGpu) {
     Write-Host "  - 独立显卡检测：  未检测到 NVIDIA 独立显卡"
 }
 Write-Host "------------------------------------------------------------"
+Write-Host "[安装位置] 制歌环境目录：${RuntimeRoot}（虚拟环境、独立 Python 与缓存均存放于此，不占用其他盘）"
 
 if ($null -ne $FreeSpaceGb -and $FreeSpaceGb -lt 6) {
-    Write-Host "[空间提示] 当前 $EngineDrive 盘可用空间仅剩 $FreeSpaceGb GB，建议至少预留 6 GB 空间以避免组件下载中断。"
+    Write-Host "[空间提示] 当前 $TargetDrive 盘可用空间仅剩 $FreeSpaceGb GB，建议至少预留 6 GB 空间以避免组件下载中断。"
 }
 
 if (-not $ExplicitAudio) {
@@ -325,64 +380,118 @@ Write-Host "[步骤 1/3] 环境管理工具 uv 已就绪："
 Write-Host ""
 
 # ============================================================
-# [步骤 2/3] 全链路下载独立 Python 3.11 与制歌组件（三级容灾）
+# [步骤 2/3] 全链路下载独立 Python 3.11 与制歌组件（零重解 + 国内高速镜像）
 # ============================================================
-$UvExtras = @()
+$ExportExtras = @()
 if (-not [string]::IsNullOrWhiteSpace($AudioExtra)) {
-    $UvExtras += @("--extra", $AudioExtra)
+    $ExportExtras += @("--extra", $AudioExtra)
 }
 if ($WithNlp) {
-    $UvExtras += @("--extra", "local-nlp")
+    $ExportExtras += @("--extra", "local-nlp")
 }
 if ($WithLlm) {
-    $UvExtras += @("--extra", "local-llm")
+    $ExportExtras += @("--extra", "local-llm")
 }
 if ($WithTts) {
-    $UvExtras += @("--extra", "local-tts")
+    $ExportExtras += @("--extra", "local-tts")
 }
 
-$extrasText = if ($UvExtras.Count -gt 0) { $UvExtras -join " " } else { "（无额外扩展）" }
+$extrasText = if ($ExportExtras.Count -gt 0) { $ExportExtras -join " " } else { "（无额外扩展）" }
 Write-Host "[说明] 本次安装将同步所选功能组件（扩展组：$extrasText）。"
 Write-Host "       若日后重新运行本脚本，环境会按当次所选配置自动更新。"
 Write-Host ""
 Write-Host "[步骤 2/3] 正在下载并配置制歌运行环境（首次约需 3～10 分钟，请勿关闭窗口）..."
 
 $SyncOk = $false
+
 if ($CnMirror) {
     if ([string]::IsNullOrWhiteSpace($env:HF_ENDPOINT)) {
         $env:HF_ENDPOINT = "https://hf-mirror.com"
     }
     $env:UV_PYTHON_INSTALL_MIRROR = "https://registry.npmmirror.com/-/binary/python-build-standalone"
-    Write-Host "[加速镜像] 已启用国内镜像源（PyPI + Python 运行时镜像），下载组件将更稳定快速。"
+    Write-Host "[加速镜像] 已启用全国内高速镜像（PyPI + PyTorch + Python 运行时镜像），并跳过冗余重解。"
 
-    Write-Host "[镜像 1/3] 正在尝试通过阿里云镜像下载组件..."
-    & uv sync --project $EngineDir --default-index https://mirrors.aliyun.com/pypi/simple/ @UvExtras
-    if ($LASTEXITCODE -eq 0) {
-        $SyncOk = $true
-    }
-
-    if (-not $SyncOk) {
-        # 回退官方 Python 源，避免国内 Python 镜像偶发版本滞后
-        Remove-Item Env:UV_PYTHON_INSTALL_MIRROR -ErrorAction SilentlyContinue
-        Write-Host ""
-        Write-Host "[镜像 1/3 失败] 已回退官方 Python 下载源，正在自动切换到腾讯云镜像（2/3）..."
-        & uv sync --project $EngineDir --default-index https://mirrors.cloud.tencent.com/pypi/simple/ @UvExtras
+    $ReqFile = Join-Path $env:TEMP ("utae_reqs_" + $PID + ".txt")
+    try {
+        # 阶段 2A：创建/确认独立 Python 3.11 虚拟环境（.venv）
+        Write-Host "[阶段 2A] 正在创建/确认独立 Python 3.11 虚拟环境..."
+        $VenvReady = $false
+        & uv venv --python 3.11 --allow-existing $VenvDir
         if ($LASTEXITCODE -eq 0) {
-            $SyncOk = $true
+            $VenvReady = $true
+        } else {
+            # 国内 Python 镜像偶发滞后时，清除镜像变量回退 GitHub 官方源重试
+            Remove-Item Env:UV_PYTHON_INSTALL_MIRROR -ErrorAction SilentlyContinue
+            Write-Host "[阶段 2A 提示] 国内 Python 镜像拉取未成功，已回退官方源重试..."
+            & uv venv --python 3.11 --allow-existing $VenvDir
+            if ($LASTEXITCODE -eq 0) {
+                $VenvReady = $true
+            }
         }
-    }
 
-    if (-not $SyncOk) {
-        Write-Host ""
-        Write-Host "[镜像 2/3 失败] 正在自动回退到官方锁定源（3/3）..."
-        & uv sync --frozen --project $EngineDir @UvExtras
-        if ($LASTEXITCODE -eq 0) {
-            $SyncOk = $true
+        # 阶段 2B：从 uv.lock 极速导出锁定依赖清单（彻底跳过未选用的 llama-cpp-python 等重型源）
+        $ExportOk = $false
+        if ($VenvReady) {
+            Write-Host "[阶段 2B] 正在从锁文件导出所选组件依赖清单..."
+            & uv export --frozen --no-dev --no-emit-project --no-hashes --no-annotate --project $EngineDir @ExportExtras -o $ReqFile
+            if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $ReqFile)) {
+                $reqItem = Get-Item -LiteralPath $ReqFile -ErrorAction SilentlyContinue
+                if ($null -ne $reqItem -and $reqItem.Length -gt 0) {
+                    $ExportOk = $true
+                }
+            }
+            if (-not $ExportOk) {
+                Write-Host "[阶段 2B 提示] 依赖清单导出未成功，将自动回退锁定同步通道。"
+            }
         }
+
+        # 阶段 2C：使用国内高速 PyPI + PyTorch 镜像执行 uv pip sync（三通道容灾）
+        if ($VenvReady -and $ExportOk) {
+            $TorchIndexArgs = @()
+            if ($AudioExtra -eq "cpu") {
+                $TorchIndexArgs += @("--extra-index-url", "https://mirror.nju.edu.cn/pytorch/whl/cpu", "--find-links", "https://mirrors.aliyun.com/pytorch-wheels/cpu/", "--index-strategy", "unsafe-best-match")
+            } elseif ($AudioExtra -eq "cuda") {
+                $TorchIndexArgs += @("--extra-index-url", "https://mirror.nju.edu.cn/pytorch/whl/cu124", "--find-links", "https://mirrors.aliyun.com/pytorch-wheels/cu124/", "--index-strategy", "unsafe-best-match")
+            }
+            if ($WithLlm) {
+                $TorchIndexArgs += @("--extra-index-url", "https://abetlen.github.io/llama-cpp-python/whl/cu124")
+            }
+
+            Write-Host "[阶段 2C · 通道 1/3] 正在通过阿里云 PyPI + 南大/阿里云 PyTorch 镜像同步组件..."
+            & uv pip sync --python $VenvPy --default-index https://mirrors.aliyun.com/pypi/simple/ @TorchIndexArgs $ReqFile
+            if ($LASTEXITCODE -eq 0) {
+                $SyncOk = $true
+            }
+
+            if (-not $SyncOk) {
+                Write-Host ""
+                Write-Host "[通道 1/3 失败] 正在自动切换到腾讯云 PyPI + 南大/阿里云 PyTorch 镜像（通道 2/3）..."
+                & uv pip sync --python $VenvPy --default-index https://mirrors.cloud.tencent.com/pypi/simple/ @TorchIndexArgs $ReqFile
+                if ($LASTEXITCODE -eq 0) {
+                    $SyncOk = $true
+                }
+            }
+        }
+
+        if (-not $SyncOk) {
+            Remove-Item Env:UV_PYTHON_INSTALL_MIRROR -ErrorAction SilentlyContinue
+            Write-Host ""
+            Write-Host "[镜像通道未通过] 正在自动回退到官方锁定源同步（通道 3/3）..."
+            & uv sync --frozen --project $EngineDir @ExportExtras
+            if ($LASTEXITCODE -eq 0) {
+                $SyncOk = $true
+            }
+        }
+    } finally {
+        try {
+            if (Test-Path -LiteralPath $ReqFile) {
+                Remove-Item -LiteralPath $ReqFile -Force -ErrorAction SilentlyContinue
+            }
+        } catch {}
     }
 } else {
     Write-Host "[通道 1/2] 正在通过官方锁定源同步组件..."
-    & uv sync --frozen --project $EngineDir @UvExtras
+    & uv sync --frozen --project $EngineDir @ExportExtras
     if ($LASTEXITCODE -eq 0) {
         $SyncOk = $true
     }
@@ -390,7 +499,7 @@ if ($CnMirror) {
     if (-not $SyncOk) {
         Write-Host ""
         Write-Host "[提示] 锁定模式同步未通过，正在尝试常规模式重新同步（2/2）..."
-        & uv sync --project $EngineDir @UvExtras
+        & uv sync --project $EngineDir @ExportExtras
         if ($LASTEXITCODE -eq 0) {
             $SyncOk = $true
         }
@@ -405,15 +514,24 @@ if (-not $SyncOk) {
 }
 
 # ============================================================
-# [步骤 3/3] 环境自检 + 自动写入适配本机的默认 config.json
+# [步骤 3/3] 环境自检 + 自动写入/更新适配本机的 config.json
 # ============================================================
 Write-Host ""
 Write-Host "[步骤 3/3] 正在检查制歌环境是否正常工作..."
 
+if (-not (Test-Path -LiteralPath $VenvPy)) {
+    Write-Host "[错误] 未找到虚拟环境解释器：$VenvPy"
+    Finish-Setup -Code 1 -SkipPause $NoPause
+}
+
 if ($AudioExtra -eq "cuda") {
-    & uv run --no-sync --project $EngineDir python -c "import torch; ok = torch.cuda.is_available(); print('PyTorch:', torch.__version__, '| GPU 加速可用:', ok, '| 显卡:', torch.cuda.get_device_name(0) if ok else '未检测到')"
+    & $VenvPy -c "import torch; ok = torch.cuda.is_available(); print('PyTorch:', torch.__version__, '| GPU 加速可用:', ok, '| 显卡:', torch.cuda.get_device_name(0) if ok else '未检测到')"
+} elseif ($AudioExtra -eq "cpu") {
+    & $VenvPy -c "import sys, torch, scipy, numpy; print('Python:', sys.version.split()[0], '| PyTorch(CPU):', torch.__version__, '| 音频组件就绪')"
+} elseif ($AudioExtra -eq "directml") {
+    & $VenvPy -c "import sys, scipy, numpy, httpx, pydantic; print('Python:', sys.version.split()[0], '| 基础音频与网络组件就绪')"
 } else {
-    & uv run --no-sync --project $EngineDir python -c "import sys, scipy, numpy; print('Python:', sys.version.split()[0], '| 基础音频组件就绪')"
+    & $VenvPy -c "import sys, scipy, numpy, httpx, pydantic; print('Python:', sys.version.split()[0], '| 精简模式基础组件就绪')"
 }
 
 if ($LASTEXITCODE -ne 0) {
@@ -423,12 +541,12 @@ if ($LASTEXITCODE -ne 0) {
 
 if ($AudioExtra -eq "directml") {
     Write-Host "[DirectML] 正在检查显卡 DirectML 加速支持..."
-    & uv run --no-sync --project $EngineDir python -c "import sys, onnxruntime as ort; p = ort.get_available_providers(); print('onnxruntime', ort.__version__, p); sys.exit(0 if 'DmlExecutionProvider' in p else 3)"
+    & $VenvPy -c "import sys, onnxruntime as ort; p = ort.get_available_providers(); print('onnxruntime', ort.__version__, p); sys.exit(0 if 'DmlExecutionProvider' in p else 3)"
     if ($LASTEXITCODE -ne 0) {
         Write-Host "[错误] 未检测到 DirectML 加速模块，可能是普通 CPU 版本覆盖了 DirectML 版本。"
         Write-Host "       请尝试依次执行以下命令修复，或改用通用 CPU 档位（setup_env.bat cpu）："
-        Write-Host "       uv pip uninstall --python `"$EngineDir\.venv\Scripts\python.exe`" onnxruntime"
-        Write-Host "       uv pip install --python `"$EngineDir\.venv\Scripts\python.exe`" --reinstall onnxruntime-directml"
+        Write-Host "       uv pip uninstall --python `"$VenvPy`" onnxruntime"
+        Write-Host "       uv pip install --python `"$VenvPy`" --reinstall onnxruntime-directml"
         Finish-Setup -Code 1 -SkipPause $NoPause
     }
     Write-Host "[DirectML] 提示：DirectML 模式需要将兼容的 Demucs ONNX 模型放入数据目录的 models\onnx\ 文件夹；"
@@ -437,36 +555,50 @@ if ($AudioExtra -eq "directml") {
 
 if ($WithLlm) {
     Write-Host "[本地大模型] 正在检查 llama-cpp-python 显卡加速支持..."
-    & uv run --no-sync --project $EngineDir python -c "import llama_cpp; print('llama-cpp-python', llama_cpp.__version__, '| GPU 加速支持:', llama_cpp.llama_supports_gpu_offload())"
+    & $VenvPy -c "import llama_cpp; print('llama-cpp-python', llama_cpp.__version__, '| GPU 加速支持:', llama_cpp.llama_supports_gpu_offload())"
     Write-Host "[本地大模型] 提示：更推荐使用 Ollama（无需编译、即装即用），可运行 setup_ollama.bat 一键配置。"
 }
 
-# 自动写入适配本机的默认 config.json（仅在不存在时写入，绝不覆盖已有配置）
+# 自动写入适配本机的默认 config.json（若显式指定档位，则无损更新 audio_profile 与 use_cn_mirror 并保留其他字段）
 if (-not [string]::IsNullOrWhiteSpace($DataDir)) {
     try {
         if (-not (Test-Path -LiteralPath $DataDir)) {
             New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
         }
         $ConfigPath = Join-Path $DataDir "config.json"
-        if (-not (Test-Path -LiteralPath $ConfigPath)) {
-            $AudioProfile = "lite_single"
-            if ($AudioExtra -eq "cuda") {
-                $AudioProfile = "local_cuda"
-            } elseif ($AudioExtra -eq "cpu") {
-                $AudioProfile = "local_cpu"
-            } elseif ($AudioExtra -eq "directml") {
-                $AudioProfile = "local_directml"
-            }
+        $AudioProfile = "lite_single"
+        if ($AudioExtra -eq "cuda") {
+            $AudioProfile = "local_cuda"
+        } elseif ($AudioExtra -eq "cpu") {
+            $AudioProfile = "local_cpu"
+        } elseif ($AudioExtra -eq "directml") {
+            $AudioProfile = "local_directml"
+        }
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
+        if (-not (Test-Path -LiteralPath $ConfigPath)) {
             $defaultConfig = [ordered]@{
                 audio_profile    = $AudioProfile
                 analysis_profile = "cloud_llm"
                 use_cn_mirror    = [bool]$CnMirror
             }
-            $jsonText = $defaultConfig | ConvertTo-Json -Depth 4
-            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            $jsonText = $defaultConfig | ConvertTo-Json -Depth 10
             [System.IO.File]::WriteAllText($ConfigPath, ($jsonText + "`r`n"), $utf8NoBom)
             Write-Host "[自动配置] 已根据本机硬件自动写入默认配置：$ConfigPath"
+        } elseif ($ExplicitAudio) {
+            $rawJson = [System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8)
+            $parsedObj = $rawJson | ConvertFrom-Json
+            $mergedConfig = [ordered]@{}
+            if ($null -ne $parsedObj) {
+                foreach ($prop in $parsedObj.PSObject.Properties) {
+                    $mergedConfig[$prop.Name] = $prop.Value
+                }
+            }
+            $mergedConfig["audio_profile"] = $AudioProfile
+            $mergedConfig["use_cn_mirror"] = [bool]$CnMirror
+            $jsonText = $mergedConfig | ConvertTo-Json -Depth 10
+            [System.IO.File]::WriteAllText($ConfigPath, ($jsonText + "`r`n"), $utf8NoBom)
+            Write-Host "[自动配置] 已按指定档位无损更新 audio_profile ($AudioProfile) 与 use_cn_mirror（其余配置已完整保留）：$ConfigPath"
         } else {
             Write-Host "[配置保留] 检测到已有配置文件，已保留您原有的设置。"
         }

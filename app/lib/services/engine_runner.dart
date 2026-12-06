@@ -189,11 +189,35 @@ class EngineRunner {
       _resolvedExecutableOverride ?? Platform.resolvedExecutable,
     );
     final currentDir = _currentDirectoryOverride ?? Directory.current.path;
-
-    // 1. 同级打包目录：<exeDir>/engine/.venv/Scripts/python.exe + 核心依赖 + <exeDir>/engine/main.py
+    final searchRoots = <String>[exeDir, currentDir];
     final bundledEngineDir = p.join(exeDir, 'engine');
     final bundledVenvPy = _venvPythonPath(bundledEngineDir);
     final bundledMain = p.join(bundledEngineDir, 'main.py');
+
+    // 先定位可用 engine/main.py（优先 <exeDir>/engine/main.py，否则向上 8 层探测开发工作区）
+    final portableEngineDir = _findEngineDirWithMain(
+      bundledEngineDir,
+      searchRoots,
+    );
+
+    // 1. 数据目录外置独立环境：<storage.dataDir>/runtime/.venv（重装软件或换便携包无缝复用）
+    final dataDir = storage.dataDir?.trim();
+    final runtimeDir =
+        (dataDir != null && dataDir.isNotEmpty) ? p.join(dataDir, 'runtime') : null;
+    if (portableEngineDir != null && runtimeDir != null) {
+      final runtimeVenvPy = _venvPythonPath(runtimeDir);
+      if (_fileExists(runtimeVenvPy) && _hasValidVenvDependencies(runtimeDir)) {
+        return EngineEnvironmentStatus(
+          isReady: true,
+          source: EngineEnvironmentSource.dataDirRuntime,
+          pythonExecutable: p.normalize(runtimeVenvPy),
+          engineDir: portableEngineDir,
+          mainScriptPath: p.normalize(p.join(portableEngineDir, 'main.py')),
+        );
+      }
+    }
+
+    // 2. 同级打包目录：<exeDir>/engine/.venv/Scripts/python.exe + 核心依赖 + <exeDir>/engine/main.py
     if (_isValidVenvEngine(bundledEngineDir)) {
       return EngineEnvironmentStatus(
         isReady: true,
@@ -204,27 +228,13 @@ class EngineRunner {
       );
     }
 
-    // 2. 开发期向上级目录探测（从可执行文件目录与当前工作目录逐级向上）
-    final searchRoots = <String>[exeDir, currentDir];
+    // 3. 开发期向上级目录探测（从可执行文件目录与当前工作目录逐级向上）
     for (final root in searchRoots) {
       final hit = _searchParentForVenvEngine(root);
       if (hit != null) return hit;
     }
 
-    // 3. 便携包/源码内存在 engine/main.py：严禁在无有效 .venv 依赖时盲目回退 uv run --no-sync 造空壳 .venv
-    String? portableEngineDir;
-    if (_fileExists(bundledMain)) {
-      portableEngineDir = p.normalize(bundledEngineDir);
-    } else {
-      for (final root in searchRoots) {
-        final foundDir = _searchParentForMainScript(root);
-        if (foundDir != null) {
-          portableEngineDir = foundDir;
-          break;
-        }
-      }
-    }
-
+    // 4. 便携包/源码内存在 engine/main.py：严禁在无有效 .venv 依赖时盲目回退 uv run --no-sync 造空壳 .venv
     if (portableEngineDir != null) {
       final portableHasValidVenvDeps =
           _hasValidVenvDependencies(portableEngineDir);
@@ -251,8 +261,12 @@ class EngineRunner {
         );
       }
 
-      final hasShellVenv = _fileExists(_venvPythonPath(portableEngineDir)) &&
-          !portableHasValidVenvDeps;
+      final hasRuntimeShellVenv = runtimeDir != null &&
+          _fileExists(_venvPythonPath(runtimeDir)) &&
+          !_hasValidVenvDependencies(runtimeDir);
+      final hasShellVenv = (_fileExists(_venvPythonPath(portableEngineDir)) &&
+              !portableHasValidVenvDeps) ||
+          hasRuntimeShellVenv;
       final guidance = hasShellVenv
           ? '当前制歌环境不完整（缺少核心依赖），请点击下方「一键安装制歌环境」重新修复，或展开「高级选项」手动指定已配置好的 Python 程序。'
           : '尚未安装制歌环境。点击下方「一键安装制歌环境」，程序会自动帮你配置好运行环境；如果你已有现成环境，也可展开「高级选项」手动指定。';
@@ -272,6 +286,23 @@ class EngineRunner {
       guidanceMessage:
           '未找到制歌引擎目录。请确认软件目录完整，或展开「高级选项」手动指定引擎目录与 Python 程序。',
     );
+  }
+
+  String? _findEngineDirWithMain(
+    String bundledEngineDir,
+    List<String> searchRoots,
+  ) {
+    final bundledMain = p.join(bundledEngineDir, 'main.py');
+    if (_fileExists(bundledMain)) {
+      return p.normalize(bundledEngineDir);
+    }
+    for (final root in searchRoots) {
+      final foundDir = _searchParentForMainScript(root);
+      if (foundDir != null) {
+        return foundDir;
+      }
+    }
+    return null;
   }
 
   String _venvPythonPath(String engineDir) {
