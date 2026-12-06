@@ -1,5 +1,4 @@
 import 'dart:math' as math;
-import 'dart:ui' show FontVariation;
 
 import 'package:flutter/material.dart';
 
@@ -424,7 +423,7 @@ class _LyricsViewState extends State<LyricsView> {
             palette: palette,
             icon: Icons.volume_up_rounded,
             label: '慢速朗读',
-            onTap: () => onPlayLineTts?.call(index),
+            onTap: () => onPlayLineTts(index),
           ),
         _microAction(
           palette: palette,

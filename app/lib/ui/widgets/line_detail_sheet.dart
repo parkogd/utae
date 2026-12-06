@@ -66,7 +66,7 @@ class _LineDetailSheetState extends State<LineDetailSheet> {
                   ),
                   if (hasAudio)
                     FilledButton.tonalIcon(
-                      onPressed: () => onPlayLineTts?.call(_ttsRate),
+                      onPressed: () => onPlayLineTts(_ttsRate),
                       icon:
                           const Icon(Icons.record_voice_over_rounded, size: 18),
                       label: Text(_ttsRate < 0.95 ? '慢速朗读' : '原速朗读'),
