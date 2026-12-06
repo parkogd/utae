@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../models/song_data.dart';
+import '../theme/utae_theme.dart';
 
 /// 点击任意歌词分词弹出的原词跟读与语境释义卡片。
 /// 优先展示并朗读歌词中实际唱出的原词（`token.surface` / `token.reading` / `token.ttsFile`），
@@ -25,22 +26,27 @@ class VocabCardSheet extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
+    final palette = UtaePalette.of(context);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final atejiColor =
+        isDark ? const Color(0xFFFB7185) : const Color(0xFFE11D48);
+
+    final vocabItem = vocab;
     final hasWordAudio = resolvedTtsPath != null && onReplayTts != null;
     final hasLineAudio = resolvedLineTtsPath != null && onPlayLineTts != null;
 
     final displayWord = token.surface.trim().isNotEmpty
         ? token.surface.trim()
-        : (vocab?.lemma.trim() ?? '');
+        : (vocabItem?.lemma.trim() ?? '');
     final displayReading = token.reading.trim().isNotEmpty
         ? token.reading.trim()
-        : (vocab?.reading.trim() ?? '');
-    final showLemmaRef = vocab != null &&
-        vocab!.lemma.trim().isNotEmpty &&
-        vocab!.lemma.trim() != displayWord;
+        : (vocabItem?.reading.trim() ?? '');
+    final showLemmaRef = vocabItem != null &&
+        vocabItem.lemma.trim().isNotEmpty &&
+        vocabItem.lemma.trim() != displayWord;
 
     return SafeArea(
-      child: Padding(
+      child: SingleChildScrollView(
         padding: const EdgeInsets.fromLTRB(20, 14, 20, 22),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -52,7 +58,7 @@ class VocabCardSheet extends StatelessWidget {
                 height: 4,
                 margin: const EdgeInsets.only(bottom: 14),
                 decoration: BoxDecoration(
-                  color: Colors.white24,
+                  color: palette.borderSubtle,
                   borderRadius: BorderRadius.circular(2),
                 ),
               ),
@@ -71,27 +77,31 @@ class VocabCardSheet extends StatelessWidget {
                         children: [
                           Text(
                             displayWord,
-                            style: const TextStyle(
+                            style: TextStyle(
                               fontSize: 26,
                               fontWeight: FontWeight.w700,
+                              color: palette.textPrimary,
                             ),
                           ),
-                          if (vocab != null && vocab!.pos.isNotEmpty)
+                          if (vocabItem != null && vocabItem.pos.isNotEmpty)
                             Container(
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 8,
                                 vertical: 3,
                               ),
                               decoration: BoxDecoration(
-                                color:
-                                    colorScheme.primary.withValues(alpha: 0.2),
+                                color: palette.accentSoft,
                                 borderRadius: BorderRadius.circular(6),
+                                border: Border.all(
+                                  color: palette.accentBorder
+                                      .withValues(alpha: 0.6),
+                                ),
                               ),
                               child: Text(
-                                vocab!.pos,
+                                vocabItem.pos,
                                 style: TextStyle(
                                   fontSize: 12,
-                                  color: colorScheme.primary,
+                                  color: palette.accent,
                                   fontWeight: FontWeight.w600,
                                 ),
                               ),
@@ -103,15 +113,14 @@ class VocabCardSheet extends StatelessWidget {
                                 vertical: 3,
                               ),
                               decoration: BoxDecoration(
-                                color:
-                                    Colors.pinkAccent.withValues(alpha: 0.2),
+                                color: atejiColor.withValues(alpha: 0.14),
                                 borderRadius: BorderRadius.circular(6),
                               ),
-                              child: const Text(
+                              child: Text(
                                 '特殊唱音',
                                 style: TextStyle(
                                   fontSize: 12,
-                                  color: Colors.pinkAccent,
+                                  color: atejiColor,
                                   fontWeight: FontWeight.w600,
                                 ),
                               ),
@@ -124,21 +133,21 @@ class VocabCardSheet extends StatelessWidget {
                         Text(
                           '读音：$displayReading'
                           '${token.romaji.isNotEmpty ? '   (${token.romaji})' : ''}',
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontSize: 15,
-                            color: Colors.white70,
+                            color: palette.rubyText,
                             fontWeight: FontWeight.w500,
                           ),
                         ),
                       ],
-                      if (showLemmaRef) ...[
+                      if (vocabItem != null && showLemmaRef) ...[
                         const SizedBox(height: 4),
                         Text(
-                          '词典原形：${vocab!.lemma}'
-                          '${vocab!.reading.isNotEmpty && vocab!.reading != displayReading ? ' [${vocab!.reading}]' : ''}',
-                          style: const TextStyle(
+                          '词典原形：${vocabItem.lemma}'
+                          '${vocabItem.reading.isNotEmpty && vocabItem.reading != displayReading ? ' [${vocabItem.reading}]' : ''}',
+                          style: TextStyle(
                             fontSize: 13,
-                            color: Colors.white54,
+                            color: palette.textSecondary,
                           ),
                         ),
                       ],
@@ -172,44 +181,68 @@ class VocabCardSheet extends StatelessWidget {
               ),
             ],
             const SizedBox(height: 16),
-            const Divider(height: 1),
+            Divider(height: 1, color: palette.borderSubtle),
             const SizedBox(height: 14),
-            if (vocab != null && vocab!.meaningInContext.isNotEmpty) ...[
-              const Text(
+            if (vocabItem != null && vocabItem.meaningInContext.isNotEmpty) ...[
+              Text(
                 '本句语境释义',
                 style: TextStyle(
                   fontSize: 12,
-                  color: Colors.white54,
+                  color: palette.textSecondary,
                   fontWeight: FontWeight.w600,
                 ),
               ),
               const SizedBox(height: 6),
               Text(
-                vocab!.meaningInContext,
-                style: const TextStyle(fontSize: 15, height: 1.55),
+                vocabItem.meaningInContext,
+                style: TextStyle(
+                  fontSize: 15,
+                  height: 1.55,
+                  color: palette.textPrimary,
+                ),
               ),
             ] else
-              const Text(
+              Text(
                 '该分词为助词或无独立词典条目，可直接点击上方发音按钮跟读原词或慢听本句。',
-                style: TextStyle(fontSize: 14, color: Colors.white60),
+                style: TextStyle(
+                  fontSize: 14,
+                  height: 1.5,
+                  color: palette.textSecondary,
+                ),
               ),
             if (token.rhythmTags.isNotEmpty) ...[
               const SizedBox(height: 14),
               Wrap(
                 spacing: 8,
+                runSpacing: 6,
                 children: token.rhythmTags.map((tag) {
                   final (label, color) = switch (tag) {
-                    'sokuon' => ('含促音（っ 停顿半拍）', Colors.amber),
-                    'chouon' => ('含长音（ー 延长一拍）', Colors.cyanAccent),
-                    'hatsuon' => ('含拨音（ん 鼻音收尾）', Colors.purpleAccent),
-                    _ => (tag, Colors.white70),
+                    'sokuon' => (
+                        '含促音（っ 停顿半拍）',
+                        palette.warningFg,
+                      ),
+                    'chouon' => (
+                        '含长音（ー 延长一拍）',
+                        palette.accent,
+                      ),
+                    'hatsuon' => (
+                        '含拨音（ん 鼻音收尾）',
+                        isDark
+                            ? const Color(0xFFC084FC)
+                            : const Color(0xFF7C3AED),
+                      ),
+                    _ => (tag, palette.textSecondary),
                   };
                   return Chip(
                     label: Text(
                       label,
-                      style: TextStyle(fontSize: 12, color: color),
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: color,
+                        fontWeight: FontWeight.w500,
+                      ),
                     ),
-                    backgroundColor: color.withValues(alpha: 0.14),
+                    backgroundColor: color.withValues(alpha: 0.12),
                     side: BorderSide(color: color.withValues(alpha: 0.35)),
                     visualDensity: VisualDensity.compact,
                   );

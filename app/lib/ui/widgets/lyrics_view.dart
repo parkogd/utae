@@ -7,6 +7,7 @@ import '../../models/song_data.dart';
 import '../../models/user_notes.dart';
 import '../../services/alignment_calculator.dart';
 import '../../services/audio_engine.dart';
+import '../theme/utae_theme.dart';
 
 /// 四层歌词显示配置。
 class LyricsLayerConfig {
@@ -58,7 +59,7 @@ class LyricsLayerConfig {
   }
 }
 
-/// 滚动高亮歌词列表：支持四层开关、节奏标记视觉区分、特殊唱音提示、单句循环与 A-B 选点。
+/// 中央单栏居中歌词流：四层舒展逐词排版、逐词卡拉 OK 扫色高亮、当前句内嵌微操作条。
 class LyricsView extends StatefulWidget {
   final List<LineItem> lines;
   final List<EffectiveLineTiming> timings;
@@ -75,6 +76,12 @@ class LyricsView extends StatefulWidget {
   final ValueChanged<int> onOpenLineDetail;
   final void Function(int lineIndex, TokenItem token) onTokenTap;
 
+  /// 可选：当前句内嵌「慢速朗读」回调（仅当该句有有效 ttsFile 且传入回调时显示）。
+  final ValueChanged<int>? onPlayLineTts;
+
+  /// 可选：当前句内嵌「对齐到此句」回调。
+  final ValueChanged<int>? onAlignToLine;
+
   const LyricsView({
     super.key,
     required this.lines,
@@ -90,6 +97,8 @@ class LyricsView extends StatefulWidget {
     required this.onSetAbPoint,
     required this.onOpenLineDetail,
     required this.onTokenTap,
+    this.onPlayLineTts,
+    this.onAlignToLine,
   });
 
   @override
@@ -98,12 +107,6 @@ class LyricsView extends StatefulWidget {
 
 class _LyricsViewState extends State<LyricsView> {
   static final RegExp _kanjiRe = RegExp(r'[\u4e00-\u9fff\u3400-\u4dbf々]');
-  static const List<String> _jpFontFallback = [
-    'Yu Gothic UI',
-    'Meiryo',
-    'Microsoft YaHei UI',
-    'Noto Sans CJK SC',
-  ];
   final List<GlobalKey> _lineKeys = [];
 
   @override
@@ -128,7 +131,7 @@ class _LyricsViewState extends State<LyricsView> {
             ctx,
             duration: const Duration(milliseconds: 280),
             curve: Curves.easeOutCubic,
-            alignment: 0.35,
+            alignment: 0.34,
           );
         }
       });
@@ -139,14 +142,6 @@ class _LyricsViewState extends State<LyricsView> {
     _lineKeys
       ..clear()
       ..addAll(List.generate(widget.lines.length, (_) => GlobalKey()));
-  }
-
-  String _formatMs(int ms) {
-    final totalSec = ms ~/ 1000;
-    final min = totalSec ~/ 60;
-    final sec = totalSec % 60;
-    final tenths = (ms % 1000) ~/ 100;
-    return '${min.toString().padLeft(2, '0')}:${sec.toString().padLeft(2, '0')}.$tenths';
   }
 
   ReadingOverride? _findReadingOverride(String lineId, int tokenIndex) {
@@ -169,17 +164,21 @@ class _LyricsViewState extends State<LyricsView> {
 
   @override
   Widget build(BuildContext context) {
+    final palette = UtaePalette.of(context);
     if (widget.lines.isEmpty) {
-      return const Center(
+      return Center(
         child: Text(
           '该歌曲暂无结构化歌词数据',
-          style: TextStyle(color: Colors.white54),
+          style: TextStyle(color: palette.textMuted, fontSize: 14),
         ),
       );
     }
 
+    final abStart = widget.engineState.abStartLineIndex;
+    final abEnd = widget.engineState.abEndLineIndex;
+
     return ListView.builder(
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 80),
+      padding: const EdgeInsets.fromLTRB(16, 28, 16, 228),
       itemCount: widget.lines.length,
       itemBuilder: (context, index) {
         final line = widget.lines[index];
@@ -191,187 +190,286 @@ class _LyricsViewState extends State<LyricsView> {
             child: const SizedBox.shrink(),
           );
         }
-        final timing = index < widget.timings.length ? widget.timings[index] : null;
+        final timing =
+            index < widget.timings.length ? widget.timings[index] : null;
         final isActive = index == widget.activeLineIndex;
-        final isSelected = index == widget.selectedLineIndex;
         final isSingleLooping =
             widget.engineState.loopMode == LoopMode.singleLine &&
                 widget.engineState.loopLineIndex == index;
         final isInAbRange = widget.engineState.loopMode == LoopMode.abRange &&
-            widget.engineState.abStartLineIndex != null &&
-            widget.engineState.abEndLineIndex != null &&
-            index >= widget.engineState.abStartLineIndex! &&
-            index <= widget.engineState.abEndLineIndex!;
+            abStart != null &&
+            abEnd != null &&
+            index >= abStart &&
+            index <= abEnd;
         final isPendingA = widget.pendingAbStartIndex == index;
+
+        String? abBadgeLabel;
+        if (isPendingA) {
+          abBadgeLabel = 'A';
+        } else if (isInAbRange) {
+          if (abStart == abEnd) {
+            abBadgeLabel = 'A-B';
+          } else if (index == abStart) {
+            abBadgeLabel = 'A';
+          } else if (index == abEnd) {
+            abBadgeLabel = 'B';
+          } else {
+            abBadgeLabel = 'A-B';
+          }
+        }
 
         return KeyedSubtree(
           key: _lineKeys[index],
-          child: _buildLineCard(
-            context: context,
-            index: index,
-            line: line,
-            timing: timing,
-            isActive: isActive,
-            isSelected: isSelected,
-            isSingleLooping: isSingleLooping,
-            isInAbRange: isInAbRange,
-            isPendingA: isPendingA,
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 720),
+              child: _buildLineItem(
+                context: context,
+                palette: palette,
+                index: index,
+                line: line,
+                timing: timing,
+                isActive: isActive,
+                isSingleLooping: isSingleLooping,
+                isInAbRange: isInAbRange,
+                abBadgeLabel: abBadgeLabel,
+              ),
+            ),
           ),
         );
       },
     );
   }
 
-  Widget _buildLineCard({
+  Widget _buildLineItem({
     required BuildContext context,
+    required UtaePalette palette,
     required int index,
     required LineItem line,
     required EffectiveLineTiming? timing,
     required bool isActive,
-    required bool isSelected,
     required bool isSingleLooping,
     required bool isInAbRange,
-    required bool isPendingA,
+    required String? abBadgeLabel,
   }) {
-    final primary = Theme.of(context).colorScheme.primary;
-    final bgColor = isActive
-        ? primary.withValues(alpha: 0.16)
+    final isSelectingAbEnd = widget.pendingAbStartIndex != null;
+    final cardDecoration = isActive
+        ? BoxDecoration(
+            color: palette.accentSoft,
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(
+              color: palette.accentBorder.withValues(alpha: 0.45),
+              width: 1.2,
+            ),
+          )
         : isInAbRange
-            ? Colors.teal.withValues(alpha: 0.12)
-            : isSelected
-                ? Colors.white.withValues(alpha: 0.05)
-                : Colors.transparent;
-    final borderColor = isActive
-        ? primary.withValues(alpha: 0.7)
-        : isSingleLooping
-            ? Colors.amber.withValues(alpha: 0.75)
-            : isInAbRange || isPendingA
-                ? Colors.tealAccent.withValues(alpha: 0.55)
-                : Colors.white.withValues(alpha: 0.06);
+            ? BoxDecoration(
+                color: palette.accentSoft.withValues(alpha: 0.42),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: palette.accentBorder.withValues(alpha: 0.35),
+                  width: 1,
+                ),
+              )
+            : null;
+
+    final contentPadding = isActive
+        ? const EdgeInsets.symmetric(horizontal: 20, vertical: 18)
+        : const EdgeInsets.symmetric(horizontal: 16, vertical: 13);
 
     return Container(
-      margin: const EdgeInsets.only(bottom: 10),
-      decoration: BoxDecoration(
-        color: bgColor,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: borderColor, width: isActive ? 1.5 : 1),
-      ),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(14),
-        onTap: () => widget.onLineTap(index),
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(14, 12, 10, 12),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+      margin: EdgeInsets.symmetric(vertical: isActive ? 8 : 3),
+      decoration: cardDecoration,
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(isActive ? 18 : 14),
+          onTap: () {
+            if (isSelectingAbEnd) {
+              widget.onSetAbPoint(index);
+            } else {
+              widget.onLineTap(index);
+            }
+          },
+          child: Stack(
             children: [
-              Row(
-                children: [
-                  Text(
-                    timing != null ? _formatMs(timing.effectiveStartMs) : '--:--',
-                    style: TextStyle(
-                      fontSize: 11,
-                      fontFamily: 'monospace',
-                      color: isActive ? primary : Colors.white38,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  if (isSingleLooping) ...[
-                    const SizedBox(width: 8),
-                    _miniTag('单句循环', Colors.amber),
+              Padding(
+                padding: contentPadding,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    if (line.tokens.isNotEmpty)
+                      _buildAlignedTokenRow(
+                        context: context,
+                        palette: palette,
+                        index: index,
+                        line: line,
+                        timing: timing,
+                        isActive: isActive,
+                      )
+                    else if (widget.layerConfig.showOriginal)
+                      SizedBox(
+                        width: double.infinity,
+                        child: Text(
+                          line.original,
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            fontFamily: 'NotoSansJP',
+                            fontFamilyFallback: kUtaeFontFallback,
+                            fontSize: isActive ? 25 : 18.5,
+                            fontWeight:
+                                isActive ? FontWeight.w600 : FontWeight.w500,
+                            fontVariations: [
+                              FontVariation('wght', isActive ? 600 : 500),
+                            ],
+                            letterSpacing: isActive ? 1.0 : 0.7,
+                            color: isActive
+                                ? palette.textPrimary
+                                : palette.textPrimary.withValues(alpha: 0.85),
+                            height: 1.35,
+                          ),
+                        ),
+                      ),
+                    if (widget.layerConfig.showTranslation &&
+                        line.translationNatural.isNotEmpty) ...[
+                      const SizedBox(height: 10),
+                      SizedBox(
+                        width: double.infinity,
+                        child: Text(
+                          line.translationNatural,
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            fontFamily: 'NotoSansJP',
+                            fontFamilyFallback: kUtaeFontFallback,
+                            fontSize: isActive ? 15 : 14,
+                            fontWeight: FontWeight.w400,
+                            fontVariations: const [FontVariation('wght', 400)],
+                            color: isActive
+                                ? palette.textPrimary.withValues(alpha: 0.88)
+                                : palette.textSecondary,
+                            height: 1.5,
+                          ),
+                        ),
+                      ),
+                    ],
+                    if (isActive) ...[
+                      const SizedBox(height: 14),
+                      _buildActiveActionBar(
+                        palette: palette,
+                        index: index,
+                        line: line,
+                        isSingleLooping: isSingleLooping,
+                      ),
+                    ],
                   ],
-                  if (isInAbRange) ...[
-                    const SizedBox(width: 8),
-                    _miniTag('A-B 区间', Colors.tealAccent),
-                  ] else if (isPendingA) ...[
-                    const SizedBox(width: 8),
-                    _miniTag('已设 A 点', Colors.tealAccent),
-                  ],
-                  const Spacer(),
-                  IconButton(
-                    tooltip: isSingleLooping ? '取消单句循环' : '单句循环（含吸气缓冲）',
-                    visualDensity: VisualDensity.compact,
-                    iconSize: 18,
-                    color: isSingleLooping ? Colors.amber : Colors.white54,
-                    onPressed: () => widget.onToggleSingleLoop(index),
-                    icon: const Icon(Icons.repeat_one_rounded),
-                  ),
-                  IconButton(
-                    tooltip: widget.pendingAbStartIndex == null
-                        ? '设为 A-B 循环起点 A'
-                        : '设为 A-B 循环终点 B',
-                    visualDensity: VisualDensity.compact,
-                    iconSize: 18,
-                    color: (isInAbRange || isPendingA)
-                        ? Colors.tealAccent
-                        : Colors.white54,
-                    onPressed: () => widget.onSetAbPoint(index),
-                    icon: const Icon(Icons.linear_scale_rounded),
-                  ),
-                  IconButton(
-                    tooltip: '单句精读（直译/语法/慢速朗读）',
-                    visualDensity: VisualDensity.compact,
-                    iconSize: 18,
-                    color: Colors.white54,
-                    onPressed: () => widget.onOpenLineDetail(index),
-                    icon: const Icon(Icons.menu_book_rounded),
-                  ),
-                ],
+                ),
               ),
-              const SizedBox(height: 6),
-              if (line.tokens.isNotEmpty)
-                _buildAlignedTokenRow(
-                  context: context,
-                  index: index,
-                  line: line,
-                  timing: timing,
-                  isActive: isActive,
-                )
-              else if (widget.layerConfig.showOriginal)
-                SizedBox(
-                  width: double.infinity,
-                  child: Text(
-                    line.original,
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      fontFamily: 'NotoSansJP',
-                      fontFamilyFallback: _jpFontFallback,
-                      fontSize: isActive ? 25 : 18.5,
-                      fontWeight: isActive ? FontWeight.w600 : FontWeight.w500,
-                      fontVariations: [
-                        FontVariation('wght', isActive ? 600 : 500),
-                      ],
-                      letterSpacing: isActive ? 1.1 : 0.8,
-                      color: isActive
-                          ? Colors.white
-                          : Colors.white.withValues(alpha: 0.82),
-                      height: 1.35,
+              if (abBadgeLabel != null)
+                Positioned(
+                  top: 8,
+                  right: 10,
+                  child: Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: palette.accent.withValues(alpha: 0.16),
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(
+                        color: palette.accent.withValues(alpha: 0.5),
+                      ),
+                    ),
+                    child: Text(
+                      abBadgeLabel,
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w700,
+                        color: palette.accent,
+                      ),
                     ),
                   ),
                 ),
-              if (widget.layerConfig.showTranslation &&
-                  line.translationNatural.isNotEmpty) ...[
-                const SizedBox(height: 12),
-                SizedBox(
-                  width: double.infinity,
-                  child: Text(
-                    line.translationNatural,
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      fontFamily: 'NotoSansJP',
-                      fontFamilyFallback: _jpFontFallback,
-                      fontSize: 15,
-                      fontWeight: FontWeight.w400,
-                      fontVariations: const [FontVariation('wght', 400)],
-                      color: isActive
-                          ? Colors.white.withValues(alpha: 0.92)
-                          : Colors.white60,
-                      height: 1.55,
-                    ),
-                  ),
-                ),
-              ],
             ],
           ),
+        ),
+      ),
+    );
+  }
+
+  /// 当前句底部居中内嵌的极简微操作条（无厚重按钮框）。
+  Widget _buildActiveActionBar({
+    required UtaePalette palette,
+    required int index,
+    required LineItem line,
+    required bool isSingleLooping,
+  }) {
+    final onPlayLineTts = widget.onPlayLineTts;
+    final onAlignToLine = widget.onAlignToLine;
+    final showSlowRead = line.hasTts && onPlayLineTts != null;
+
+    return Wrap(
+      alignment: WrapAlignment.center,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      spacing: 14,
+      runSpacing: 6,
+      children: [
+        _microAction(
+          palette: palette,
+          icon: Icons.repeat_one_rounded,
+          label: '单句循环',
+          highlighted: isSingleLooping,
+          onTap: () => widget.onToggleSingleLoop(index),
+        ),
+        if (showSlowRead)
+          _microAction(
+            palette: palette,
+            icon: Icons.volume_up_rounded,
+            label: '慢速朗读',
+            onTap: () => onPlayLineTts?.call(index),
+          ),
+        _microAction(
+          palette: palette,
+          icon: Icons.menu_book_rounded,
+          label: '单句精读',
+          onTap: () => widget.onOpenLineDetail(index),
+        ),
+        if (onAlignToLine != null)
+          _microAction(
+            palette: palette,
+            icon: Icons.my_location_rounded,
+            label: '对齐到此句',
+            onTap: () => onAlignToLine(index),
+          ),
+      ],
+    );
+  }
+
+  Widget _microAction({
+    required UtaePalette palette,
+    required IconData icon,
+    required String label,
+    required VoidCallback onTap,
+    bool highlighted = false,
+  }) {
+    final fg = highlighted ? palette.accent : palette.textSecondary;
+    return InkWell(
+      borderRadius: BorderRadius.circular(8),
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 15, color: fg),
+            const SizedBox(width: 4),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: highlighted ? FontWeight.w700 : FontWeight.w500,
+                color: fg,
+              ),
+            ),
+          ],
         ),
       ),
     );
@@ -380,16 +478,15 @@ class _LyricsViewState extends State<LyricsView> {
   /// 四层对齐舒展排版 + 逐词卡拉 OK 同步高亮（严禁使用 FittedBox / Transform.scale 压缩字形）。
   Widget _buildAlignedTokenRow({
     required BuildContext context,
+    required UtaePalette palette,
     required int index,
     required LineItem line,
     required EffectiveLineTiming? timing,
     required bool isActive,
   }) {
     final posMs = widget.engineState.position.inMilliseconds;
-    // 固定清晰字号（高亮句 25px / 非高亮句 18.5px），自然换行绝不横向挤压字形
     final baseSurfaceFontSize = isActive ? 25.0 : 18.5;
 
-    // 统一计算本行是否需要预留振假名/罗马音槽位，确保所有 Token 基线严格水平对齐
     var lineHasFurigana = false;
     var lineHasRomaji = false;
     for (var tIdx = 0; tIdx < line.tokens.length; tIdx++) {
@@ -421,13 +518,15 @@ class _LyricsViewState extends State<LyricsView> {
           for (var tIdx = 0; tIdx < line.tokens.length; tIdx++) ...[
             _buildTokenChip(
               context: context,
+              palette: palette,
               lineIndex: index,
               lineId: line.id,
               tokenIndex: tIdx,
               token: line.tokens[tIdx],
-              tokenTiming: (timing != null && tIdx < timing.tokenTimings.length)
-                  ? timing.tokenTimings[tIdx]
-                  : null,
+              tokenTiming:
+                  (timing != null && tIdx < timing.tokenTimings.length)
+                      ? timing.tokenTimings[tIdx]
+                      : null,
               positionMs: posMs,
               isActiveLine: isActive,
               surfaceFontSize: baseSurfaceFontSize,
@@ -435,14 +534,14 @@ class _LyricsViewState extends State<LyricsView> {
               reserveRomajiSlot: lineHasRomaji,
             ),
             if (_hasBreathMarkAfter(line.id, tIdx))
-              const Padding(
-                padding: EdgeInsets.symmetric(horizontal: 2),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 2),
                 child: Text(
                   'V',
                   style: TextStyle(
                     fontSize: 13,
                     fontWeight: FontWeight.w800,
-                    color: Colors.lightGreenAccent,
+                    color: palette.accent,
                   ),
                 ),
               ),
@@ -486,6 +585,7 @@ class _LyricsViewState extends State<LyricsView> {
 
   Widget _buildTokenChip({
     required BuildContext context,
+    required UtaePalette palette,
     required int lineIndex,
     required String lineId,
     required int tokenIndex,
@@ -498,19 +598,16 @@ class _LyricsViewState extends State<LyricsView> {
     required bool reserveRomajiSlot,
   }) {
     final override = _findReadingOverride(lineId, tokenIndex);
-    final reading =
-        (override != null && override.customReading.isNotEmpty)
-            ? override.customReading
-            : token.reading;
-    final romaji =
-        (override != null && override.customRomaji.isNotEmpty)
-            ? override.customRomaji
-            : token.romaji;
+    final reading = (override != null && override.customReading.isNotEmpty)
+        ? override.customReading
+        : token.reading;
+    final romaji = (override != null && override.customRomaji.isNotEmpty)
+        ? override.customRomaji
+        : token.romaji;
 
     final showFuriganaText = _shouldShowFurigana(token, reading);
     final showRomajiText = widget.layerConfig.showRomaji && romaji.isNotEmpty;
 
-    // 计算当前分词的卡拉 OK 进度（0.0=未唱, 0..1=正在唱扫色, 1.0=已唱过）
     double karaokeProgress = 0.0;
     var isCurrentlySinging = false;
     if (isActiveLine && tokenTiming != null) {
@@ -527,19 +624,21 @@ class _LyricsViewState extends State<LyricsView> {
       }
     }
 
-    final primary = Theme.of(context).colorScheme.primary;
-    final sungColor = Color.lerp(primary, Colors.cyanAccent, 0.35) ?? primary;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final atejiColor =
+        isDark ? const Color(0xFFFB7185) : const Color(0xFFE11D48);
+    final sungColor = palette.accent;
     final unsungSurfaceColor = isActiveLine
-        ? Colors.white
-        : Colors.white.withValues(alpha: 0.80);
+        ? palette.textPrimary
+        : palette.textPrimary.withValues(alpha: 0.85);
     final furiganaColor = token.isAteji
-        ? Colors.pinkAccent
+        ? atejiColor
         : (karaokeProgress > 0.0
-            ? sungColor.withValues(alpha: 0.96)
-            : (isActiveLine ? Colors.white.withValues(alpha: 0.82) : Colors.white60));
+            ? palette.rubyActive
+            : (isActiveLine ? palette.rubyActive : palette.rubyText));
     final romajiColor = karaokeProgress > 0.0
-        ? sungColor.withValues(alpha: 0.90)
-        : (isActiveLine ? Colors.white70 : Colors.white54);
+        ? palette.accent
+        : palette.textSecondary;
 
     return Material(
       color: Colors.transparent,
@@ -550,9 +649,9 @@ class _LyricsViewState extends State<LyricsView> {
           padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 3),
           decoration: BoxDecoration(
             color: isCurrentlySinging
-                ? primary.withValues(alpha: 0.18)
+                ? palette.accent.withValues(alpha: 0.14)
                 : token.isAteji
-                    ? Colors.pinkAccent.withValues(alpha: 0.12)
+                    ? atejiColor.withValues(alpha: 0.10)
                     : Colors.transparent,
             borderRadius: BorderRadius.circular(8),
           ),
@@ -571,7 +670,7 @@ class _LyricsViewState extends State<LyricsView> {
                               reading,
                               style: TextStyle(
                                 fontFamily: 'NotoSansJP',
-                                fontFamilyFallback: _jpFontFallback,
+                                fontFamilyFallback: kUtaeFontFallback,
                                 fontSize: 12,
                                 height: 1.25,
                                 color: furiganaColor,
@@ -589,13 +688,13 @@ class _LyricsViewState extends State<LyricsView> {
                               ),
                             ),
                             if (token.isAteji)
-                              const Padding(
-                                padding: EdgeInsets.only(left: 2),
+                              Padding(
+                                padding: const EdgeInsets.only(left: 2),
                                 child: Text(
                                   '★',
                                   style: TextStyle(
                                     fontSize: 9.5,
-                                    color: Colors.pinkAccent,
+                                    color: atejiColor,
                                   ),
                                 ),
                               ),
@@ -610,11 +709,12 @@ class _LyricsViewState extends State<LyricsView> {
                   text: token.surface,
                   baseStyle: TextStyle(
                     fontFamily: 'NotoSansJP',
-                    fontFamilyFallback: _jpFontFallback,
+                    fontFamilyFallback: kUtaeFontFallback,
                     fontSize: surfaceFontSize,
                     height: 1.25,
-                    letterSpacing: isActiveLine ? 1.1 : 0.8,
-                    fontWeight: isActiveLine ? FontWeight.w600 : FontWeight.w500,
+                    letterSpacing: isActiveLine ? 1.0 : 0.7,
+                    fontWeight:
+                        isActiveLine ? FontWeight.w600 : FontWeight.w500,
                     fontVariations: [
                       FontVariation('wght', isActiveLine ? 600 : 500),
                     ],
@@ -632,10 +732,10 @@ class _LyricsViewState extends State<LyricsView> {
                           romaji,
                           style: TextStyle(
                             fontFamily: 'NotoSansJP',
-                            fontFamilyFallback: _jpFontFallback,
+                            fontFamilyFallback: kUtaeFontFallback,
                             fontSize: 13,
                             height: 1.25,
-                            letterSpacing: 0.4,
+                            letterSpacing: 0.35,
                             color: romajiColor,
                             fontWeight: isCurrentlySinging
                                 ? FontWeight.w600
@@ -653,24 +753,6 @@ class _LyricsViewState extends State<LyricsView> {
               ],
             ],
           ),
-        ),
-      ),
-    );
-  }
-
-  Widget _miniTag(String text, Color color) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.18),
-        borderRadius: BorderRadius.circular(5),
-      ),
-      child: Text(
-        text,
-        style: TextStyle(
-          fontSize: 10,
-          fontWeight: FontWeight.w700,
-          color: color,
         ),
       ),
     );

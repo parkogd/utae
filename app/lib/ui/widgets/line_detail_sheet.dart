@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../models/song_data.dart';
+import '../theme/utae_theme.dart';
 
 /// 单句精读抽屉：展示原文、意译、直译、语法注释列表，以及支持 0.8x / 1.0x 语速切换的单句朗读。
 class LineDetailSheet extends StatefulWidget {
@@ -24,9 +25,10 @@ class _LineDetailSheetState extends State<LineDetailSheet> {
 
   @override
   Widget build(BuildContext context) {
+    final palette = UtaePalette.of(context);
     final line = widget.line;
-    final hasAudio =
-        widget.resolvedLineTtsPath != null && widget.onPlayLineTts != null;
+    final onPlayLineTts = widget.onPlayLineTts;
+    final hasAudio = widget.resolvedLineTtsPath != null && onPlayLineTts != null;
 
     return SafeArea(
       child: DraggableScrollableSheet(
@@ -45,47 +47,93 @@ class _LineDetailSheetState extends State<LineDetailSheet> {
                   height: 4,
                   margin: const EdgeInsets.only(bottom: 14),
                   decoration: BoxDecoration(
-                    color: Colors.white24,
+                    color: palette.borderSubtle,
                     borderRadius: BorderRadius.circular(2),
                   ),
                 ),
               ),
               Row(
                 children: [
-                  const Expanded(
+                  Expanded(
                     child: Text(
                       '单句精读',
-                      style:
-                          TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+                      style: TextStyle(
+                        fontSize: 18,
+                        fontWeight: FontWeight.w700,
+                        color: palette.textPrimary,
+                      ),
                     ),
                   ),
                   if (hasAudio)
                     FilledButton.tonalIcon(
-                      onPressed: () => widget.onPlayLineTts!(_ttsRate),
-                      icon: const Icon(Icons.record_voice_over_rounded, size: 18),
+                      onPressed: () => onPlayLineTts?.call(_ttsRate),
+                      icon:
+                          const Icon(Icons.record_voice_over_rounded, size: 18),
                       label: Text(_ttsRate < 0.95 ? '慢速朗读' : '原速朗读'),
                     ),
                 ],
               ),
               if (hasAudio) ...[
                 const SizedBox(height: 10),
-                Row(
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
-                    const Text(
+                    Text(
                       '朗读语速：',
-                      style: TextStyle(fontSize: 12.5, color: Colors.white60),
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: palette.textSecondary,
+                      ),
                     ),
-                    const SizedBox(width: 6),
                     ChoiceChip(
-                      label: const Text('0.8x 慢听', style: TextStyle(fontSize: 12)),
+                      label: Text(
+                        '0.8x 慢听',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: (_ttsRate - 0.8).abs() < 0.01
+                              ? FontWeight.w600
+                              : FontWeight.w500,
+                          color: (_ttsRate - 0.8).abs() < 0.01
+                              ? palette.accent
+                              : palette.textSecondary,
+                        ),
+                      ),
                       selected: (_ttsRate - 0.8).abs() < 0.01,
+                      selectedColor: palette.accentSoft,
+                      backgroundColor: palette.surfaceSubtle,
+                      side: BorderSide(
+                        color: (_ttsRate - 0.8).abs() < 0.01
+                            ? palette.accentBorder
+                            : palette.borderSubtle,
+                      ),
+                      showCheckmark: false,
                       onSelected: (_) => setState(() => _ttsRate = 0.8),
                       visualDensity: VisualDensity.compact,
                     ),
-                    const SizedBox(width: 8),
                     ChoiceChip(
-                      label: const Text('1.0x 原速', style: TextStyle(fontSize: 12)),
+                      label: Text(
+                        '1.0x 原速',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: (_ttsRate - 1.0).abs() < 0.01
+                              ? FontWeight.w600
+                              : FontWeight.w500,
+                          color: (_ttsRate - 1.0).abs() < 0.01
+                              ? palette.accent
+                              : palette.textSecondary,
+                        ),
+                      ),
                       selected: (_ttsRate - 1.0).abs() < 0.01,
+                      selectedColor: palette.accentSoft,
+                      backgroundColor: palette.surfaceSubtle,
+                      side: BorderSide(
+                        color: (_ttsRate - 1.0).abs() < 0.01
+                            ? palette.accentBorder
+                            : palette.borderSubtle,
+                      ),
+                      showCheckmark: false,
                       onSelected: (_) => setState(() => _ttsRate = 1.0),
                       visualDensity: VisualDensity.compact,
                     ),
@@ -96,27 +144,30 @@ class _LineDetailSheetState extends State<LineDetailSheet> {
               Container(
                 padding: const EdgeInsets.all(14),
                 decoration: BoxDecoration(
-                  color: Colors.white.withValues(alpha: 0.05),
-                  borderRadius: BorderRadius.circular(12),
+                  color: palette.surfaceSubtle,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: palette.borderSubtle),
                 ),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
                       line.original,
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 18,
                         fontWeight: FontWeight.w600,
                         height: 1.45,
+                        color: palette.textPrimary,
                       ),
                     ),
                     if (line.translationNatural.isNotEmpty) ...[
                       const SizedBox(height: 8),
                       Text(
                         '意译：${line.translationNatural}',
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 14,
-                          color: Colors.white70,
+                          height: 1.5,
+                          color: palette.textPrimary.withValues(alpha: 0.85),
                         ),
                       ),
                     ],
@@ -124,9 +175,10 @@ class _LineDetailSheetState extends State<LineDetailSheet> {
                       const SizedBox(height: 4),
                       Text(
                         '直译：${line.translationLiteral}',
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 13,
-                          color: Colors.white54,
+                          height: 1.5,
+                          color: palette.textSecondary,
                         ),
                       ),
                     ],
@@ -134,19 +186,19 @@ class _LineDetailSheetState extends State<LineDetailSheet> {
                 ),
               ),
               const SizedBox(height: 18),
-              const Text(
+              Text(
                 '语法与表达注释',
                 style: TextStyle(
                   fontSize: 14,
                   fontWeight: FontWeight.w700,
-                  color: Colors.white70,
+                  color: palette.textPrimary,
                 ),
               ),
               const SizedBox(height: 10),
               if (line.grammarNotes.isEmpty)
-                const Text(
+                Text(
                   '本句暂无额外语法注释。',
-                  style: TextStyle(color: Colors.white54),
+                  style: TextStyle(color: palette.textSecondary),
                 )
               else
                 ...line.grammarNotes.map(
@@ -155,19 +207,23 @@ class _LineDetailSheetState extends State<LineDetailSheet> {
                     child: Row(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        const Padding(
-                          padding: EdgeInsets.only(top: 6),
+                        Padding(
+                          padding: const EdgeInsets.only(top: 7),
                           child: Icon(
                             Icons.circle,
                             size: 6,
-                            color: Color(0xFF818CF8),
+                            color: palette.accent,
                           ),
                         ),
                         const SizedBox(width: 10),
                         Expanded(
                           child: Text(
                             note,
-                            style: const TextStyle(fontSize: 14, height: 1.55),
+                            style: TextStyle(
+                              fontSize: 14,
+                              height: 1.55,
+                              color: palette.textPrimary,
+                            ),
                           ),
                         ),
                       ],

@@ -1,13 +1,16 @@
 import 'package:flutter/material.dart';
 
 import '../../services/audio_engine.dart';
+import '../theme/utae_theme.dart';
 
-/// 专业练唱调音台面板（支持双轨混音/单轨音量、保调变速、Pre-roll 缓冲与循环状态）。
+/// 双主题适配的专业练唱调音面板（右侧高级抽屉与独立面板复用）。
+/// 支持双轨混音/单轨音量、保调变速、Pre-roll 吸气缓冲、点词发音暂停开关与循环状态管理。
 class MixerPanel extends StatelessWidget {
   final AudioEngine engine;
   final ValueChanged<double> onSpeedChanged;
   final VoidCallback onClearLoop;
   final bool compact;
+  final bool showTransport;
 
   const MixerPanel({
     super.key,
@@ -15,6 +18,7 @@ class MixerPanel extends StatelessWidget {
     required this.onSpeedChanged,
     required this.onClearLoop,
     this.compact = false,
+    this.showTransport = false,
   });
 
   static String _fmt(Duration d) {
@@ -26,6 +30,8 @@ class MixerPanel extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final palette = UtaePalette.of(context);
+
     return ListenableBuilder(
       listenable: engine,
       builder: (context, _) {
@@ -40,91 +46,102 @@ class MixerPanel extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           mainAxisSize: MainAxisSize.min,
           children: [
-            // 1. 进度条与主控按钮
-            Row(
-              children: [
-                Text(
-                  _fmt(st.position),
-                  style: const TextStyle(
-                    fontSize: 12,
-                    fontFamily: 'monospace',
-                    color: Colors.white70,
+            if (showTransport) ...[
+              Row(
+                children: [
+                  Text(
+                    _fmt(st.position),
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontFamily: 'monospace',
+                      fontWeight: FontWeight.w600,
+                      color: palette.accent,
+                    ),
                   ),
-                ),
-                Expanded(
-                  child: Slider(
-                    value: currentMs,
-                    min: 0,
-                    max: maxMs,
-                    onChanged: st.isReady
-                        ? (v) => engine.seek(Duration(milliseconds: v.round()))
+                  Expanded(
+                    child: Slider(
+                      value: currentMs,
+                      min: 0,
+                      max: maxMs,
+                      onChanged: st.isReady
+                          ? (v) =>
+                              engine.seek(Duration(milliseconds: v.round()))
+                          : null,
+                    ),
+                  ),
+                  Text(
+                    _fmt(st.duration),
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontFamily: 'monospace',
+                      color: palette.textSecondary,
+                    ),
+                  ),
+                ],
+              ),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  IconButton(
+                    tooltip: '后退 5 秒',
+                    color: palette.textSecondary,
+                    onPressed: st.isReady
+                        ? () => engine.seek(
+                              Duration(
+                                milliseconds:
+                                    (st.position.inMilliseconds - 5000)
+                                        .clamp(0, maxMs.round()),
+                              ),
+                            )
                         : null,
+                    icon: const Icon(Icons.replay_5_rounded),
                   ),
-                ),
-                Text(
-                  _fmt(st.duration),
-                  style: const TextStyle(
-                    fontSize: 12,
-                    fontFamily: 'monospace',
-                    color: Colors.white54,
+                  const SizedBox(width: 8),
+                  FilledButton(
+                    style: FilledButton.styleFrom(
+                      backgroundColor: palette.accent,
+                      foregroundColor: Colors.white,
+                      shape: const CircleBorder(),
+                      padding: const EdgeInsets.all(14),
+                    ),
+                    onPressed: st.isReady ? engine.togglePlayPause : null,
+                    child: Icon(
+                      st.isPlaying
+                          ? Icons.pause_rounded
+                          : Icons.play_arrow_rounded,
+                      size: 26,
+                    ),
                   ),
-                ),
-              ],
-            ),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                IconButton(
-                  tooltip: '后退 5 秒',
-                  onPressed: st.isReady
-                      ? () => engine.seek(
-                            Duration(
-                              milliseconds:
-                                  (st.position.inMilliseconds - 5000).clamp(0, maxMs.round()),
-                            ),
-                          )
-                      : null,
-                  icon: const Icon(Icons.replay_5_rounded),
-                ),
-                const SizedBox(width: 8),
-                FilledButton(
-                  style: FilledButton.styleFrom(
-                    shape: const CircleBorder(),
-                    padding: const EdgeInsets.all(14),
+                  const SizedBox(width: 8),
+                  IconButton(
+                    tooltip: '前进 5 秒',
+                    color: palette.textSecondary,
+                    onPressed: st.isReady
+                        ? () => engine.seek(
+                              Duration(
+                                milliseconds:
+                                    (st.position.inMilliseconds + 5000)
+                                        .clamp(0, maxMs.round()),
+                              ),
+                            )
+                        : null,
+                    icon: const Icon(Icons.forward_5_rounded),
                   ),
-                  onPressed: st.isReady ? engine.togglePlayPause : null,
-                  child: Icon(
-                    st.isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
-                    size: 28,
-                  ),
-                ),
-                const SizedBox(width: 8),
-                IconButton(
-                  tooltip: '前进 5 秒',
-                  onPressed: st.isReady
-                      ? () => engine.seek(
-                            Duration(
-                              milliseconds:
-                                  (st.position.inMilliseconds + 5000).clamp(0, maxMs.round()),
-                            ),
-                          )
-                      : null,
-                  icon: const Icon(Icons.forward_5_rounded),
-                ),
-              ],
-            ),
-            const SizedBox(height: 14),
-            const Divider(height: 1),
-            const SizedBox(height: 14),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Divider(height: 1, color: palette.borderSubtle),
+              const SizedBox(height: 14),
+            ],
 
-            // 2. 双轨混音 / 单轨音量
+            // 双轨混音预设 + 竖直分开编排的人声/伴奏独立音量滑块
             if (st.isDualTrack) ...[
-              const Text(
+              Text(
                 '双轨混音预设',
                 style: TextStyle(
-                  fontSize: 12,
+                  fontSize: 12.5,
                   fontWeight: FontWeight.w700,
-                  color: Colors.white70,
+                  color: palette.textPrimary,
                 ),
               ),
               const SizedBox(height: 8),
@@ -139,8 +156,24 @@ class MixerPanel extends StatelessWidget {
                 ].map((preset) {
                   final selected = st.mixPreset == preset;
                   return ChoiceChip(
-                    label: Text(preset.label, style: const TextStyle(fontSize: 12)),
+                    label: Text(
+                      preset == MixPreset.guide ? '导唱 35%' : preset.label,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight:
+                            selected ? FontWeight.w600 : FontWeight.w500,
+                        color:
+                            selected ? palette.accent : palette.textSecondary,
+                      ),
+                    ),
                     selected: selected,
+                    selectedColor: palette.accentSoft,
+                    backgroundColor: palette.surfaceSubtle,
+                    side: BorderSide(
+                      color:
+                          selected ? palette.accentBorder : palette.borderSubtle,
+                    ),
+                    showCheckmark: false,
                     onSelected: (_) => engine.applyMixPreset(preset),
                     visualDensity: VisualDensity.compact,
                   );
@@ -148,28 +181,36 @@ class MixerPanel extends StatelessWidget {
               ),
               const SizedBox(height: 10),
               _volumeRow(
+                palette: palette,
                 icon: Icons.mic_rounded,
                 label: '人声',
                 value: st.vocalsVolume,
                 onChanged: engine.setVocalsVolume,
               ),
               _volumeRow(
+                palette: palette,
                 icon: Icons.piano_rounded,
                 label: '伴奏',
                 value: st.instrumentalVolume,
                 onChanged: engine.setInstrumentalVolume,
               ),
             ] else ...[
-              const Text(
+              Text(
                 '单轨体验模式',
                 style: TextStyle(
-                  fontSize: 12,
+                  fontSize: 12.5,
                   fontWeight: FontWeight.w700,
-                  color: Colors.white70,
+                  color: palette.textPrimary,
                 ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                '当前歌曲为单轨音频，无独立人声/伴奏分轨调节。',
+                style: TextStyle(fontSize: 11.5, color: palette.textSecondary),
               ),
               const SizedBox(height: 6),
               _volumeRow(
+                palette: palette,
                 icon: Icons.volume_up_rounded,
                 label: '音量',
                 value: st.masterVolume,
@@ -177,18 +218,18 @@ class MixerPanel extends StatelessWidget {
               ),
             ],
             const SizedBox(height: 12),
-            const Divider(height: 1),
+            Divider(height: 1, color: palette.borderSubtle),
             const SizedBox(height: 12),
 
-            // 3. 保调变速（0.5x ~ 1.5x）
+            // 保调变速（0.5x ~ 1.5x）
             Row(
               children: [
-                const Text(
+                Text(
                   '保调变速',
                   style: TextStyle(
-                    fontSize: 12,
+                    fontSize: 12.5,
                     fontWeight: FontWeight.w700,
-                    color: Colors.white70,
+                    color: palette.textPrimary,
                   ),
                 ),
                 const Spacer(),
@@ -197,13 +238,14 @@ class MixerPanel extends StatelessWidget {
                   style: TextStyle(
                     fontSize: 13,
                     fontWeight: FontWeight.w700,
-                    color: Theme.of(context).colorScheme.primary,
+                    fontFamily: 'monospace',
+                    color: palette.accent,
                   ),
                 ),
               ],
             ),
             Slider(
-              value: st.speed,
+              value: st.speed.clamp(AudioEngine.minSpeed, AudioEngine.maxSpeed),
               min: AudioEngine.minSpeed,
               max: AudioEngine.maxSpeed,
               divisions: 20,
@@ -211,40 +253,59 @@ class MixerPanel extends StatelessWidget {
             ),
             Wrap(
               spacing: 6,
+              runSpacing: 6,
               children: const [0.7, 0.85, 1.0, 1.15].map((sp) {
                 final selected = (st.speed - sp).abs() < 0.01;
                 return ChoiceChip(
-                  label: Text('${sp}x', style: const TextStyle(fontSize: 11)),
+                  label: Text(
+                    '${sp}x',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                      color: selected ? palette.accent : palette.textSecondary,
+                    ),
+                  ),
                   selected: selected,
+                  selectedColor: palette.accentSoft,
+                  backgroundColor: palette.surfaceSubtle,
+                  side: BorderSide(
+                    color:
+                        selected ? palette.accentBorder : palette.borderSubtle,
+                  ),
+                  showCheckmark: false,
                   onSelected: (_) => onSpeedChanged(sp),
                   visualDensity: VisualDensity.compact,
                 );
               }).toList(),
             ),
             const SizedBox(height: 12),
-            const Divider(height: 1),
+            Divider(height: 1, color: palette.borderSubtle),
             const SizedBox(height: 12),
 
-            // 4. 循环缓冲与状态
+            // 单句循环前置吸气缓冲（Pre-roll）
             Row(
               children: [
-                const Text(
+                Text(
                   '循环前置吸气缓冲',
                   style: TextStyle(
-                    fontSize: 12,
+                    fontSize: 12.5,
                     fontWeight: FontWeight.w700,
-                    color: Colors.white70,
+                    color: palette.textPrimary,
                   ),
                 ),
                 const Spacer(),
                 Text(
                   '${st.preRollMs} ms',
-                  style: const TextStyle(fontSize: 12, color: Colors.white70),
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontFamily: 'monospace',
+                    color: palette.textSecondary,
+                  ),
                 ),
               ],
             ),
             Slider(
-              value: st.preRollMs.toDouble(),
+              value: st.preRollMs.toDouble().clamp(0, 1000),
               min: 0,
               max: 1000,
               divisions: 10,
@@ -254,24 +315,26 @@ class MixerPanel extends StatelessWidget {
               Container(
                 margin: const EdgeInsets.only(top: 4, bottom: 8),
                 padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
                 decoration: BoxDecoration(
-                  color: Colors.amber.withValues(alpha: 0.14),
-                  borderRadius: BorderRadius.circular(8),
+                  color: palette.accentSoft,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color: palette.accentBorder.withValues(alpha: 0.6),
+                  ),
                 ),
                 child: Row(
                   children: [
-                    const Icon(Icons.repeat_rounded,
-                        size: 16, color: Colors.amber),
+                    Icon(Icons.repeat_rounded, size: 16, color: palette.accent),
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
                         st.loopMode == LoopMode.singleLine
                             ? '单句循环中（第 ${(st.loopLineIndex ?? 0) + 1} 句）'
                             : 'A-B 循环中（第 ${(st.abStartLineIndex ?? 0) + 1} ~ ${(st.abEndLineIndex ?? 0) + 1} 句）',
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 12,
-                          color: Colors.amber,
+                          color: palette.accent,
                           fontWeight: FontWeight.w600,
                         ),
                       ),
@@ -279,10 +342,11 @@ class MixerPanel extends StatelessWidget {
                     TextButton(
                       onPressed: onClearLoop,
                       style: TextButton.styleFrom(
+                        foregroundColor: palette.accent,
                         padding: const EdgeInsets.symmetric(horizontal: 8),
                         minimumSize: Size.zero,
                       ),
-                      child: const Text('关闭', style: TextStyle(fontSize: 12)),
+                      child: const Text('清除', style: TextStyle(fontSize: 12)),
                     ),
                   ],
                 ),
@@ -291,13 +355,17 @@ class MixerPanel extends StatelessWidget {
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
                 dense: true,
-                title: const Text(
+                title: Text(
                   '播词句发音时暂停主音乐',
-                  style: TextStyle(fontSize: 12.5, color: Colors.white70),
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    color: palette.textPrimary,
+                    fontWeight: FontWeight.w500,
+                  ),
                 ),
-                subtitle: const Text(
+                subtitle: Text(
                   '关闭时默认自动压低主音乐音量',
-                  style: TextStyle(fontSize: 11, color: Colors.white38),
+                  style: TextStyle(fontSize: 11, color: palette.textSecondary),
                 ),
                 value: st.pauseMainOnTts,
                 onChanged: engine.setPauseMainOnTts,
@@ -309,6 +377,7 @@ class MixerPanel extends StatelessWidget {
   }
 
   Widget _volumeRow({
+    required UtaePalette palette,
     required IconData icon,
     required String label,
     required double value,
@@ -316,18 +385,18 @@ class MixerPanel extends StatelessWidget {
   }) {
     return Row(
       children: [
-        Icon(icon, size: 17, color: Colors.white60),
+        Icon(icon, size: 16, color: palette.textSecondary),
         const SizedBox(width: 6),
         SizedBox(
           width: 34,
           child: Text(
             label,
-            style: const TextStyle(fontSize: 12.5, color: Colors.white70),
+            style: TextStyle(fontSize: 12.5, color: palette.textPrimary),
           ),
         ),
         Expanded(
           child: Slider(
-            value: value,
+            value: value.clamp(0, 100),
             min: 0,
             max: 100,
             onChanged: onChanged,
@@ -338,10 +407,10 @@ class MixerPanel extends StatelessWidget {
           child: Text(
             '${value.round()}%',
             textAlign: TextAlign.right,
-            style: const TextStyle(
+            style: TextStyle(
               fontSize: 12,
               fontFamily: 'monospace',
-              color: Colors.white70,
+              color: palette.textSecondary,
             ),
           ),
         ),
