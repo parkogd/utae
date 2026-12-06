@@ -13,7 +13,7 @@ if /i "%~1"=="/quiet" (
 ) else if /i "%~1"=="-quiet" (
     set "QUIET=1"
 ) else if not defined CUSTOM_EXE (
-    set "CUSTOM_EXE=%~1"
+    set "CUSTOM_EXE=%~f1"
 )
 shift
 goto :parse_args
@@ -36,19 +36,28 @@ if not exist "!EXE_PATH!" (
     exit /b 1
 )
 
-rem 检测管理员权限；若非管理员则通过 PowerShell 触发 UAC 提权重新运行
-net session >nul 2>&1
-if not "!errorlevel!"=="0" (
+rem 检测管理员权限（优先 SID S-1-16-12288，回退 fltmc，避免禁用 Server 服务时 net session 死循环）
+set "IS_ADMIN=0"
+whoami /groups 2>nul | find "S-1-16-12288" >nul 2>&1
+if "!errorlevel!"=="0" (
+    set "IS_ADMIN=1"
+) else (
+    fltmc >nul 2>&1
+    if "!errorlevel!"=="0" set "IS_ADMIN=1"
+)
+
+if not "!IS_ADMIN!"=="1" (
     echo 正在请求管理员权限以配置 Windows 防火墙入站放行规则...
     set "UTAE_SELF=%~f0"
     set "UTAE_EXE=!EXE_PATH!"
     set "UTAE_Q="
     if "!QUIET!"=="1" set "UTAE_Q= /quiet"
-    powershell -NoProfile -ExecutionPolicy Bypass -Command "$q=[char]34; Start-Process -FilePath $env:UTAE_SELF -ArgumentList ($q + $env:UTAE_EXE + $q + $env:UTAE_Q) -Verb RunAs"
-    if not "!errorlevel!"=="0" (
-        echo [提示] 未获得管理员授权，已取消防火墙配置。
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "$q=[char]34; $p = Start-Process -FilePath $env:UTAE_SELF -ArgumentList ($q + $env:UTAE_EXE + $q + $env:UTAE_Q) -Verb RunAs -Wait -PassThru; exit $p.ExitCode"
+    set "ELEV_RC=!errorlevel!"
+    if not "!ELEV_RC!"=="0" (
+        echo [提示] 管理员授权被取消或防火墙配置失败（退出码 !ELEV_RC!）。
         if "!QUIET!"=="0" pause
-        exit /b 1
+        exit /b !ELEV_RC!
     )
     exit /b 0
 )
@@ -60,7 +69,7 @@ echo 目标程序：!EXE_PATH!
 echo 规则名称：!RULE_NAME!（仅专用网络入站放行）
 echo.
 
-netsh advfirewall firewall delete rule name="!RULE_NAME!" >nul 2>&1
+netsh advfirewall firewall delete rule name="!RULE_NAME!" program="!EXE_PATH!" >nul 2>&1
 netsh advfirewall firewall add rule name="!RULE_NAME!" dir=in action=allow program="!EXE_PATH!" enable=yes profile=private description="Allow Utae desktop to serve on-demand LAN sync for Android"
 if not "!errorlevel!"=="0" (
     echo.

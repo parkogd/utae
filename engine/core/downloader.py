@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -50,6 +51,14 @@ def _create_placeholder_cover(dst: Path) -> Path:
     return dst
 
 
+def _resolve_yt_dlp_cachedir() -> str | bool:
+    """将 yt-dlp 缓存目录外置到 XDG_CACHE_HOME，未设置时禁用默认全局缓存写入。"""
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    if xdg:
+        return str(Path(xdg) / "yt-dlp")
+    return False
+
+
 def build_yt_dlp_options(
     work_dir: Path,
     bilibili_cfg: BilibiliConfig,
@@ -68,6 +77,7 @@ def build_yt_dlp_options(
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,
+        "cachedir": _resolve_yt_dlp_cachedir(),
         "ffmpeg_location": ffmpeg_dir,
         "http_headers": {
             "User-Agent": (
@@ -265,6 +275,7 @@ def inspect_media_from_url(
         "no_warnings": True,
         "noprogress": True,
         "skip_download": True,
+        "cachedir": _resolve_yt_dlp_cachedir(),
         "http_headers": {
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "

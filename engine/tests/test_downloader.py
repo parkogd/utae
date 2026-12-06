@@ -44,3 +44,16 @@ def test_build_yt_dlp_options_with_cookies(tmp_path: Path) -> None:
     assert opts["format"] == "bestaudio/best"
     assert opts["writethumbnail"] is True
     assert "Referer" in opts["http_headers"]
+
+
+def test_build_yt_dlp_options_redirects_cachedir_to_external_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    external_cache = tmp_path / "models" / "cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(external_cache))
+    opts_with_env = build_yt_dlp_options(tmp_path / "dl", BilibiliConfig())
+    assert opts_with_env["cachedir"] == str(external_cache / "yt-dlp")
+
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+    opts_without_env = build_yt_dlp_options(tmp_path / "dl", BilibiliConfig())
+    assert opts_without_env["cachedir"] is False

@@ -36,18 +36,38 @@
 
 1. **安装版（推荐）**：`Utae-Windows-Setup.exe`
    - 支持免管理员安装到自定义目录，自动创建桌面/开始菜单快捷方式与「放行局域网防火墙」入口。
-   - **彻底卸载与可选数据清理**：卸载程序会自动清理安装目录、快捷方式、Python 缓存/虚拟环境、Windows 防火墙规则及 `%APPDATA%\com.utae` 应用偏好缓存；卸载完成后会弹出确认框，由用户自主选择**是否一并清理外置 `Utae_Data` 曲库、外置模型与个人学习笔记**（默认保留，并具备防误删桌面/系统目录/代码仓库保护）。
+   - **干净卸载与分项可选清理面板**：卸载时会弹出原生分项勾选面板（支持全选 / 取消全选 / 全部保留，并具备符号链接、系统/桌面/文档目录与 `.git` 仓库防误删安全锁），由用户自由勾选以下独立清理项：
+     - **应用偏好与临时文件**：`%APPDATA%\com.utae\utae`、`%LOCALAPPDATA%\com.utae\utae`（及空父目录 `com.utae`）与 `%TEMP%\utae_*`（交互卸载默认勾选）；
+     - **本地 Python 虚拟环境**：安装目录内的 `engine\.venv`（默认勾选，`static-ffmpeg` 内嵌于 `.venv` 中，随 `.venv` 一并彻底清理）；
+     - **外部手动指定的 `.venv`**：若在设置页手动覆写了外部 Utae Python 环境路径，自动探测并供按需清理（默认保留）；
+     - **AI 模型缓存**：外置 `{data_dir}\models`（含 Whisper / Demucs / ONNX / TTS / yt-dlp 缓存，默认保留）；
+     - **曲库歌曲包与个人配置**：外置 `{data_dir}\songs`、`library_index.json` 与 `config.json`（默认保留）；
+     - **个人学习笔记与生词本**：外置 `{data_dir}\user_data`（默认保留）；
+     - **Windows 防火墙规则**：精准按当前安装路径删除 `Utae LAN Sync` 规则，不误伤便携版（交互卸载默认勾选）；
+     - **共享 `uv` 全局下载缓存**：`%LOCALAPPDATA%\uv\cache`（与其他 `uv` 项目共享，默认保留，谨慎勾选）。
+   - **静默卸载默认策略**：使用 `/SILENT` 或 `/VERYSILENT` 静默卸载时，仅安全清理程序本体与安装目录内的 `engine\.venv`，完整保留个人偏好、曲库、模型、学习笔记与防火墙规则。
+   - **零系统入侵声明**：Utae **不安装也不修改任何 WSL/VSL 组件**；`static-ffmpeg` 仅内嵌于 `.venv` 中，随虚拟环境移除即零残留。
 2. **便携绿色版**：`Utae-Windows-Portable.zip`
    - 解压到非 C 盘目录后直接双击 `utae.exe` 运行；如需局域网同步，可双击同级目录的 `allow_firewall.bat` 或在同步弹窗内点击「一键放行防火墙」。
 
 #### 初始化 Python 制歌引擎（仅电脑端制歌需要）
 
-首次制歌前，进入程序目录下的 `engine/` 文件夹运行 `setup_env.bat`，按自身硬件与需求选择安装扩展组（由 `uv` 隔离管理，不污染系统 Python）：
+首次制歌前，进入程序目录下的 `engine/` 文件夹运行 `setup_env.bat`，按自身硬件与需求选择安装扩展组（由 `uv` 隔离管理，不污染系统 Python；档位参数兼容无横杠与 `--` 两种写法）：
 
 ```bat
 cd engine
+rem 按需任选其一运行（档位支持无横杠与 -- 两种写法）：
+rem 1) NVIDIA GPU（默认）：
 setup_env.bat --cuda
+rem 2) 纯 CPU 兜底：
+setup_env.bat --cpu
+rem 3) AMD / Intel GPU DirectML：
+setup_env.bat --directml
+rem 4) 极简单轨零模型档：
+setup_env.bat --lite
 ```
+
+> 可追加可选参数：`--with-llm`（本地 GGUF 模型）、`--with-tts`（本地离线 TTS）、`--no-nlp`、`--cn-mirror`（国内镜像加速）。
 
 - 启动 `utae.exe` 后，在设置页指定外部数据目录（如 `E:\Utae_Data`）、配置 LLM 服务商（默认 DeepSeek，亦支持 GLM / Qwen / Kimi / SiliconFlow / OpenAI / 自定义，或纯本地 Ollama / NLP 免 API 模式），即可在「制歌」页导入 B 站链接或本地音频排队制作歌曲包。
 

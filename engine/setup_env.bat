@@ -24,9 +24,16 @@ set "CN_MIRROR=0"
 
 for %%A in (%*) do (
     if /I "%%~A"=="cuda" set "AUDIO_EXTRA=cuda"
+    if /I "%%~A"=="--cuda" set "AUDIO_EXTRA=cuda"
     if /I "%%~A"=="directml" set "AUDIO_EXTRA=directml"
+    if /I "%%~A"=="--directml" set "AUDIO_EXTRA=directml"
     if /I "%%~A"=="cpu" set "AUDIO_EXTRA=cpu"
+    if /I "%%~A"=="--cpu" set "AUDIO_EXTRA=cpu"
     if /I "%%~A"=="lite" (
+        set "AUDIO_EXTRA="
+        set "WITH_NLP=1"
+    )
+    if /I "%%~A"=="--lite" (
         set "AUDIO_EXTRA="
         set "WITH_NLP=1"
     )
