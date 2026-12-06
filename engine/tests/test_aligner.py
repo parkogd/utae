@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
+from pathlib import Path
+
 from core.aligner import (
+    AlignedLineDraft,
     WhisperWord,
+    _estimate_mora_weight,
     align_lines,
     align_tokens_for_line,
     detect_lyrics_duration_mismatch,
     estimate_mv_offset_ms,
+    infer_alignment_quality,
 )
 from core.lyrics_fetcher import RawLyricLine, TimedWord
-from core.models import TokenItem
+from core.models import EngineConfig, LineItem, SongData, SongMeta, TokenItem, VocabItem
+from core.upgrader import upgrade_song_analysis
 
 
 def test_estimate_mv_offset_eliminates_5s_intro() -> None:
@@ -112,3 +119,307 @@ def test_game_size_lyrics_mismatch_detection_and_no_tail_stretch() -> None:
     normal_drafts, _ = align_lines(normal_lines, [], duration_ms=240_000)
     normal_check = detect_lyrics_duration_mismatch(normal_drafts, audio_duration_ms=240_000)
     assert normal_check.lyrics_duration_mismatch is False
+
+
+def test_align_tokens_anchors_uneven_whisper_words_non_yrc() -> None:
+    """非 YRC 句内存在不均匀 Whisper 词时，token 时间应锚定真实词时间而非均匀分配。"""
+    draft = AlignedLineDraft(
+        id="l_001",
+        start_ms=10_000,
+        end_ms=14_000,
+        original="さくらひらりまいちる",
+    )
+    tokens = [
+        TokenItem(surface="さくら", reading="さくら", romaji="sakura", start_ms=0, end_ms=0),
+        TokenItem(surface="ひらり", reading="ひらり", romaji="hirari", start_ms=0, end_ms=0),
+        TokenItem(surface="まいちる", reading="まいちる", romaji="maichiru", start_ms=0, end_ms=0),
+    ]
+    whisper_words = [
+        WhisperWord(text="さくら", start_ms=10_000, end_ms=10_350),
+        WhisperWord(text="ひらり", start_ms=10_400, end_ms=13_200),
+        WhisperWord(text="まいちる", start_ms=13_250, end_ms=14_000),
+    ]
+
+    aligned = align_tokens_for_line(draft, tokens, whisper_words)
+    dur0 = aligned[0].end_ms - aligned[0].start_ms
+    dur1 = aligned[1].end_ms - aligned[1].start_ms
+    dur2 = aligned[2].end_ms - aligned[2].start_ms
+
+    # 中间词真实拖长 2800ms，明显长于首词与尾词，且起止时间贴近 Whisper 词时间
+    assert aligned[0].start_ms == 10_000
+    assert aligned[0].end_ms == 10_350
+    assert aligned[1].start_ms == 10_400
+    assert aligned[1].end_ms == 13_200
+    assert aligned[2].start_ms == 13_250
+    assert aligned[2].end_ms == 14_000
+    assert dur1 > dur0 * 4
+    assert dur1 > dur2 * 2
+
+
+def test_align_tokens_missed_first_word_and_single_word_never_invert() -> None:
+    """漏听首词或仅听到句中 1 词时，句首 token 锚定到 line.start_ms 且全程单调不倒挂。"""
+    # 场景 A：漏听首词「よる」，仅听到后两词
+    draft_a = AlignedLineDraft(
+        id="l_001",
+        start_ms=1_000,
+        end_ms=5_000,
+        original="よるをこえて",
+    )
+    tokens_a = [
+        TokenItem(surface="よる", reading="よる", romaji="yoru", start_ms=0, end_ms=0),
+        TokenItem(surface="を", reading="を", romaji="wo", start_ms=0, end_ms=0),
+        TokenItem(surface="こえて", reading="こえて", romaji="koete", start_ms=0, end_ms=0),
+    ]
+    whisper_a = [
+        WhisperWord(text="を", start_ms=2_200, end_ms=2_500),
+        WhisperWord(text="こえて", start_ms=2_600, end_ms=4_800),
+    ]
+    res_a = align_tokens_for_line(draft_a, tokens_a, whisper_a)
+    assert res_a[0].start_ms == 1_000
+    assert res_a[0].end_ms <= res_a[1].start_ms == 2_200
+    assert res_a[1].end_ms <= res_a[2].start_ms
+    assert res_a[2].end_ms <= 5_000
+
+    # 场景 B：仅听到句中 1 个词「ひらり」
+    draft_b = AlignedLineDraft(
+        id="l_002",
+        start_ms=2_000,
+        end_ms=6_000,
+        original="さくらひらりちる",
+    )
+    tokens_b = [
+        TokenItem(surface="さくら", reading="さくら", romaji="sakura", start_ms=0, end_ms=0),
+        TokenItem(surface="ひらり", reading="ひらり", romaji="hirari", start_ms=0, end_ms=0),
+        TokenItem(surface="ちる", reading="ちる", romaji="chiru", start_ms=0, end_ms=0),
+    ]
+    whisper_b = [
+        WhisperWord(text="ひらり", start_ms=3_400, end_ms=4_200),
+    ]
+    res_b = align_tokens_for_line(draft_b, tokens_b, whisper_b)
+    assert res_b[0].start_ms == 2_000
+    assert res_b[0].end_ms == 3_400
+    assert res_b[1].start_ms == 3_400
+    assert res_b[1].end_ms == 4_200
+    assert res_b[2].start_ms == 4_200
+    assert res_b[2].end_ms == 6_000
+
+
+def test_yrc_tail_overflow_and_overlap_monotonic_clamp() -> None:
+    """YRC 词尾溢出与重叠行单调性修复后，所有 yrc_words 与 tokens 均严格在 [line.start_ms, line.end_ms] 内。"""
+    lyrics = [
+        RawLyricLine(
+            text="沈むように",
+            start_ms=10_000,
+            end_ms=13_500,  # 与第 2 句 12_000 重叠
+            yrc_words=[
+                TimedWord(text="沈む", start_ms=10_000, end_ms=11_000),
+                TimedWord(text="ように", start_ms=11_000, end_ms=14_200),  # 严重溢出句尾与下句
+            ],
+        ),
+        RawLyricLine(
+            text="溶けてゆく",
+            start_ms=12_000,
+            end_ms=15_000,
+            yrc_words=[
+                TimedWord(text="溶けて", start_ms=12_000, end_ms=13_500),
+                TimedWord(text="ゆく", start_ms=13_500, end_ms=16_000),  # 溢出句尾
+            ],
+        ),
+    ]
+    drafts, _ = align_lines(lyrics, [], duration_ms=30_000)
+    assert drafts[0].end_ms <= drafts[1].start_ms
+
+    for draft, raw_tokens in zip(
+        drafts,
+        [
+            [
+                TokenItem(surface="沈む", reading="しずむ", romaji="shizumu", start_ms=0, end_ms=0),
+                TokenItem(surface="ように", reading="ように", romaji="youni", start_ms=0, end_ms=0),
+            ],
+            [
+                TokenItem(surface="溶けて", reading="とけて", romaji="tokete", start_ms=0, end_ms=0),
+                TokenItem(surface="ゆく", reading="ゆく", romaji="yuku", start_ms=0, end_ms=0),
+            ],
+        ],
+    ):
+        for yw in draft.yrc_words:
+            assert draft.start_ms <= yw.start_ms <= yw.end_ms <= draft.end_ms
+        aligned = align_tokens_for_line(draft, raw_tokens, [])
+        prev_end = draft.start_ms
+        for tok in aligned:
+            assert draft.start_ms <= tok.start_ms <= tok.end_ms <= draft.end_ms
+            assert tok.start_ms >= prev_end
+            prev_end = tok.end_ms
+
+
+def test_offset_resists_hallucination_and_chorus_repetition_plus_local_refine() -> None:
+    """验证偏移估算抗幻觉首词、抗 10 行重复副歌，以及逐句局部精校与 12s 长间奏死亮尾收口。"""
+    # 1. 抗幻觉首词：Whisper 在 t=0 输出不相关幻觉文本，候选不足 2 条时应返回 0 而非误偏移 -15000
+    hallucination_lyrics = [
+        RawLyricLine(text="沈むように溶けてゆく", start_ms=15_000, end_ms=18_000),
+    ]
+    hallucination_whisper = [
+        WhisperWord(text="ご視聴", start_ms=0, end_ms=800),
+        WhisperWord(text="ありがとう", start_ms=800, end_ms=1_500),
+        WhisperWord(text="ございました", start_ms=1_500, end_ms=2_400),
+    ]
+    assert estimate_mv_offset_ms(hallucination_lyrics, hallucination_whisper) == 0
+
+    # 2. 抗 10 行重复副歌：10 行相同副歌 + 4 行唯一歌词，真实偏移 +4000ms
+    repeated_lyrics = [
+        RawLyricLine(text="ララララララ", start_ms=1_000 + i * 2_000, end_ms=2_500 + i * 2_000)
+        for i in range(10)
+    ] + [
+        RawLyricLine(text="静かな夜に星が降る", start_ms=30_000, end_ms=34_000),
+        RawLyricLine(text="君の名前を呼んでいる", start_ms=35_000, end_ms=39_000),
+        RawLyricLine(text="届かない声を探して", start_ms=40_000, end_ms=44_000),
+        RawLyricLine(text="朝焼けの空へ駆け出す", start_ms=45_000, end_ms=49_000),
+    ]
+    repeated_whisper = [
+        WhisperWord(text="ララララララ", start_ms=25_000, end_ms=26_500),  # 故意错位干扰副歌
+        WhisperWord(text="静かな夜に星が降る", start_ms=34_000, end_ms=38_000),
+        WhisperWord(text="君の名前を呼んでいる", start_ms=39_050, end_ms=43_000),
+        WhisperWord(text="届かない声を探して", start_ms=43_950, end_ms=48_000),
+        WhisperWord(text="朝焼けの空へ駆け出す", start_ms=49_000, end_ms=53_000),
+    ]
+    offset = estimate_mv_offset_ms(repeated_lyrics, repeated_whisper)
+    assert 3_800 <= offset <= 4_200
+
+    # 3. 逐句局部精校 + 12s 长间奏死亮尾收口
+    long_interlude_lyrics = [
+        RawLyricLine(text="静かな夜に星が降る", start_ms=10_000, end_ms=22_000),  # 含 12s 死亮尾
+        RawLyricLine(text="君の名前を呼んでいる", start_ms=22_000, end_ms=26_000),
+        RawLyricLine(text="届かない声を探して", start_ms=26_000, end_ms=30_000),
+    ]
+    long_interlude_whisper = [
+        WhisperWord(text="静かな夜に", start_ms=10_800, end_ms=12_600),
+        WhisperWord(text="星が降る", start_ms=12_650, end_ms=14_500),
+        WhisperWord(text="君の名前を呼んでいる", start_ms=22_000, end_ms=25_500),
+        WhisperWord(text="届かない声を探して", start_ms=26_000, end_ms=29_500),
+    ]
+    drafts, _ = align_lines(long_interlude_lyrics, long_interlude_whisper, duration_ms=35_000)
+    # 首句被局部精校到 ~10_800，且 12s 死亮尾被收口到 14_500 + 350 = 14_850
+    assert 10_600 <= drafts[0].start_ms <= 11_000
+    assert drafts[0].end_ms == 14_850
+
+
+def test_estimate_mora_weight_kanji_not_shorter_than_kana() -> None:
+    """汉字读音拍数权重不应短于对应假名，且小假名与促音/拨音/长音计拍合理。"""
+    assert _estimate_mora_weight("夜", "よる") >= _estimate_mora_weight("よる")
+    assert _estimate_mora_weight("夜") > _estimate_mora_weight("よ")
+    assert _estimate_mora_weight("きょ") < _estimate_mora_weight("きよ")
+    assert _estimate_mora_weight("きっと") == 3.0
+    assert _estimate_mora_weight("ラーメン") == 4.0
+
+
+def test_infer_alignment_quality_coverage_guard() -> None:
+    """Whisper 词数远低于歌词行数时，不虚标 aligned。"""
+    timed_lyrics = [
+        RawLyricLine(text=f"歌詞{i}番目", start_ms=i * 3_000, end_ms=i * 3_000 + 2_500)
+        for i in range(10)
+    ]
+    plain_lyrics = [RawLyricLine(text=f"歌詞{i}番目") for i in range(10)]
+    sparse_whisper = [WhisperWord(text="歌詞", start_ms=0, end_ms=500)]
+
+    assert infer_alignment_quality(timed_lyrics, sparse_whisper, line_count=10) == "synced_lyrics"
+    assert infer_alignment_quality(plain_lyrics, sparse_whisper, line_count=10) == "unaligned_estimate"
+    # 词数达标（>= min(10, max(2, int(10 * 0.4))) = 4）才标记 aligned
+    enough_whisper = [WhisperWord(text=f"語{i}", start_ms=i * 500, end_ms=i * 500 + 400) for i in range(4)]
+    assert infer_alignment_quality(timed_lyrics, enough_whisper, line_count=10) == "aligned"
+    # 单句 1 词属于 100% 覆盖（min(1, max(2, 0)) = 1），不应被误降级
+    single_line = [RawLyricLine(text="歌詞", start_ms=0, end_ms=1_000)]
+    assert infer_alignment_quality(single_line, sparse_whisper, line_count=1) == "aligned"
+
+
+def test_upgrade_song_analysis_preserves_non_uniform_token_timing(tmp_path: Path) -> None:
+    """upgrade_song_analysis 重分词后应继承原有非均匀词级时间轴，不被抹平为均匀插值。"""
+    song_id = "song_upgrade_test"
+    song_dir = tmp_path / "songs" / song_id
+    song_dir.mkdir(parents=True)
+    (song_dir / "original.opus").write_bytes(b"OggS_dummy_opus_content")
+
+    old_song = SongData(
+        schema_version=1,
+        song_id=song_id,
+        meta=SongMeta(
+            title="テスト曲",
+            artist="テスト歌手",
+            duration_ms=20_000,
+            source_url="",
+            lyrics_source="manual",
+            audio_mode="single",
+            audio_profile="lite_single",
+            analysis_profile="local_nlp",
+            alignment_quality="aligned",
+        ),
+        lines=[
+            LineItem(
+                id="l_001",
+                start_ms=10_000,
+                end_ms=14_000,
+                original="さくらひらりまいちる",
+                translation_natural="樱花翩翩飘落",
+                translation_literal="樱花轻轻飞散",
+                tokens=[
+                    TokenItem(surface="さくら", reading="さくら", romaji="sakura", start_ms=10_000, end_ms=10_400),
+                    TokenItem(surface="ひらり", reading="ひらり", romaji="hirari", start_ms=10_400, end_ms=13_500),
+                    TokenItem(surface="まいちる", reading="まいちる", romaji="maichiru", start_ms=13_500, end_ms=14_000),
+                ],
+            )
+        ],
+        vocab={},
+    )
+    (song_dir / "song_data.json").write_text(old_song.model_dump_json(indent=2), encoding="utf-8")
+
+    class _StubAnalyzer:
+        async def analyze(
+            self,
+            drafts: list[AlignedLineDraft],
+            *,
+            song_title: str = "",
+            song_artist: str = "",
+            on_progress=None,
+        ) -> tuple[list[LineItem], dict[str, VocabItem]]:
+            assert drafts[0].yrc_words, "upgrade_song_analysis 应把旧 token 时间注入 draft.yrc_words"
+            new_line = LineItem(
+                id=drafts[0].id,
+                start_ms=drafts[0].start_ms,
+                end_ms=drafts[0].end_ms,
+                original=drafts[0].original,
+                translation_natural="樱花翩然飘落",
+                translation_literal="樱花轻轻飞舞飘落",
+                tokens=[
+                    # 故意换一种重分词方式（将 まいちる 拆成 まい + ちる），初始时间戳归零
+                    TokenItem(surface="さくら", reading="さくら", romaji="sakura", start_ms=0, end_ms=0),
+                    TokenItem(surface="ひらり", reading="ひらり", romaji="hirari", start_ms=0, end_ms=0),
+                    TokenItem(surface="まい", reading="まい", romaji="mai", start_ms=0, end_ms=0),
+                    TokenItem(surface="ちる", reading="ちる", romaji="chiru", start_ms=0, end_ms=0),
+                ],
+            )
+            return [new_line], {}
+
+        def unload(self) -> None:
+            return None
+
+    cfg = EngineConfig()
+    cfg.tts.enabled = False
+    cfg.analysis_profile = "cloud_llm"
+
+    asyncio.run(
+        upgrade_song_analysis(
+            song_id,
+            data_dir=tmp_path,
+            config=cfg,
+            analyzer=_StubAnalyzer(),
+        )
+    )
+
+    upgraded = SongData.model_validate_json((song_dir / "song_data.json").read_text(encoding="utf-8"))
+    toks = upgraded.lines[0].tokens
+    assert len(toks) == 4
+    # 「さくら」与「ひらり」精准继承旧非均匀时间轴，「まい」「ちる」继承 13_500..14_000
+    assert toks[0].start_ms == 10_000 and toks[0].end_ms == 10_400
+    assert toks[1].start_ms == 10_400 and toks[1].end_ms == 13_500
+    assert toks[2].start_ms == 13_500
+    assert toks[3].end_ms == 14_000
+    assert (toks[1].end_ms - toks[1].start_ms) > (toks[0].end_ms - toks[0].start_ms) * 5

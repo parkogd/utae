@@ -175,5 +175,195 @@ void main() {
         isFalse,
       );
     });
+
+    test('单句显式覆写拉长或缩短句长时，句内 Token 按比例缩放并严格单调不越界', () {
+      const scaledLines = [
+        LineItem(
+          id: 'l_scale',
+          startMs: 1000,
+          endMs: 3000, // origDur = 2000ms
+          original: 'さくらひらりちる',
+          tokens: [
+            TokenItem(surface: 'さくら', startMs: 1000, endMs: 1400), // 0.0 -> 0.2
+            TokenItem(surface: 'ひらり', startMs: 1400, endMs: 2400), // 0.2 -> 0.7
+            TokenItem(surface: 'ちる', startMs: 2400, endMs: 3000), // 0.7 -> 1.0
+          ],
+        ),
+      ];
+
+      // 场景 A：拉长句长（2000ms -> 4000ms，且起点平移到 2000ms）
+      const stretchNotes = UserNotes(
+        songId: 's_scale',
+        updatedAt: '2026-12-06T00:00:00Z',
+        lineTimeOverrides: [
+          LineTimeOverride(
+            lineId: 'l_scale',
+            startMs: 2000,
+            endMs: 6000,
+            source: 'manual',
+          ),
+        ],
+      );
+      final stretched = AlignmentCalculator.compute(scaledLines, stretchNotes);
+      final sToks = stretched[0].tokenTimings;
+      expect(stretched[0].effectiveStartMs, 2000);
+      expect(stretched[0].effectiveEndMs, 6000);
+      expect(sToks[0].effectiveStartMs, 2000);
+      expect(sToks[0].effectiveEndMs, 2800);
+      expect(sToks[1].effectiveStartMs, 2800);
+      expect(sToks[1].effectiveEndMs, 4800);
+      expect(sToks[2].effectiveStartMs, 4800);
+      expect(sToks[2].effectiveEndMs, 6000);
+
+      // 场景 B：缩短句长（2000ms -> 1000ms）
+      const shrinkNotes = UserNotes(
+        songId: 's_scale',
+        updatedAt: '2026-12-06T00:00:00Z',
+        lineTimeOverrides: [
+          LineTimeOverride(
+            lineId: 'l_scale',
+            startMs: 1500,
+            endMs: 2500,
+            source: 'manual',
+          ),
+        ],
+      );
+      final shrunk = AlignmentCalculator.compute(scaledLines, shrinkNotes);
+      final kToks = shrunk[0].tokenTimings;
+      expect(shrunk[0].effectiveStartMs, 1500);
+      expect(shrunk[0].effectiveEndMs, 2500);
+      expect(kToks[0].effectiveStartMs, 1500);
+      expect(kToks[0].effectiveEndMs, 1700);
+      expect(kToks[1].effectiveStartMs, 1700);
+      expect(kToks[1].effectiveEndMs, 2200);
+      expect(kToks[2].effectiveStartMs, 2200);
+      expect(kToks[2].effectiveEndMs, 2500);
+
+      // 校验单调性与边界约束
+      var prevEnd = shrunk[0].effectiveStartMs;
+      for (final tok in kToks) {
+        expect(tok.effectiveStartMs, greaterThanOrEqualTo(prevEnd));
+        expect(tok.effectiveEndMs, greaterThanOrEqualTo(tok.effectiveStartMs));
+        expect(tok.effectiveEndMs, lessThanOrEqualTo(shrunk[0].effectiveEndMs));
+        prevEnd = tok.effectiveEndMs;
+      }
+    });
+
+    test('仅覆写 startMs（模拟 tap_sync）且晚于旧 endMs 时保持合理原时长且 Token 同步平移', () {
+      const tapLines = [
+        LineItem(
+          id: 'l_tap_1',
+          startMs: 1000,
+          endMs: 3000, // 原时长 2000ms
+          original: '第一句',
+          tokens: [
+            TokenItem(surface: '第', startMs: 1000, endMs: 1500),
+            TokenItem(surface: '一句', startMs: 1500, endMs: 3000),
+          ],
+        ),
+        LineItem(
+          id: 'l_tap_2',
+          startMs: 10000,
+          endMs: 12000,
+          original: '第二句',
+        ),
+      ];
+
+      // 仅覆写 startMs = 5000（晚于旧 endMs = 3000），endMs 为 null
+      const tapNotes = UserNotes(
+        songId: 's_tap',
+        updatedAt: '2026-12-06T00:00:00Z',
+        lineTimeOverrides: [
+          LineTimeOverride(
+            lineId: 'l_tap_1',
+            startMs: 5000,
+            source: 'tap_sync',
+          ),
+        ],
+      );
+
+      final timings = AlignmentCalculator.compute(tapLines, tapNotes);
+      // 保持原时长 2000ms（5000..7000），绝不被压成 0 长度
+      expect(timings[0].effectiveStartMs, 5000);
+      expect(timings[0].effectiveEndMs, 7000);
+      // Token 精确同步平移 +4000ms
+      expect(timings[0].tokenTimings[0].effectiveStartMs, 5000);
+      expect(timings[0].tokenTimings[0].effectiveEndMs, 5500);
+      expect(timings[0].tokenTimings[1].effectiveStartMs, 5500);
+      expect(timings[0].tokenTimings[1].effectiveEndMs, 7000);
+
+      // 若下一句紧随其后产生重叠（如 startMs=9200，原时长 2000ms -> 11200 越过下句 10000），则收口至下句起点且不压成 0
+      const overlapTapNotes = UserNotes(
+        songId: 's_tap',
+        updatedAt: '2026-12-06T00:00:00Z',
+        lineTimeOverrides: [
+          LineTimeOverride(
+            lineId: 'l_tap_1',
+            startMs: 9200,
+            source: 'tap_sync',
+          ),
+        ],
+      );
+      final overlapTimings = AlignmentCalculator.compute(tapLines, overlapTapNotes);
+      expect(overlapTimings[0].effectiveStartMs, 9200);
+      expect(overlapTimings[0].effectiveEndMs, 10000);
+      expect(overlapTimings[0].tokenTimings.first.effectiveStartMs, 9200);
+      expect(overlapTimings[0].tokenTimings.last.effectiveEndMs, 10000);
+    });
+
+    test('仅改变全局偏移或 cascadeDeltaMs（句长不变）时，Token 精确纯平移与旧行为一致', () {
+      const shiftLines = [
+        LineItem(
+          id: 'l_shift_1',
+          startMs: 1000,
+          endMs: 3000,
+          original: '第一句',
+          tokens: [
+            TokenItem(surface: '第', startMs: 1000, endMs: 1600),
+            TokenItem(surface: '一句', startMs: 1600, endMs: 3000),
+          ],
+        ),
+        LineItem(
+          id: 'l_shift_2',
+          startMs: 4000,
+          endMs: 6500,
+          original: '第二句',
+          tokens: [
+            TokenItem(surface: '第', startMs: 4000, endMs: 4750),
+            TokenItem(surface: '二句', startMs: 4750, endMs: 6500),
+          ],
+        ),
+      ];
+
+      const notes = UserNotes(
+        songId: 's_shift',
+        updatedAt: '2026-12-06T00:00:00Z',
+        lyricsOffsetMs: 400,
+        lineTimeOverrides: [
+          LineTimeOverride(
+            lineId: 'l_shift_2',
+            cascadeDeltaMs: 600,
+            source: 'cascade',
+          ),
+        ],
+      );
+
+      final timings = AlignmentCalculator.compute(shiftLines, notes);
+      // l_shift_1：全局 +400ms 纯平移
+      expect(timings[0].effectiveStartMs, 1400);
+      expect(timings[0].effectiveEndMs, 3400);
+      expect(timings[0].tokenTimings[0].effectiveStartMs, 1400);
+      expect(timings[0].tokenTimings[0].effectiveEndMs, 2000);
+      expect(timings[0].tokenTimings[1].effectiveStartMs, 2000);
+      expect(timings[0].tokenTimings[1].effectiveEndMs, 3400);
+
+      // l_shift_2：全局 +400ms + cascade +600ms = +1000ms 纯平移
+      expect(timings[1].effectiveStartMs, 5000);
+      expect(timings[1].effectiveEndMs, 7500);
+      expect(timings[1].tokenTimings[0].effectiveStartMs, 5000);
+      expect(timings[1].tokenTimings[0].effectiveEndMs, 5750);
+      expect(timings[1].tokenTimings[1].effectiveStartMs, 5750);
+      expect(timings[1].tokenTimings[1].effectiveEndMs, 7500);
+    });
   });
 }

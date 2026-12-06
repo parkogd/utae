@@ -234,7 +234,11 @@ async def process_single_job(
         final_artist = job.artist.strip() or fetched_lyrics.artist or media.artist
 
         line_drafts, offset_ms = align_lines(fetched_lyrics.lines, whisper_words, duration_ms)
-        alignment_quality = infer_alignment_quality(fetched_lyrics.lines, whisper_words)
+        alignment_quality = infer_alignment_quality(
+            fetched_lyrics.lines,
+            whisper_words,
+            line_count=len(line_drafts),
+        )
         duration_check = detect_lyrics_duration_mismatch(line_drafts, duration_ms)
 
         logger.info(

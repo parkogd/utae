@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import difflib
 import gc
 import logging
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import median
-from typing import Callable, Protocol, runtime_checkable
+from typing import Any, Callable, Protocol, runtime_checkable
 
 import httpx
 from rapidfuzz import fuzz
@@ -26,6 +28,10 @@ from core.models import (
 logger = logging.getLogger(__name__)
 
 _PUNCT_RE = re.compile(r"[\s\u3000、。,.!?！？「」『』（）()・\-~〜♪♫\"'`]+")
+_SMALL_KANA = set("ゃゅょぁぃぅぇぉゎヵヶャュョァィゥェォヮ")
+_MORA_UNIT_KANA = set("っッんンー")
+_KAKASI_CHECKED = False
+_KAKASI_OBJ: Any = None
 LYRICS_DURATION_MISMATCH_THRESHOLD_MS = 30_000
 LYRICS_DURATION_MISMATCH_RATIO = 0.72
 
@@ -133,32 +139,129 @@ class AlignmentBackend(Protocol):
     def unload(self) -> None: ...
 
 
+def _kata_to_hira(text: str) -> str:
+    """将全角片假名（ァ-ヶ）统一转为平假名（ぁ-ゖ），保留长音符与其余字符。"""
+    out: list[str] = []
+    for ch in text:
+        code = ord(ch)
+        if 0x30A1 <= code <= 0x30F6:
+            out.append(chr(code - 0x60))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _get_kakasi() -> Any:
+    """惰性可选加载 pykakasi，不可用时返回 None 安全降级。"""
+    global _KAKASI_CHECKED, _KAKASI_OBJ
+    if not _KAKASI_CHECKED:
+        _KAKASI_CHECKED = True
+        try:
+            import pykakasi  # type: ignore[import-untyped]
+
+            _KAKASI_OBJ = pykakasi.kakasi()
+        except Exception:  # noqa: BLE001
+            _KAKASI_OBJ = None
+    return _KAKASI_OBJ
+
+
 def _normalize_text(text: str) -> str:
-    return _PUNCT_RE.sub("", text).lower()
+    nfkc = unicodedata.normalize("NFKC", text)
+    hira = _kata_to_hira(nfkc)
+    return _PUNCT_RE.sub("", hira).lower()
 
 
-def _estimate_mora_weight(text: str) -> float:
-    """估算日语词片的拍数权重（用于无逐词时间轴时的平滑时间分配）。"""
-    clean = _normalize_text(text)
+def _to_hiragana_norm(text: str) -> str:
+    """优先借 pykakasi 将含汉字文本转为规范化平假名；不可用时退回 _normalize_text。"""
+    if not text:
+        return ""
+    kks = _get_kakasi()
+    if kks is None:
+        return _normalize_text(text)
+    try:
+        converted = "".join(str(item.get("hira", "")) for item in kks.convert(text))
+        return _normalize_text(converted)
+    except Exception:  # noqa: BLE001
+        return _normalize_text(text)
+
+
+def _has_kanji(text: str) -> bool:
+    return any(("\u4e00" <= ch <= "\u9fff") or ("\u3400" <= ch <= "\u4dbf") or ch == "々" for ch in text)
+
+
+def _estimate_mora_weight(text: str, reading: str = "") -> float:
+    """估算日语词片的拍数权重（优先按读音计拍，兼容无读音与无 pykakasi 环境）。"""
+    source = reading.strip()
+    if not source:
+        if _has_kanji(text) and _get_kakasi() is not None:
+            try:
+                source = "".join(str(item.get("hira", "")) for item in _get_kakasi().convert(text))
+            except Exception:  # noqa: BLE001
+                source = text
+        else:
+            source = text
+
+    clean = _PUNCT_RE.sub("", unicodedata.normalize("NFKC", source))
     if not clean:
         return 0.5
-    small_kana = set("ゃゅょぁぃぅぇぉャュョァィゥェォ")
+
     weight = 0.0
     for ch in clean:
-        weight += 0.35 if ch in small_kana else 1.0
+        if ch in _MORA_UNIT_KANA:
+            weight += 1.0
+        elif ch in _SMALL_KANA:
+            weight += 0.35
+        elif ("\u3040" <= ch <= "\u30ff"):
+            weight += 1.0
+        elif ("\u4e00" <= ch <= "\u9fff") or ("\u3400" <= ch <= "\u4dbf") or ch == "々":
+            weight += 1.8
+        elif ch.isascii() and ch.isalpha():
+            weight += 0.5
+        else:
+            weight += 1.0
     return max(weight, 0.5)
 
 
 def infer_alignment_quality(
     lyric_lines: list[RawLyricLine],
     whisper_words: list[WhisperWord],
+    line_count: int = 0,
 ) -> AlignmentQuality:
-    """根据是否存在 Whisper 词流以及歌词原生时间戳，判定本曲对齐质量等级。"""
-    if whisper_words:
+    """根据 Whisper 词流覆盖率以及歌词原生时间戳，判定本曲对齐质量等级。"""
+    has_enough_whisper = bool(whisper_words)
+    if has_enough_whisper and line_count > 0:
+        min_required = min(line_count, max(2, int(line_count * 0.4)))
+        if len(whisper_words) < min_required:
+            has_enough_whisper = False
+
+    if has_enough_whisper:
         return "aligned"
     if lyric_lines and all(ln.start_ms is not None for ln in lyric_lines):
         return "synced_lyrics"
     return "unaligned_estimate"
+
+
+def _fuzzy_pair_score(a_norm: str, a_hira: str, b_norm: str, b_hira: str) -> float:
+    """综合规范化文本与平假名文本计算 partial_ratio，缓解汉字/假名写法差异。"""
+    score = float(fuzz.partial_ratio(a_norm, b_norm)) if a_norm and b_norm else 0.0
+    if a_hira and b_hira and (a_hira != a_norm or b_hira != b_norm):
+        score = max(score, float(fuzz.partial_ratio(a_hira, b_hira)))
+    return score
+
+
+def _dense_cluster_median(values: list[int], radius_ms: int = 1500) -> int:
+    """选取 ±radius_ms 窗口内密度最大簇的内点中位数，过滤孤立误匹配离群点。"""
+    if len(values) == 1:
+        return int(values[0])
+    best_cluster: list[int] = []
+    best_span = 10**12
+    for center in values:
+        cluster = [v for v in values if abs(v - center) <= radius_ms]
+        span = max(cluster) - min(cluster)
+        if len(cluster) > len(best_cluster) or (len(cluster) == len(best_cluster) and span < best_span):
+            best_cluster = cluster
+            best_span = span
+    return int(round(median(best_cluster)))
 
 
 def estimate_mv_offset_ms(
@@ -170,37 +273,45 @@ def estimate_mv_offset_ms(
     if not timed_lines or not whisper_words:
         return 0
 
-    segments: list[tuple[int, int, str]] = []
-    seg_start = whisper_words[0].start_ms
-    seg_end = whisper_words[0].end_ms
-    seg_buf = [whisper_words[0].text]
+    segments = _group_whisper_segments(whisper_words)
+    if not segments:
+        return 0
+    seg_entries = [
+        (seg_s, seg_e, seg_txt, _to_hiragana_norm(seg_txt))
+        for seg_s, seg_e, seg_txt in segments
+        if seg_txt
+    ]
+    if not seg_entries:
+        return 0
 
-    for w in whisper_words[1:]:
-        if w.start_ms - seg_end > 700 or len("".join(seg_buf)) > 24:
-            segments.append((seg_start, seg_end, _normalize_text("".join(seg_buf))))
-            seg_start = w.start_ms
-            seg_buf = [w.text]
-        else:
-            seg_buf.append(w.text)
-        seg_end = max(seg_end, w.end_ms)
-    segments.append((seg_start, seg_end, _normalize_text("".join(seg_buf))))
+    # 按归一化文本去重（同文本重复副歌仅保留首次出现），跳过归一化长度 < 3 的超短句
+    dedup_lines: list[tuple[RawLyricLine, str]] = []
+    seen_norms: set[str] = set()
+    for ln in timed_lines:
+        norm_ln = _normalize_text(ln.text)
+        if len(norm_ln) < 3 or norm_ln in seen_norms:
+            continue
+        seen_norms.add(norm_ln)
+        dedup_lines.append((ln, norm_ln))
+
+    # 全曲均匀抽样最多 24 条去重样本
+    if len(dedup_lines) > 24:
+        step = (len(dedup_lines) - 1) / 23.0
+        sample_lines = [dedup_lines[int(round(i * step))] for i in range(24)]
+    else:
+        sample_lines = dedup_lines
 
     candidate_offsets: list[int] = []
-    sample_lines = timed_lines[: min(16, len(timed_lines))]
-    for ln in sample_lines:
+    for ln, norm_ln in sample_lines:
         assert ln.start_ms is not None
-        norm_ln = _normalize_text(ln.text)
-        if len(norm_ln) < 3:
-            continue
+        hira_ln = _to_hiragana_norm(ln.text)
         best_score = 0.0
         best_seg_start: int | None = None
-        for seg_s, _, seg_txt in segments:
-            if not seg_txt:
-                continue
+        for seg_s, _, seg_txt, seg_hira in seg_entries:
             delta = seg_s - ln.start_ms
             if not (-20_000 <= delta <= 45_000):
                 continue
-            score = fuzz.partial_ratio(norm_ln, seg_txt)
+            score = _fuzzy_pair_score(norm_ln, hira_ln, seg_txt, seg_hira)
             if score > best_score:
                 best_score = score
                 best_seg_start = seg_s
@@ -208,13 +319,308 @@ def estimate_mv_offset_ms(
             candidate_offsets.append(best_seg_start - ln.start_ms)
 
     if len(candidate_offsets) >= 2:
-        return int(round(median(candidate_offsets)))
+        return _dense_cluster_median(candidate_offsets, radius_ms=1500)
 
-    if timed_lines[0].start_ms is not None:
-        first_delta = whisper_words[0].start_ms - timed_lines[0].start_ms
-        if -15_000 <= first_delta <= 35_000:
-            return int(first_delta)
+    # 取消无条件首词差回退：仅当首句与前 3 个 Whisper 词拼接的 partial_ratio >= 65 才采用首词差
+    first_ln = timed_lines[0]
+    if first_ln.start_ms is not None:
+        first_norm = _normalize_text(first_ln.text)
+        head_raw = "".join(w.text for w in whisper_words[:3])
+        head_norm = _normalize_text(head_raw)
+        if first_norm and head_norm:
+            head_score = _fuzzy_pair_score(
+                first_norm,
+                _to_hiragana_norm(first_ln.text),
+                head_norm,
+                _to_hiragana_norm(head_raw),
+            )
+            first_delta = whisper_words[0].start_ms - first_ln.start_ms
+            if head_score >= 65.0 and -15_000 <= first_delta <= 35_000:
+                return int(first_delta)
     return 0
+
+
+def _build_char_time_grid(
+    words: list[TimedWord] | list[WhisperWord],
+    *,
+    min_ms: int | None = None,
+    max_ms: int | None = None,
+    use_kakasi: bool = False,
+) -> tuple[str, list[tuple[int, int]]]:
+    """将词级时间列表展开为规范化字符序列与逐字符 [start_ms, end_ms] 时间网格。"""
+    chars: list[str] = []
+    times: list[tuple[int, int]] = []
+    for w in words:
+        norm = _to_hiragana_norm(w.text) if use_kakasi else _normalize_text(w.text)
+        if not norm:
+            continue
+        ws = int(w.start_ms)
+        we = int(w.end_ms)
+        if min_ms is not None:
+            ws = max(min_ms, ws)
+            we = max(min_ms, we)
+        if max_ms is not None:
+            ws = min(max_ms, ws)
+            we = min(max_ms, we)
+        we = max(ws, we)
+        n = len(norm)
+        step = (we - ws) / n
+        for i, ch in enumerate(norm):
+            cs = int(round(ws + i * step))
+            ce = int(round(ws + (i + 1) * step))
+            if min_ms is not None:
+                cs = max(min_ms, cs)
+            if max_ms is not None:
+                cs = min(max_ms, cs)
+                ce = min(max_ms, ce)
+            ce = max(cs, ce)
+            chars.append(ch)
+            times.append((cs, ce))
+    return "".join(chars), times
+
+
+def _clamp_yrc_words_to_line(draft: AlignedLineDraft, *, shift_ms: int = 0) -> None:
+    """将草稿行的 yrc_words 同步平移并严格钳位到 [draft.start_ms, draft.end_ms] 且保证单调。"""
+    if not draft.yrc_words:
+        return
+    line_start = max(0, int(draft.start_ms))
+    line_end = max(line_start, int(draft.end_ms))
+    prev_end = line_start
+    clamped: list[TimedWord] = []
+    for yw in draft.yrc_words:
+        s = max(prev_end, min(line_end, int(yw.start_ms) + shift_ms))
+        e = max(s, min(line_end, int(yw.end_ms) + shift_ms))
+        clamped.append(TimedWord(text=yw.text, start_ms=s, end_ms=e))
+        prev_end = e
+    draft.yrc_words = clamped
+
+
+def _match_line_in_local_window(
+    line_text: str,
+    win_words: list[WhisperWord],
+) -> tuple[float, int, int] | None:
+    """在局部窗口 Whisper 词流中匹配单句歌词，返回 (覆盖率, matched_start, matched_end)。"""
+    if not win_words:
+        return None
+    best: tuple[float, int, int] | None = None
+    for use_kakasi in (False, True):
+        if use_kakasi and _get_kakasi() is None:
+            continue
+        line_norm = _to_hiragana_norm(line_text) if use_kakasi else _normalize_text(line_text)
+        if not line_norm:
+            continue
+        grid_text, grid_times = _build_char_time_grid(win_words, use_kakasi=use_kakasi)
+        if not grid_text or not grid_times:
+            continue
+        blocks = [
+            b
+            for b in difflib.SequenceMatcher(None, line_norm, grid_text, autojunk=False).get_matching_blocks()
+            if b.size > 0
+        ]
+        if not blocks:
+            continue
+        matched_chars = sum(b.size for b in blocks)
+        coverage = matched_chars / len(line_norm)
+        first_idx = blocks[0].b
+        last_idx = blocks[-1].b + blocks[-1].size - 1
+        matched_start = grid_times[first_idx][0]
+        matched_end = grid_times[last_idx][1]
+        if matched_start <= matched_end:
+            if best is None or coverage > best[0]:
+                best = (coverage, matched_start, matched_end)
+    return best
+
+
+def _refine_timed_drafts_with_whisper(
+    drafts: list[AlignedLineDraft],
+    whisper_words: list[WhisperWord],
+    duration_ms: int,
+) -> None:
+    """对带时间戳草稿逐句在 ±2500ms 局部窗口内精校句首并收口长间奏死亮尾。"""
+    if not drafts or not whisper_words:
+        return
+    for draft in drafts:
+        orig_start = draft.start_ms
+        orig_end = draft.end_ms
+        orig_dur = orig_end - orig_start
+        win_words = [
+            w
+            for w in whisper_words
+            if w.end_ms >= orig_start - 2500 and w.start_ms <= orig_end + 2500
+        ]
+        matched = _match_line_in_local_window(draft.original, win_words)
+        if matched is None:
+            continue
+        coverage, matched_start, matched_end = matched
+        if coverage < 0.55 or matched_start > matched_end:
+            continue
+
+        # 1. 在 |delta_start| <= 2200ms 护栏内微调 start_ms，并同步平移 yrc_words
+        delta_start = matched_start - orig_start
+        if abs(delta_start) <= 2200:
+            new_start = max(0, min(duration_ms, matched_start))
+            actual_shift = new_start - draft.start_ms
+            if actual_shift != 0:
+                draft.start_ms = new_start
+                if draft.end_ms < draft.start_ms + 300:
+                    draft.end_ms = min(duration_ms, draft.start_ms + 300)
+                if draft.yrc_words:
+                    draft.yrc_words = [
+                        TimedWord(
+                            text=yw.text,
+                            start_ms=max(0, min(duration_ms, yw.start_ms + actual_shift)),
+                            end_ms=max(0, min(duration_ms, yw.end_ms + actual_shift)),
+                        )
+                        for yw in draft.yrc_words
+                    ]
+
+        # 2. 原行持续 >= 6000ms 且实际尾词结束远早于 end_ms 时收口，消除长间奏死亮
+        if orig_dur >= 6000 and matched_end + 350 < draft.end_ms:
+            capped_end = max(draft.start_ms + 500, matched_end + 350)
+            draft.end_ms = min(duration_ms, capped_end) if duration_ms > 0 else capped_end
+
+        draft.whisper_heard = _collect_whisper_text_in_window(
+            whisper_words, draft.start_ms, draft.end_ms
+        )
+
+
+def _enforce_token_bounds(tokens: list[TokenItem], start_ms: int, end_ms: int) -> None:
+    """强制所有 token 落在 [start_ms, end_ms] 内且严格单调不倒挂。"""
+    safe_start = max(0, int(start_ms))
+    safe_end = max(safe_start, int(end_ms))
+    prev_end = safe_start
+    for tok in tokens:
+        s = max(prev_end, min(safe_end, int(tok.start_ms)))
+        e = max(s, min(safe_end, int(tok.end_ms)))
+        tok.start_ms = s
+        tok.end_ms = e
+        prev_end = e
+
+
+def _distribute_tokens_by_weight(
+    seg_tokens: list[TokenItem],
+    seg_start: int,
+    seg_end: int,
+) -> None:
+    """在 [seg_start, seg_end] 区间内按日语读音拍数权重平滑分配连续 token 时间。"""
+    if not seg_tokens:
+        return
+    s_bound = max(0, int(seg_start))
+    e_bound = max(s_bound, int(seg_end))
+    weights = [_estimate_mora_weight(t.surface, t.reading) for t in seg_tokens]
+    total_w = sum(weights) or 1.0
+    span = e_bound - s_bound
+    cursor = float(s_bound)
+    prev_end = s_bound
+    last_idx = len(seg_tokens) - 1
+    for idx, (tok, w) in enumerate(zip(seg_tokens, weights)):
+        dur = span * (w / total_w)
+        s_ms = max(prev_end, min(e_bound, int(round(cursor))))
+        if idx == last_idx:
+            e_ms = max(s_ms, e_bound)
+        else:
+            e_ms = max(s_ms, min(e_bound, int(round(cursor + dur))))
+        tok.start_ms = s_ms
+        tok.end_ms = e_ms
+        prev_end = e_ms
+        cursor += dur
+
+
+def _match_tokens_to_char_grid(
+    tokens: list[TokenItem],
+    grid_text: str,
+    grid_times: list[tuple[int, int]],
+    *,
+    use_reading: bool,
+) -> tuple[list[tuple[int, int] | None], int]:
+    """用 SequenceMatcher 将 tokens 单调映射到字符级时间网格，返回 (锚点列表, 有效匹配字符数)。"""
+    if not tokens or not grid_text or not grid_times:
+        return [None] * len(tokens), 0
+
+    tok_spans: list[tuple[int, int]] = []
+    parts: list[str] = []
+    cursor = 0
+    for tok in tokens:
+        if use_reading:
+            raw = tok.reading.strip()
+            norm = _normalize_text(raw) if raw else _to_hiragana_norm(tok.surface)
+        else:
+            norm = _normalize_text(tok.surface)
+        parts.append(norm)
+        tok_spans.append((cursor, cursor + len(norm)))
+        cursor += len(norm)
+
+    tok_stream = "".join(parts)
+    if not tok_stream:
+        return [None] * len(tokens), 0
+
+    char_map: list[int | None] = [None] * len(tok_stream)
+    for block in difflib.SequenceMatcher(None, tok_stream, grid_text, autojunk=False).get_matching_blocks():
+        if block.size <= 0:
+            continue
+        for offset in range(block.size):
+            char_map[block.a + offset] = block.b + offset
+
+    anchors: list[tuple[int, int] | None] = []
+    total_matched = 0
+    for a_start, a_end in tok_spans:
+        hits = [char_map[pos] for pos in range(a_start, a_end) if char_map[pos] is not None]
+        if hits:
+            total_matched += len(hits)
+            first_g = min(hits)
+            last_g = max(hits)
+            s_ms = grid_times[first_g][0]
+            e_ms = max(s_ms, grid_times[last_g][1])
+            anchors.append((s_ms, e_ms))
+        else:
+            anchors.append(None)
+
+    return anchors, total_matched
+
+
+def _apply_anchors_and_interpolate(
+    tokens: list[TokenItem],
+    anchors: list[tuple[int, int] | None],
+    line_start: int,
+    line_end: int,
+) -> None:
+    """应用已命中 token 的锚点时间，并在左右锚点之间按拍数权重插值未命中连续段。"""
+    safe_start = max(0, int(line_start))
+    safe_end = max(safe_start, int(line_end))
+
+    # 先确保已命中锚点本身在句界内且严格单调不倒挂
+    norm_anchors: list[tuple[int, int] | None] = []
+    prev_end = safe_start
+    for anc in anchors:
+        if anc is None:
+            norm_anchors.append(None)
+        else:
+            s = max(prev_end, min(safe_end, anc[0]))
+            e = max(s, min(safe_end, anc[1]))
+            norm_anchors.append((s, e))
+            prev_end = e
+
+    n = len(tokens)
+    for idx, anc in enumerate(norm_anchors):
+        if anc is not None:
+            tokens[idx].start_ms, tokens[idx].end_ms = anc
+
+    i = 0
+    while i < n:
+        if norm_anchors[i] is not None:
+            i += 1
+            continue
+        seg_l = i
+        while i < n and norm_anchors[i] is None:
+            i += 1
+        seg_r = i - 1
+
+        left_ms = safe_start if seg_l == 0 else tokens[seg_l - 1].end_ms
+        right_ms = safe_end if seg_r == n - 1 else tokens[seg_r + 1].start_ms
+        right_ms = max(left_ms, right_ms)
+        _distribute_tokens_by_weight(tokens[seg_l : seg_r + 1], left_ms, right_ms)
+
+    _enforce_token_bounds(tokens, safe_start, safe_end)
 
 
 def _collect_whisper_text_in_window(
@@ -309,12 +715,37 @@ def align_lines(
                     ruby_hints=list(ln.ruby_hints),
                 )
             )
-        # 确保严格单调不反转
-        for i in range(1, len(drafts)):
-            if drafts[i].start_ms < drafts[i - 1].start_ms:
-                drafts[i].start_ms = drafts[i - 1].end_ms
-            if drafts[i].end_ms < drafts[i].start_ms:
-                drafts[i].end_ms = min(duration_ms, drafts[i].start_ms + 500)
+        # 若未触发时长错版且存在 Whisper 词流，逐句在局部窗口内做句首精校与长间奏死亮尾收口
+        mismatch = detect_lyrics_duration_mismatch(drafts, duration_ms).lyrics_duration_mismatch
+        if whisper_words and not mismatch:
+            _refine_timed_drafts_with_whisper(drafts, whisper_words, duration_ms)
+
+        # 确保严格单调不反转，并同步平移/钳位每行的 yrc_words 到 [draft.start_ms, draft.end_ms]
+        for i in range(len(drafts)):
+            cur = drafts[i]
+            if i == 0:
+                if cur.end_ms < cur.start_ms:
+                    cur.end_ms = min(duration_ms, cur.start_ms + 500)
+                _clamp_yrc_words_to_line(cur)
+                continue
+
+            prev = drafts[i - 1]
+            if cur.start_ms < prev.start_ms:
+                shift = prev.end_ms - cur.start_ms
+                cur.start_ms = prev.end_ms
+                if cur.end_ms < cur.start_ms:
+                    cur.end_ms = min(duration_ms, cur.start_ms + 500)
+                _clamp_yrc_words_to_line(cur, shift_ms=shift)
+            elif cur.start_ms < prev.end_ms:
+                prev.end_ms = max(prev.start_ms, cur.start_ms)
+                _clamp_yrc_words_to_line(prev)
+                if cur.end_ms < cur.start_ms:
+                    cur.end_ms = min(duration_ms, cur.start_ms + 500)
+                _clamp_yrc_words_to_line(cur)
+            else:
+                if cur.end_ms < cur.start_ms:
+                    cur.end_ms = min(duration_ms, cur.start_ms + 500)
+                _clamp_yrc_words_to_line(cur)
         return drafts, offset_ms
 
     # 情况 2：无时间戳纯文本歌词，按日语假名拍数权重映射到活跃语音区间或全曲占位区间
@@ -400,61 +831,100 @@ def align_tokens_for_line(
     if not tokens:
         return tokens
 
-    # 1. 优先用 YRC 逐字轴
+    line_start = max(0, int(line_draft.start_ms))
+    line_end = max(line_start, int(line_draft.end_ms))
+
+    # 1. 优先用 YRC 逐字/逐词轴（规范化字符网格映射 + 严格边界钳位）
     if line_draft.yrc_words:
+        grid_text, grid_times = _build_char_time_grid(
+            line_draft.yrc_words,
+            min_ms=line_start,
+            max_ms=line_end,
+            use_kakasi=False,
+        )
+        if grid_text and grid_times:
+            anchors, matched_chars = _match_tokens_to_char_grid(
+                tokens, grid_text, grid_times, use_reading=False
+            )
+            if matched_chars > 0:
+                _apply_anchors_and_interpolate(tokens, anchors, line_start, line_end)
+                return tokens
+
+        # 若规范化后无匹配（如纯标点或跨书写体），退化为顺序字符网格并严格钳位
         char_times: list[tuple[int, int]] = []
         for yw in line_draft.yrc_words:
+            ys = max(line_start, min(line_end, int(yw.start_ms)))
+            ye = max(ys, min(line_end, int(yw.end_ms)))
             n = max(len(yw.text), 1)
-            step = (yw.end_ms - yw.start_ms) / n
+            step = (ye - ys) / n
             for i in range(n):
-                cs = int(round(yw.start_ms + i * step))
-                ce = int(round(yw.start_ms + (i + 1) * step))
-                char_times.append((cs, max(cs, ce)))
-
+                cs = max(line_start, min(line_end, int(round(ys + i * step))))
+                ce = max(cs, min(line_end, int(round(ys + (i + 1) * step))))
+                char_times.append((cs, ce))
         if char_times:
             pos = 0
             total_chars = len(char_times)
-            prev_end = line_draft.start_ms
+            prev_end = line_start
             for tok in tokens:
                 length = max(len(tok.surface), 1)
                 start_idx = min(pos, total_chars - 1)
                 end_idx = min(pos + length - 1, total_chars - 1)
-                s_ms = max(prev_end, char_times[start_idx][0])
-                e_ms = max(s_ms, char_times[end_idx][1])
+                s_ms = max(prev_end, min(line_end, char_times[start_idx][0]))
+                e_ms = max(s_ms, min(line_end, char_times[end_idx][1]))
                 tok.start_ms = s_ms
-                tok.end_ms = min(max(e_ms, s_ms), max(line_draft.end_ms, e_ms))
-                prev_end = tok.end_ms
+                tok.end_ms = e_ms
+                prev_end = e_ms
                 pos += length
+            _enforce_token_bounds(tokens, line_start, line_end)
             return tokens
 
-    # 2. 其次用该句区间内的 Whisper 词级时间窗确定真实起止边界
+    # 2. 非 YRC 但有句窗内 Whisper 词：字符级网格单调匹配 + 未命中段按拍数权重插值
     in_window = [
         w
         for w in whisper_words
-        if w.end_ms >= line_draft.start_ms - 150 and w.start_ms <= line_draft.end_ms + 150
+        if w.end_ms >= line_start - 350 and w.start_ms <= line_end + 350
     ]
-    eff_start = line_draft.start_ms
-    eff_end = max(line_draft.end_ms, eff_start + len(tokens) * 50)
     if in_window:
-        eff_start = max(line_draft.start_ms, min(in_window[0].start_ms, line_draft.end_ms))
-        eff_end = min(line_draft.end_ms, max(in_window[-1].end_ms, eff_start + 200))
-        if eff_end <= eff_start:
-            eff_start, eff_end = line_draft.start_ms, max(line_draft.end_ms, line_draft.start_ms + 200)
+        best_anchors: list[tuple[int, int] | None] | None = None
+        best_matched = 0
 
-    # 3. 按假名拍数权重分配
-    weights = [_estimate_mora_weight(t.reading or t.surface) for t in tokens]
-    total_w = sum(weights) or 1.0
-    span = max(eff_end - eff_start, 1)
-    cursor = float(eff_start)
-    for tok, w in zip(tokens, weights):
-        dur = span * (w / total_w)
-        s_ms = int(round(cursor))
-        e_ms = int(round(cursor + dur))
-        tok.start_ms = s_ms
-        tok.end_ms = max(s_ms, e_ms)
-        cursor += dur
+        # 方案 A：原规范化 Whisper 网格 vs token.surface
+        raw_grid_text, raw_grid_times = _build_char_time_grid(
+            in_window,
+            min_ms=line_start,
+            max_ms=line_end,
+            use_kakasi=False,
+        )
+        if raw_grid_text and raw_grid_times:
+            anc_raw, cnt_raw = _match_tokens_to_char_grid(
+                tokens, raw_grid_text, raw_grid_times, use_reading=False
+            )
+            if cnt_raw > best_matched:
+                best_matched = cnt_raw
+                best_anchors = anc_raw
 
-    tokens[-1].end_ms = max(tokens[-1].start_ms, eff_end)
+        # 方案 B：平假名 Whisper 网格（可选 pykakasi，不可用时安全降级）vs (token.reading or token.surface)
+        hira_grid_text, hira_grid_times = _build_char_time_grid(
+            in_window,
+            min_ms=line_start,
+            max_ms=line_end,
+            use_kakasi=True,
+        )
+        if hira_grid_text and hira_grid_times:
+            anc_hira, cnt_hira = _match_tokens_to_char_grid(
+                tokens, hira_grid_text, hira_grid_times, use_reading=True
+            )
+            if cnt_hira > best_matched:
+                best_matched = cnt_hira
+                best_anchors = anc_hira
+
+        if best_anchors is not None and best_matched > 0:
+            _apply_anchors_and_interpolate(tokens, best_anchors, line_start, line_end)
+            return tokens
+
+    # 3. 无 YRC 且无有效窗口匹配词：按读音拍数权重在 [line_start, line_end] 内平滑分配
+    _distribute_tokens_by_weight(tokens, line_start, line_end)
+    _enforce_token_bounds(tokens, line_start, line_end)
     return tokens
 
 

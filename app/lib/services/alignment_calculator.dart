@@ -51,8 +51,12 @@ class AlignmentCalculator {
     }
 
     var cumulativeCascadeMs = 0;
-    final results = <EffectiveLineTiming>[];
+    final lineStarts = List<int>.filled(lines.length, 0);
+    final lineEnds = List<int>.filled(lines.length, 0);
+    final lineIsEmpty = List<bool>.filled(lines.length, false);
+    final singleStartOnly = List<bool>.filled(lines.length, false);
 
+    // 第一遍扫描：按三层协议计算每句初步有效起止时间
     for (var i = 0; i < lines.length; i++) {
       final line = lines[i];
       final ov = overrideMap[line.id];
@@ -69,26 +73,92 @@ class AlignmentCalculator {
 
       // 第 3 层：显式单句覆写优先
       if (ov != null) {
-        if (ov.startMs != null) {
-          effStart = ov.startMs!;
-        }
-        if (ov.endMs != null) {
-          effEnd = ov.endMs!;
+        final ovStart = ov.startMs;
+        final ovEnd = ov.endMs;
+        if (ovStart != null && ovEnd == null) {
+          // 仅覆写 startMs（如 tap_sync）：按原句时长顺延，避免旧 effEnd < effStart 被压成 0 长度
+          final origLineDur =
+              line.endMs > line.startMs ? line.endMs - line.startMs : 0;
+          effStart = ovStart < 0 ? 0 : ovStart;
+          effEnd = effStart + origLineDur;
+          singleStartOnly[i] = true;
+        } else {
+          if (ovStart != null) {
+            effStart = ovStart;
+          }
+          if (ovEnd != null) {
+            effEnd = ovEnd;
+          }
         }
       }
 
       if (effStart < 0) effStart = 0;
       if (effEnd < effStart) effEnd = effStart;
 
-      // 计算逐词同步平移（以句首最终有效偏移为准）
-      final tokenShift = effStart - line.startMs;
+      lineStarts[i] = effStart;
+      lineEnds[i] = effEnd;
+      lineIsEmpty[i] = line.original.trim().isEmpty && line.tokens.isEmpty;
+    }
+
+    // 第二遍扫描：对仅覆写 startMs 的行，若顺延后与紧随其后的下一非空句重叠，则自然收口并保留至少 100ms（或原句时长）
+    for (var i = 0; i < lines.length; i++) {
+      if (!singleStartOnly[i]) continue;
+      final effStart = lineStarts[i];
+      final effEnd = lineEnds[i];
+      int? nextStart;
+      for (var j = i + 1; j < lines.length; j++) {
+        if (!lineIsEmpty[j]) {
+          nextStart = lineStarts[j];
+          break;
+        }
+      }
+      if (nextStart != null && nextStart > effStart && effEnd > nextStart) {
+        final origLineDur = lines[i].endMs > lines[i].startMs
+            ? lines[i].endMs - lines[i].startMs
+            : 0;
+        final minKeep = origLineDur < 100 ? origLineDur : 100;
+        final minEnd = effStart + minKeep;
+        lineEnds[i] = nextStart >= minEnd ? nextStart : minEnd;
+      }
+    }
+
+    // 第三遍扫描：计算句内逐词时间轴（句长变化时两点线性映射缩放，否则纯平移，并严格钳位与单调保护）
+    final results = <EffectiveLineTiming>[];
+    for (var i = 0; i < lines.length; i++) {
+      final line = lines[i];
+      final effStart = lineStarts[i];
+      final effEnd = lineEnds[i];
+      final origStart = line.startMs;
+      final origEnd = line.endMs;
+      final origDur = origEnd - origStart;
+      final effDur = effEnd - effStart;
+
       final tokenTimings = <EffectiveTokenTiming>[];
+      var prevEnd = effStart;
       for (var t = 0; t < line.tokens.length; t++) {
         final tok = line.tokens[t];
-        var tStart = tok.startMs + tokenShift;
-        var tEnd = tok.endMs + tokenShift;
-        if (tStart < 0) tStart = 0;
+        int tStart;
+        int tEnd;
+        if (origDur > 0 && effDur != origDur) {
+          final ratioStart =
+              ((tok.startMs - origStart) / origDur).clamp(0.0, 1.0);
+          final ratioEnd =
+              ((tok.endMs - origStart) / origDur).clamp(0.0, 1.0);
+          tStart = effStart + (ratioStart * effDur).round();
+          tEnd = effStart + (ratioEnd * effDur).round();
+        } else {
+          final tokenShift = effStart - origStart;
+          tStart = tok.startMs + tokenShift;
+          tEnd = tok.endMs + tokenShift;
+        }
+
+        if (tStart < effStart) tStart = effStart;
+        if (tStart < prevEnd) tStart = prevEnd;
+        if (tStart > effEnd) tStart = effEnd;
         if (tEnd < tStart) tEnd = tStart;
+        if (tEnd > effEnd) tEnd = effEnd;
+
+        prevEnd = tEnd;
         tokenTimings.add(
           EffectiveTokenTiming(
             tokenIndex: t,
@@ -104,7 +174,7 @@ class AlignmentCalculator {
           lineIndex: i,
           effectiveStartMs: effStart,
           effectiveEndMs: effEnd,
-          isEmpty: line.original.trim().isEmpty && line.tokens.isEmpty,
+          isEmpty: lineIsEmpty[i],
           tokenTimings: List.unmodifiable(tokenTimings),
         ),
       );

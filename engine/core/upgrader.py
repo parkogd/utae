@@ -25,7 +25,7 @@ from core.aligner import (
 from core.llm_analyzer import AnalysisBackend, CloudLLMAnalyzer
 from core.local_llm_analyzer import LocalLLMAnalyzer
 from core.local_nlp_analyzer import LocalNLPAnalyzer
-from core.lyrics_fetcher import RawLyricLine
+from core.lyrics_fetcher import RawLyricLine, TimedWord
 from core.models import EngineConfig, LineItem, SongData, VocabItem
 from core.packager import package_song
 from core.progress import ProgressReporter
@@ -143,7 +143,11 @@ async def upgrade_song_audio(
         song_data.meta.duration_ms = duration_ms
         song_data.meta.audio_mode = "dual"
         song_data.meta.audio_profile = config.audio_profile
-        song_data.meta.alignment_quality = infer_alignment_quality(raw_lines, whisper_words)
+        song_data.meta.alignment_quality = infer_alignment_quality(
+            raw_lines,
+            whisper_words,
+            line_count=len(drafts),
+        )
         duration_check = detect_lyrics_duration_mismatch(drafts, duration_ms)
         song_data.meta.lyrics_duration_mismatch = duration_check.lyrics_duration_mismatch
         song_data.meta.lyrics_span_ms = duration_check.lyrics_span_ms
@@ -281,16 +285,28 @@ async def upgrade_song_analysis(
                 f"正在使用 {config.analysis_profile} 无损升级 {song_id} 的歌词翻译与语境词典...",
             )
 
-        drafts = [
-            AlignedLineDraft(
-                id=ln.id,
-                start_ms=ln.start_ms,
-                end_ms=ln.end_ms,
-                original=ln.original,
-                reference_translation=ln.translation_natural,
+        drafts = []
+        for ln in song_data.lines:
+            raw_yrc = [
+                TimedWord(
+                    text=tok.surface,
+                    start_ms=tok.start_ms,
+                    end_ms=tok.end_ms,
+                )
+                for tok in ln.tokens
+                if tok.surface.strip() and 0 <= tok.start_ms <= tok.end_ms
+            ]
+            preserved_yrc = raw_yrc if any(w.end_ms > w.start_ms for w in raw_yrc) else []
+            drafts.append(
+                AlignedLineDraft(
+                    id=ln.id,
+                    start_ms=ln.start_ms,
+                    end_ms=ln.end_ms,
+                    original=ln.original,
+                    reference_translation=ln.translation_natural,
+                    yrc_words=preserved_yrc,
+                )
             )
-            for ln in song_data.lines
-        ]
 
         new_lines, new_vocab = await backend.analyze(
             drafts,
