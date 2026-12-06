@@ -10,6 +10,7 @@ import 'create_song_page.dart';
 import 'engine_task_dialog.dart';
 import 'practice_page.dart';
 import 'settings_page.dart';
+import 'theme/utae_theme.dart';
 
 enum _DesktopSongAction {
   exportUtae,
@@ -21,8 +22,13 @@ enum _DesktopSongAction {
 /// 曲库首页：适配 Windows 宽屏网格与 Android 竖屏列表。
 class LibraryPage extends StatefulWidget {
   final StorageService storage;
+  final bool? isDesktopOverride;
 
-  const LibraryPage({super.key, required this.storage});
+  const LibraryPage({
+    super.key,
+    required this.storage,
+    this.isDesktopOverride,
+  });
 
   @override
   State<LibraryPage> createState() => _LibraryPageState();
@@ -36,7 +42,8 @@ class _LibraryPageState extends State<LibraryPage> {
   List<LibraryIndexEntry> _songs = const [];
 
   bool get _isDesktop =>
-      Platform.isWindows || Platform.isLinux || Platform.isMacOS;
+      widget.isDesktopOverride ??
+      (Platform.isWindows || Platform.isLinux || Platform.isMacOS);
 
   @override
   void initState() {
@@ -145,6 +152,7 @@ class _LibraryPageState extends State<LibraryPage> {
   }
 
   Future<void> _openSettings() async {
+    if (!_isDesktop) return;
     final prevDir = widget.storage.dataDir;
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
@@ -254,6 +262,7 @@ class _LibraryPageState extends State<LibraryPage> {
   }
 
   Future<void> _realignSong(LibraryIndexEntry entry) async {
+    if (!_isDesktop) return;
     final runner = await _prepareDesktopRunner();
     if (runner == null || !mounted) return;
 
@@ -338,10 +347,14 @@ class _LibraryPageState extends State<LibraryPage> {
   }
 
   void _showSnack(String msg, {bool isError = false}) {
+    final palette = UtaePalette.of(context);
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text(msg),
-        backgroundColor: isError ? Colors.red.shade800 : null,
+        content: Text(
+          msg,
+          style: isError ? TextStyle(color: palette.dangerFg) : null,
+        ),
+        backgroundColor: isError ? palette.dangerBg : null,
       ),
     );
   }
@@ -357,16 +370,44 @@ class _LibraryPageState extends State<LibraryPage> {
   Widget build(BuildContext context) {
     final hasDir = widget.storage.hasConfiguredDataDir;
     final isDesktop = _isDesktop;
+    final palette = UtaePalette.of(context);
 
     return Scaffold(
+      backgroundColor: palette.canvasBg,
       appBar: AppBar(
+        backgroundColor: palette.surfaceCard,
+        surfaceTintColor: Colors.transparent,
+        bottom: PreferredSize(
+          preferredSize: const Size.fromHeight(1),
+          child: Container(height: 1, color: palette.borderSubtle),
+        ),
         title: Row(
           children: [
-            const Icon(Icons.music_note_rounded, size: 22),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(8),
+              child: Image.asset(
+                'assets/icon/app_icon.png',
+                width: 28,
+                height: 28,
+                cacheWidth: 84,
+                fit: BoxFit.cover,
+                errorBuilder: (_, __, ___) => Icon(
+                  Icons.music_note_rounded,
+                  size: 22,
+                  color: palette.accent,
+                ),
+              ),
+            ),
             const SizedBox(width: 8),
-            const Text(
-              'Utae 练唱曲库',
-              style: TextStyle(fontWeight: FontWeight.w700),
+            Flexible(
+              child: Text(
+                'Utae 练唱曲库',
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontWeight: FontWeight.w700,
+                  color: palette.textPrimary,
+                ),
+              ),
             ),
             if (hasDir && isDesktop) ...[
               const SizedBox(width: 12),
@@ -375,14 +416,15 @@ class _LibraryPageState extends State<LibraryPage> {
                   padding:
                       const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                   decoration: BoxDecoration(
-                    color: Colors.white.withValues(alpha: 0.06),
+                    color: palette.surfaceSubtle,
                     borderRadius: BorderRadius.circular(20),
+                    border: Border.all(color: palette.borderSubtle),
                   ),
                   child: Text(
                     widget.storage.dataDir ?? '',
                     overflow: TextOverflow.ellipsis,
                     style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                          color: Colors.white70,
+                          color: palette.textSecondary,
                         ),
                   ),
                 ),
@@ -402,7 +444,7 @@ class _LibraryPageState extends State<LibraryPage> {
             ),
           if (_importing || _exporting)
             const Padding(
-              padding: EdgeInsets.symmetric(horizontal: 12),
+              padding: EdgeInsets.symmetric(horizontal: 10),
               child: Center(
                 child: SizedBox(
                   width: 18,
@@ -411,25 +453,49 @@ class _LibraryPageState extends State<LibraryPage> {
                 ),
               ),
             )
-          else
+          else if (isDesktop)
             TextButton.icon(
               onPressed: _importUtae,
               icon: const Icon(Icons.file_open_rounded, size: 18),
               label: const Text('导入 .utae'),
+            )
+          else
+            IconButton(
+              visualDensity: VisualDensity.compact,
+              tooltip: '导入 .utae 歌曲包',
+              onPressed: _importUtae,
+              icon: const Icon(Icons.file_open_rounded),
             ),
+          ValueListenableBuilder<ThemeMode>(
+            valueListenable: UtaeThemeController.instance,
+            builder: (context, mode, _) {
+              final isDark = mode == ThemeMode.dark;
+              return IconButton(
+                visualDensity: VisualDensity.compact,
+                tooltip: isDark ? '切换浅色主题' : '切换深色主题',
+                onPressed: UtaeThemeController.instance.toggle,
+                icon: Icon(
+                  isDark ? Icons.light_mode_rounded : Icons.dark_mode_rounded,
+                ),
+              );
+            },
+          ),
           if (isDesktop)
             IconButton(
+              visualDensity: VisualDensity.compact,
               tooltip: '切换 Utae_Data 目录',
               onPressed: _pickDataDirectory,
               icon: const Icon(Icons.folder_open_rounded),
             ),
           if (isDesktop)
             IconButton(
+              visualDensity: VisualDensity.compact,
               tooltip: '引擎设置与体检中心',
               onPressed: _openSettings,
               icon: const Icon(Icons.settings_rounded),
             ),
           IconButton(
+            visualDensity: VisualDensity.compact,
             tooltip: '刷新曲库',
             onPressed: _refreshLibrary,
             icon: const Icon(Icons.refresh_rounded),
@@ -437,11 +503,11 @@ class _LibraryPageState extends State<LibraryPage> {
           const SizedBox(width: 4),
         ],
       ),
-      body: _buildBody(hasDir),
+      body: _buildBody(hasDir, palette),
     );
   }
 
-  Widget _buildBody(bool hasDir) {
+  Widget _buildBody(bool hasDir, UtaePalette palette) {
     if (_loading) {
       return const Center(child: CircularProgressIndicator());
     }
@@ -460,19 +526,26 @@ class _LibraryPageState extends State<LibraryPage> {
                   Icon(
                     Icons.folder_special_rounded,
                     size: 56,
-                    color: Theme.of(context).colorScheme.primary,
+                    color: palette.accent,
                   ),
                   const SizedBox(height: 16),
-                  const Text(
+                  Text(
                     '欢迎使用 Utae（歌え）',
-                    style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700),
+                    style: TextStyle(
+                      fontSize: 20,
+                      fontWeight: FontWeight.w700,
+                      color: palette.textPrimary,
+                    ),
                   ),
                   const SizedBox(height: 10),
-                  const Text(
+                  Text(
                     '请选择您的外部 Utae_Data 数据目录（包含 songs/ 与 user_data/）。\n'
                     '曲库与个人笔记均独立外置存储，不会写死在 C 盘或安装目录。',
                     textAlign: TextAlign.center,
-                    style: TextStyle(color: Colors.white70, height: 1.5),
+                    style: TextStyle(
+                      color: palette.textSecondary,
+                      height: 1.5,
+                    ),
                   ),
                   const SizedBox(height: 24),
                   FilledButton.icon(
@@ -488,15 +561,22 @@ class _LibraryPageState extends State<LibraryPage> {
       );
     }
 
-    if (_errorMessage != null) {
+    final errorMessage = _errorMessage;
+    if (errorMessage != null) {
       return Center(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            const Icon(Icons.error_outline_rounded,
-                size: 48, color: Colors.redAccent),
+            Icon(
+              Icons.error_outline_rounded,
+              size: 48,
+              color: palette.dangerFg,
+            ),
             const SizedBox(height: 12),
-            Text(_errorMessage!),
+            Text(
+              errorMessage,
+              style: TextStyle(color: palette.textPrimary),
+            ),
             const SizedBox(height: 16),
             FilledButton(
               onPressed: _refreshLibrary,
@@ -517,18 +597,22 @@ class _LibraryPageState extends State<LibraryPage> {
               Icon(
                 Icons.library_music_outlined,
                 size: 56,
-                color: Colors.white.withValues(alpha: 0.35),
+                color: palette.textMuted,
               ),
               const SizedBox(height: 14),
-              const Text(
+              Text(
                 '当前曲库为空',
-                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
+                style: TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.w600,
+                  color: palette.textPrimary,
+                ),
               ),
               const SizedBox(height: 8),
-              const Text(
+              Text(
                 '点击右上角「导入 .utae」添加离线歌曲包，或在电脑端选择已制歌的 Utae_Data 目录。',
                 textAlign: TextAlign.center,
-                style: TextStyle(color: Colors.white60),
+                style: TextStyle(color: palette.textSecondary),
               ),
               const SizedBox(height: 20),
               Wrap(
@@ -569,7 +653,7 @@ class _LibraryPageState extends State<LibraryPage> {
               mainAxisExtent: 126,
             ),
             itemCount: _songs.length,
-            itemBuilder: (_, idx) => _buildSongCard(_songs[idx]),
+            itemBuilder: (_, idx) => _buildSongCard(_songs[idx], palette),
           );
         }
 
@@ -577,13 +661,13 @@ class _LibraryPageState extends State<LibraryPage> {
           padding: const EdgeInsets.all(14),
           itemCount: _songs.length,
           separatorBuilder: (_, __) => const SizedBox(height: 10),
-          itemBuilder: (_, idx) => _buildSongCard(_songs[idx]),
+          itemBuilder: (_, idx) => _buildSongCard(_songs[idx], palette),
         );
       },
     );
   }
 
-  Widget _buildSongCard(LibraryIndexEntry entry) {
+  Widget _buildSongCard(LibraryIndexEntry entry, UtaePalette palette) {
     final coverPath = widget.storage.coverPathFor(
       entry.songId,
       coverFile: entry.coverFile,
@@ -607,11 +691,11 @@ class _LibraryPageState extends State<LibraryPage> {
                   child: hasCover
                       ? Image.file(coverFile, fit: BoxFit.cover)
                       : Container(
-                          color: Colors.white.withValues(alpha: 0.06),
-                          child: const Icon(
+                          color: palette.surfaceSubtle,
+                          child: Icon(
                             Icons.music_note_rounded,
                             size: 36,
-                            color: Colors.white38,
+                            color: palette.textMuted,
                           ),
                         ),
                 ),
@@ -626,9 +710,10 @@ class _LibraryPageState extends State<LibraryPage> {
                       entry.title,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 16,
                         fontWeight: FontWeight.w700,
+                        color: palette.textPrimary,
                       ),
                     ),
                     const SizedBox(height: 4),
@@ -636,9 +721,9 @@ class _LibraryPageState extends State<LibraryPage> {
                       '${entry.artist}  ·  ${_formatDuration(entry.durationMs)}',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 13,
-                        color: Colors.white70,
+                        color: palette.textSecondary,
                       ),
                     ),
                     const SizedBox(height: 10),
@@ -648,11 +733,17 @@ class _LibraryPageState extends State<LibraryPage> {
                       children: [
                         _buildBadge(
                           label: entry.isDualTrack ? '双轨混音' : '单轨体验',
-                          color: entry.isDualTrack
-                              ? const Color(0xFF4F46E5)
-                              : const Color(0xFF475569),
+                          bg: entry.isDualTrack
+                              ? palette.accentSoft
+                              : palette.surfaceSubtle,
+                          fg: entry.isDualTrack
+                              ? palette.accent
+                              : palette.textSecondary,
+                          borderColor: entry.isDualTrack
+                              ? palette.accentBorder
+                              : palette.borderSubtle,
                         ),
-                        _buildAlignmentBadge(entry.alignmentQuality),
+                        _buildAlignmentBadge(entry.alignmentQuality, palette),
                       ],
                     ),
                   ],
@@ -661,7 +752,10 @@ class _LibraryPageState extends State<LibraryPage> {
               if (_isDesktop)
                 PopupMenuButton<_DesktopSongAction>(
                   tooltip: '更多操作',
-                  icon: const Icon(Icons.more_vert_rounded, color: Colors.white60),
+                  icon: Icon(
+                    Icons.more_vert_rounded,
+                    color: palette.textSecondary,
+                  ),
                   onSelected: (action) => _handleDesktopSongAction(entry, action),
                   itemBuilder: (_) => [
                     const PopupMenuItem<_DesktopSongAction>(
@@ -683,7 +777,7 @@ class _LibraryPageState extends State<LibraryPage> {
                       ),
                     ),
                     if (!entry.isDualTrack)
-                      const PopupMenuItem<_DesktopSongAction>(
+                      PopupMenuItem<_DesktopSongAction>(
                         value: _DesktopSongAction.upgradeAudio,
                         child: ListTile(
                           dense: true,
@@ -691,9 +785,9 @@ class _LibraryPageState extends State<LibraryPage> {
                           leading: Icon(
                             Icons.graphic_eq_rounded,
                             size: 20,
-                            color: Color(0xFF818CF8),
+                            color: palette.accent,
                           ),
-                          title: Text('升级为双轨人声分离'),
+                          title: const Text('升级为双轨人声分离'),
                         ),
                       ),
                     const PopupMenuItem<_DesktopSongAction>(
@@ -708,7 +802,7 @@ class _LibraryPageState extends State<LibraryPage> {
                   ],
                 )
               else
-                const Icon(Icons.chevron_right_rounded, color: Colors.white38),
+                Icon(Icons.chevron_right_rounded, color: palette.textMuted),
             ],
           ),
         ),
@@ -716,40 +810,50 @@ class _LibraryPageState extends State<LibraryPage> {
     );
   }
 
-  Widget _buildAlignmentBadge(String quality) {
+  Widget _buildAlignmentBadge(String quality, UtaePalette palette) {
     switch (quality) {
       case 'unaligned_estimate':
         return _buildBadge(
           label: '估算时间轴',
-          color: const Color(0xFFD97706),
+          bg: palette.warningBg,
+          fg: palette.warningFg,
         );
       case 'synced_lyrics':
         return _buildBadge(
           label: '歌词时间轴',
-          color: const Color(0xFF0284C7),
+          bg: palette.infoBg,
+          fg: palette.infoFg,
         );
       default:
         return _buildBadge(
           label: '精准对轴',
-          color: const Color(0xFF059669),
+          bg: palette.successBg,
+          fg: palette.successFg,
         );
     }
   }
 
-  Widget _buildBadge({required String label, required Color color}) {
+  Widget _buildBadge({
+    required String label,
+    required Color bg,
+    required Color fg,
+    Color? borderColor,
+  }) {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
       decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.22),
+        color: bg,
         borderRadius: BorderRadius.circular(6),
-        border: Border.all(color: color.withValues(alpha: 0.55)),
+        border: Border.all(
+          color: borderColor ?? fg.withValues(alpha: 0.35),
+        ),
       ),
       child: Text(
         label,
         style: TextStyle(
           fontSize: 11,
           fontWeight: FontWeight.w600,
-          color: color.withValues(alpha: 0.95),
+          color: fg,
         ),
       ),
     );

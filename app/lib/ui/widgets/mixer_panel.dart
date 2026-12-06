@@ -11,6 +11,7 @@ class MixerPanel extends StatelessWidget {
   final VoidCallback onClearLoop;
   final bool compact;
   final bool showTransport;
+  final bool showMixerAndSpeed;
 
   const MixerPanel({
     super.key,
@@ -19,6 +20,7 @@ class MixerPanel extends StatelessWidget {
     required this.onClearLoop,
     this.compact = false,
     this.showTransport = false,
+    this.showMixerAndSpeed = true,
   });
 
   static String _fmt(Duration d) {
@@ -134,32 +136,138 @@ class MixerPanel extends StatelessWidget {
               const SizedBox(height: 14),
             ],
 
-            // 双轨混音预设 + 竖直分开编排的人声/伴奏独立音量滑块
-            if (st.isDualTrack) ...[
-              Text(
-                '双轨混音预设',
-                style: TextStyle(
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w700,
-                  color: palette.textPrimary,
+            if (showMixerAndSpeed) ...[
+              // 双轨混音预设 + 竖直分开编排的人声/伴奏独立音量滑块
+              if (st.isDualTrack) ...[
+                Text(
+                  '双轨混音预设',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w700,
+                    color: palette.textPrimary,
+                  ),
                 ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: const [
+                    MixPreset.original,
+                    MixPreset.guide,
+                    MixPreset.ktv,
+                    MixPreset.acapella,
+                  ].map((preset) {
+                    final selected = st.mixPreset == preset;
+                    return ChoiceChip(
+                      label: Text(
+                        preset == MixPreset.guide ? '导唱 35%' : preset.label,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight:
+                              selected ? FontWeight.w600 : FontWeight.w500,
+                          color: selected
+                              ? palette.accent
+                              : palette.textSecondary,
+                        ),
+                      ),
+                      selected: selected,
+                      selectedColor: palette.accentSoft,
+                      backgroundColor: palette.surfaceSubtle,
+                      side: BorderSide(
+                        color: selected
+                            ? palette.accentBorder
+                            : palette.borderSubtle,
+                      ),
+                      showCheckmark: false,
+                      onSelected: (_) => engine.applyMixPreset(preset),
+                      visualDensity: VisualDensity.compact,
+                    );
+                  }).toList(),
+                ),
+                const SizedBox(height: 10),
+                _volumeRow(
+                  palette: palette,
+                  icon: Icons.mic_rounded,
+                  label: '人声',
+                  value: st.vocalsVolume,
+                  onChanged: engine.setVocalsVolume,
+                ),
+                _volumeRow(
+                  palette: palette,
+                  icon: Icons.piano_rounded,
+                  label: '伴奏',
+                  value: st.instrumentalVolume,
+                  onChanged: engine.setInstrumentalVolume,
+                ),
+              ] else ...[
+                Text(
+                  '单轨体验模式',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w700,
+                    color: palette.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  '当前歌曲为单轨音频，无独立人声/伴奏分轨调节。',
+                  style:
+                      TextStyle(fontSize: 11.5, color: palette.textSecondary),
+                ),
+                const SizedBox(height: 6),
+                _volumeRow(
+                  palette: palette,
+                  icon: Icons.volume_up_rounded,
+                  label: '音量',
+                  value: st.masterVolume,
+                  onChanged: engine.setMasterVolume,
+                ),
+              ],
+              const SizedBox(height: 12),
+              Divider(height: 1, color: palette.borderSubtle),
+              const SizedBox(height: 12),
+
+              // 保调变速（0.5x ~ 1.5x）
+              Row(
+                children: [
+                  Text(
+                    '保调变速',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
+                      color: palette.textPrimary,
+                    ),
+                  ),
+                  const Spacer(),
+                  Text(
+                    '${st.speed.toStringAsFixed(2)}x',
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
+                      fontFamily: 'monospace',
+                      color: palette.accent,
+                    ),
+                  ),
+                ],
               ),
-              const SizedBox(height: 8),
+              Slider(
+                value:
+                    st.speed.clamp(AudioEngine.minSpeed, AudioEngine.maxSpeed),
+                min: AudioEngine.minSpeed,
+                max: AudioEngine.maxSpeed,
+                divisions: 20,
+                onChanged: onSpeedChanged,
+              ),
               Wrap(
                 spacing: 6,
                 runSpacing: 6,
-                children: const [
-                  MixPreset.original,
-                  MixPreset.guide,
-                  MixPreset.ktv,
-                  MixPreset.acapella,
-                ].map((preset) {
-                  final selected = st.mixPreset == preset;
+                children: const [0.7, 0.85, 1.0, 1.15].map((sp) {
+                  final selected = (st.speed - sp).abs() < 0.01;
                   return ChoiceChip(
                     label: Text(
-                      preset == MixPreset.guide ? '导唱 35%' : preset.label,
+                      '${sp}x',
                       style: TextStyle(
-                        fontSize: 12,
+                        fontSize: 11.5,
                         fontWeight:
                             selected ? FontWeight.w600 : FontWeight.w500,
                         color:
@@ -170,117 +278,20 @@ class MixerPanel extends StatelessWidget {
                     selectedColor: palette.accentSoft,
                     backgroundColor: palette.surfaceSubtle,
                     side: BorderSide(
-                      color:
-                          selected ? palette.accentBorder : palette.borderSubtle,
+                      color: selected
+                          ? palette.accentBorder
+                          : palette.borderSubtle,
                     ),
                     showCheckmark: false,
-                    onSelected: (_) => engine.applyMixPreset(preset),
+                    onSelected: (_) => onSpeedChanged(sp),
                     visualDensity: VisualDensity.compact,
                   );
                 }).toList(),
               ),
-              const SizedBox(height: 10),
-              _volumeRow(
-                palette: palette,
-                icon: Icons.mic_rounded,
-                label: '人声',
-                value: st.vocalsVolume,
-                onChanged: engine.setVocalsVolume,
-              ),
-              _volumeRow(
-                palette: palette,
-                icon: Icons.piano_rounded,
-                label: '伴奏',
-                value: st.instrumentalVolume,
-                onChanged: engine.setInstrumentalVolume,
-              ),
-            ] else ...[
-              Text(
-                '单轨体验模式',
-                style: TextStyle(
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w700,
-                  color: palette.textPrimary,
-                ),
-              ),
-              const SizedBox(height: 4),
-              Text(
-                '当前歌曲为单轨音频，无独立人声/伴奏分轨调节。',
-                style: TextStyle(fontSize: 11.5, color: palette.textSecondary),
-              ),
-              const SizedBox(height: 6),
-              _volumeRow(
-                palette: palette,
-                icon: Icons.volume_up_rounded,
-                label: '音量',
-                value: st.masterVolume,
-                onChanged: engine.setMasterVolume,
-              ),
+              const SizedBox(height: 12),
+              Divider(height: 1, color: palette.borderSubtle),
+              const SizedBox(height: 12),
             ],
-            const SizedBox(height: 12),
-            Divider(height: 1, color: palette.borderSubtle),
-            const SizedBox(height: 12),
-
-            // 保调变速（0.5x ~ 1.5x）
-            Row(
-              children: [
-                Text(
-                  '保调变速',
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w700,
-                    color: palette.textPrimary,
-                  ),
-                ),
-                const Spacer(),
-                Text(
-                  '${st.speed.toStringAsFixed(2)}x',
-                  style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w700,
-                    fontFamily: 'monospace',
-                    color: palette.accent,
-                  ),
-                ),
-              ],
-            ),
-            Slider(
-              value: st.speed.clamp(AudioEngine.minSpeed, AudioEngine.maxSpeed),
-              min: AudioEngine.minSpeed,
-              max: AudioEngine.maxSpeed,
-              divisions: 20,
-              onChanged: onSpeedChanged,
-            ),
-            Wrap(
-              spacing: 6,
-              runSpacing: 6,
-              children: const [0.7, 0.85, 1.0, 1.15].map((sp) {
-                final selected = (st.speed - sp).abs() < 0.01;
-                return ChoiceChip(
-                  label: Text(
-                    '${sp}x',
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-                      color: selected ? palette.accent : palette.textSecondary,
-                    ),
-                  ),
-                  selected: selected,
-                  selectedColor: palette.accentSoft,
-                  backgroundColor: palette.surfaceSubtle,
-                  side: BorderSide(
-                    color:
-                        selected ? palette.accentBorder : palette.borderSubtle,
-                  ),
-                  showCheckmark: false,
-                  onSelected: (_) => onSpeedChanged(sp),
-                  visualDensity: VisualDensity.compact,
-                );
-              }).toList(),
-            ),
-            const SizedBox(height: 12),
-            Divider(height: 1, color: palette.borderSubtle),
-            const SizedBox(height: 12),
 
             // 单句循环前置吸气缓冲（Pre-roll）
             Row(

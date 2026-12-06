@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../models/engine_models.dart';
 import '../services/engine_runner.dart';
+import 'theme/utae_theme.dart';
 
 /// 将引擎 JSONL 进度流的 stage 映射为中文阶段说明。
 String engineStageLabelZh(String stage) {
@@ -55,6 +56,7 @@ class EngineTaskDialog extends StatefulWidget {
   final String subtitle;
   final EngineRunner runner;
   final Stream<EngineProgressEvent> Function() streamBuilder;
+  final bool? isDesktopOverride;
 
   const EngineTaskDialog({
     super.key,
@@ -62,6 +64,7 @@ class EngineTaskDialog extends StatefulWidget {
     required this.subtitle,
     required this.runner,
     required this.streamBuilder,
+    this.isDesktopOverride,
   });
 
   static Future<EngineTaskDialogResult?> show(
@@ -70,6 +73,7 @@ class EngineTaskDialog extends StatefulWidget {
     required String subtitle,
     required EngineRunner runner,
     required Stream<EngineProgressEvent> Function() streamBuilder,
+    bool? isDesktopOverride,
   }) {
     return showDialog<EngineTaskDialogResult>(
       context: context,
@@ -79,6 +83,7 @@ class EngineTaskDialog extends StatefulWidget {
         subtitle: subtitle,
         runner: runner,
         streamBuilder: streamBuilder,
+        isDesktopOverride: isDesktopOverride,
       ),
     );
   }
@@ -100,9 +105,17 @@ class _EngineTaskDialogState extends State<EngineTaskDialog> {
   String? _songId;
   final List<String> _logs = <String>[];
 
+  bool get _isDesktop =>
+      widget.isDesktopOverride ?? widget.runner.isDesktopPlatform;
+
   @override
   void initState() {
     super.initState();
+    if (!_isDesktop) {
+      _running = false;
+      _message = '该桌面引擎任务仅在 Windows 桌面端可用';
+      return;
+    }
     _startTask();
   }
 
@@ -124,6 +137,7 @@ class _EngineTaskDialogState extends State<EngineTaskDialog> {
   }
 
   void _startTask() {
+    if (!_isDesktop) return;
     _appendLog('开始执行：${widget.title}');
     final stream = widget.streamBuilder();
     _sub = stream.listen(
@@ -209,6 +223,42 @@ class _EngineTaskDialogState extends State<EngineTaskDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final palette = UtaePalette.of(context);
+    if (!_isDesktop) {
+      return AlertDialog(
+        title: Row(
+          children: [
+            Icon(Icons.desktop_windows_rounded, color: palette.accent),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                widget.title,
+                style: TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.w700,
+                  color: palette.textPrimary,
+                ),
+              ),
+            ),
+          ],
+        ),
+        content: Text(
+          '该桌面引擎任务仅在 Windows 桌面端可用',
+          style: TextStyle(
+            fontSize: 14,
+            height: 1.5,
+            color: palette.textSecondary,
+          ),
+        ),
+        actions: [
+          FilledButton(
+            onPressed: _closeDialog,
+            child: const Text('关闭'),
+          ),
+        ],
+      );
+    }
+
     final pct = (_progress * 100).round();
     final err = _errorMessage;
 
@@ -224,16 +274,20 @@ class _EngineTaskDialogState extends State<EngineTaskDialog> {
                       ? Icons.check_circle_rounded
                       : Icons.error_outline_rounded,
               color: _running
-                  ? Theme.of(context).colorScheme.primary
+                  ? palette.accent
                   : _succeeded
-                      ? const Color(0xFF10B981)
-                      : Colors.redAccent,
+                      ? palette.successFg
+                      : palette.dangerFg,
             ),
             const SizedBox(width: 10),
             Expanded(
               child: Text(
                 widget.title,
-                style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+                style: TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.w700,
+                  color: palette.textPrimary,
+                ),
               ),
             ),
           ],
@@ -247,21 +301,27 @@ class _EngineTaskDialogState extends State<EngineTaskDialog> {
               children: [
                 Text(
                   widget.subtitle,
-                  style: const TextStyle(color: Colors.white70, fontSize: 13),
+                  style: TextStyle(
+                    color: palette.textSecondary,
+                    fontSize: 13,
+                  ),
                 ),
                 const SizedBox(height: 16),
                 Row(
                   children: [
                     Text(
                       engineStageLabelZh(_stage),
-                      style: const TextStyle(fontWeight: FontWeight.w600),
+                      style: TextStyle(
+                        fontWeight: FontWeight.w600,
+                        color: palette.textPrimary,
+                      ),
                     ),
                     const Spacer(),
                     Text(
                       '$pct%',
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontWeight: FontWeight.w700,
-                        color: Colors.white70,
+                        color: palette.textSecondary,
                       ),
                     ),
                   ],
@@ -277,7 +337,10 @@ class _EngineTaskDialogState extends State<EngineTaskDialog> {
                 const SizedBox(height: 10),
                 Text(
                   _message,
-                  style: const TextStyle(fontSize: 13, color: Colors.white70),
+                  style: TextStyle(
+                    fontSize: 13,
+                    color: palette.textSecondary,
+                  ),
                 ),
                 if (err != null && err.isNotEmpty) ...[
                   const SizedBox(height: 12),
@@ -285,17 +348,17 @@ class _EngineTaskDialogState extends State<EngineTaskDialog> {
                     width: double.infinity,
                     padding: const EdgeInsets.all(10),
                     decoration: BoxDecoration(
-                      color: Colors.red.withValues(alpha: 0.14),
+                      color: palette.dangerBg,
                       borderRadius: BorderRadius.circular(8),
                       border: Border.all(
-                        color: Colors.redAccent.withValues(alpha: 0.5),
+                        color: palette.dangerFg.withValues(alpha: 0.45),
                       ),
                     ),
                     child: SelectableText(
                       err,
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 12,
-                        color: Colors.redAccent,
+                        color: palette.dangerFg,
                         height: 1.4,
                       ),
                     ),
@@ -307,17 +370,17 @@ class _EngineTaskDialogState extends State<EngineTaskDialog> {
                     width: double.infinity,
                     padding: const EdgeInsets.all(10),
                     decoration: BoxDecoration(
-                      color: const Color(0xFFD97706).withValues(alpha: 0.14),
+                      color: palette.warningBg,
                       borderRadius: BorderRadius.circular(8),
                       border: Border.all(
-                        color: const Color(0xFFD97706).withValues(alpha: 0.5),
+                        color: palette.warningFg.withValues(alpha: 0.45),
                       ),
                     ),
-                    child: const Text(
+                    child: Text(
                       '提示：本次升级已保留你的个人笔记文件，但由于时间轴或分词已更新，建议进入练唱页复核既有的手动对轴与换气点标记。',
                       style: TextStyle(
                         fontSize: 12,
-                        color: Color(0xFFFBBF24),
+                        color: palette.warningFg,
                         height: 1.4,
                       ),
                     ),
@@ -329,7 +392,10 @@ class _EngineTaskDialogState extends State<EngineTaskDialog> {
                   childrenPadding: const EdgeInsets.only(top: 6),
                   title: Text(
                     '详细进度日志（${_logs.length} 条）',
-                    style: const TextStyle(fontSize: 13, color: Colors.white70),
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: palette.textSecondary,
+                    ),
                   ),
                   children: [
                     Container(
@@ -337,16 +403,17 @@ class _EngineTaskDialogState extends State<EngineTaskDialog> {
                       constraints: const BoxConstraints(maxHeight: 160),
                       padding: const EdgeInsets.all(10),
                       decoration: BoxDecoration(
-                        color: Colors.black.withValues(alpha: 0.35),
+                        color: palette.surfaceSubtle,
                         borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: palette.borderSubtle),
                       ),
                       child: SingleChildScrollView(
                         child: SelectableText(
                           _logs.join('\n'),
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontSize: 11.5,
                             fontFamily: 'monospace',
-                            color: Colors.white70,
+                            color: palette.textPrimary,
                             height: 1.45,
                           ),
                         ),

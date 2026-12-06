@@ -7,6 +7,7 @@ import '../models/engine_config.dart';
 import '../models/engine_models.dart';
 import '../services/engine_runner.dart';
 import '../services/storage.dart';
+import 'theme/utae_theme.dart';
 
 /// Windows/桌面端专属：设置与体检中心。
 ///
@@ -18,11 +19,13 @@ import '../services/storage.dart';
 class SettingsPage extends StatefulWidget {
   final StorageService storage;
   final EngineRunner? engineRunner;
+  final bool? isDesktopOverride;
 
   const SettingsPage({
     super.key,
     required this.storage,
     this.engineRunner,
+    this.isDesktopOverride,
   });
 
   @override
@@ -31,6 +34,8 @@ class SettingsPage extends StatefulWidget {
 
 class _SettingsPageState extends State<SettingsPage> {
   late final EngineRunner _runner;
+
+  bool get _isDesktop => widget.isDesktopOverride ?? _runner.isDesktopPlatform;
 
   bool _loading = true;
   bool _savingConfig = false;
@@ -61,6 +66,10 @@ class _SettingsPageState extends State<SettingsPage> {
   void initState() {
     super.initState();
     _runner = widget.engineRunner ?? EngineRunner(storage: widget.storage);
+    if (!_isDesktop) {
+      _loading = false;
+      return;
+    }
     _loadAll();
   }
 
@@ -306,6 +315,7 @@ class _SettingsPageState extends State<SettingsPage> {
 
   Future<void> _confirmAndCleanModels() async {
     if (_busyEngineTask) return;
+    final palette = UtaePalette.of(context);
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -321,7 +331,8 @@ class _SettingsPageState extends State<SettingsPage> {
           ),
           FilledButton(
             style: FilledButton.styleFrom(
-              backgroundColor: Colors.red.shade700,
+              backgroundColor: palette.dangerBg,
+              foregroundColor: palette.dangerFg,
             ),
             onPressed: () => Navigator.of(ctx).pop(true),
             child: const Text('确认清理'),
@@ -352,10 +363,14 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   void _showSnack(String msg, {bool isError = false}) {
+    final palette = UtaePalette.of(context);
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text(msg),
-        backgroundColor: isError ? Colors.red.shade800 : null,
+        content: Text(
+          msg,
+          style: isError ? TextStyle(color: palette.dangerFg) : null,
+        ),
+        backgroundColor: isError ? palette.dangerBg : null,
       ),
     );
   }
@@ -414,15 +429,68 @@ class _SettingsPageState extends State<SettingsPage> {
 
   @override
   Widget build(BuildContext context) {
-    if (!_runner.isDesktopPlatform) {
+    final palette = UtaePalette.of(context);
+    if (!_isDesktop) {
       return Scaffold(
-        appBar: AppBar(title: const Text('设置')),
-        body: const Center(
-          child: Padding(
-            padding: EdgeInsets.all(24),
-            child: Text(
-              '移动端仅提供纯离线练唱播放，桌面端引擎设置与体检中心仅在 Windows 桌面端可用。',
-              textAlign: TextAlign.center,
+        backgroundColor: palette.canvasBg,
+        appBar: AppBar(
+          backgroundColor: palette.surfaceCard,
+          surfaceTintColor: Colors.transparent,
+          bottom: PreferredSize(
+            preferredSize: const Size.fromHeight(1),
+            child: Container(height: 1, color: palette.borderSubtle),
+          ),
+          title: Text(
+            '设置',
+            style: TextStyle(
+              fontWeight: FontWeight.w700,
+              color: palette.textPrimary,
+            ),
+          ),
+        ),
+        body: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 440),
+            child: Card(
+              margin: const EdgeInsets.all(24),
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.desktop_windows_rounded,
+                      size: 48,
+                      color: palette.accent,
+                    ),
+                    const SizedBox(height: 14),
+                    Text(
+                      '桌面端专属功能',
+                      style: TextStyle(
+                        fontSize: 18,
+                        fontWeight: FontWeight.w700,
+                        color: palette.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      '移动端仅提供纯离线练唱播放，桌面端引擎设置与体检中心仅在 Windows 桌面端可用。',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        height: 1.5,
+                        color: palette.textSecondary,
+                      ),
+                    ),
+                    const SizedBox(height: 20),
+                    FilledButton.icon(
+                      onPressed: () => Navigator.of(context).maybePop(),
+                      icon: const Icon(Icons.arrow_back_rounded, size: 18),
+                      label: const Text('返回'),
+                    ),
+                  ],
+                ),
+              ),
             ),
           ),
         ),
@@ -430,10 +498,20 @@ class _SettingsPageState extends State<SettingsPage> {
     }
 
     return Scaffold(
+      backgroundColor: palette.canvasBg,
       appBar: AppBar(
-        title: const Text(
+        backgroundColor: palette.surfaceCard,
+        surfaceTintColor: Colors.transparent,
+        bottom: PreferredSize(
+          preferredSize: const Size.fromHeight(1),
+          child: Container(height: 1, color: palette.borderSubtle),
+        ),
+        title: Text(
           '引擎设置与体检中心',
-          style: TextStyle(fontWeight: FontWeight.w700),
+          style: TextStyle(
+            fontWeight: FontWeight.w700,
+            color: palette.textPrimary,
+          ),
         ),
         actions: [
           IconButton(
@@ -453,13 +531,13 @@ class _SettingsPageState extends State<SettingsPage> {
                 child: ListView(
                   padding: const EdgeInsets.all(20),
                   children: [
-                    _buildEnvironmentCard(),
+                    _buildEnvironmentCard(palette),
                     const SizedBox(height: 16),
-                    _buildConfigCard(),
+                    _buildConfigCard(palette),
                     const SizedBox(height: 16),
-                    _buildDiagnosticsCard(),
+                    _buildDiagnosticsCard(palette),
                     const SizedBox(height: 16),
-                    _buildModelsManagementCard(),
+                    _buildModelsManagementCard(palette),
                     const SizedBox(height: 32),
                   ],
                 ),
@@ -471,16 +549,21 @@ class _SettingsPageState extends State<SettingsPage> {
   Widget _buildSectionHeader({
     required IconData icon,
     required String title,
+    required UtaePalette palette,
     Widget? trailing,
   }) {
     return Row(
       children: [
-        Icon(icon, size: 20, color: Theme.of(context).colorScheme.primary),
+        Icon(icon, size: 20, color: palette.accent),
         const SizedBox(width: 8),
         Expanded(
           child: Text(
             title,
-            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+            style: TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.w700,
+              color: palette.textPrimary,
+            ),
           ),
         ),
         if (trailing != null) trailing,
@@ -490,21 +573,25 @@ class _SettingsPageState extends State<SettingsPage> {
 
   Widget _buildStatusPill({
     required String label,
-    required Color color,
+    required Color bg,
+    required Color fg,
+    Color? borderColor,
   }) {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
       decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.18),
+        color: bg,
         borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: color.withValues(alpha: 0.55)),
+        border: Border.all(
+          color: borderColor ?? fg.withValues(alpha: 0.35),
+        ),
       ),
       child: Text(
         label,
         style: TextStyle(
           fontSize: 12,
           fontWeight: FontWeight.w600,
-          color: color,
+          color: fg,
         ),
       ),
     );
@@ -534,9 +621,8 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
-  Widget _buildEnvironmentCard() {
+  Widget _buildEnvironmentCard(UtaePalette palette) {
     final env = _envStatus;
-    final isReady = env?.isReady ?? false;
     final dataDir = widget.storage.dataDir;
 
     return Card(
@@ -548,13 +634,17 @@ class _SettingsPageState extends State<SettingsPage> {
             _buildSectionHeader(
               icon: Icons.terminal_rounded,
               title: '1. 目录与引擎环境',
+              palette: palette,
               trailing: _buildStatusPill(
-                label: isReady
-                    ? '引擎就绪 · ${env!.sourceLabel}'
+                label: (env != null && env.isReady)
+                    ? '引擎就绪 · ${env.sourceLabel}'
                     : '引擎未就绪',
-                color: isReady
-                    ? const Color(0xFF10B981)
-                    : const Color(0xFFF59E0B),
+                bg: (env != null && env.isReady)
+                    ? palette.successBg
+                    : palette.warningBg,
+                fg: (env != null && env.isReady)
+                    ? palette.successFg
+                    : palette.warningFg,
               ),
             ),
             const SizedBox(height: 16),
@@ -564,14 +654,20 @@ class _SettingsPageState extends State<SettingsPage> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Text(
+                      Text(
                         'Utae_Data 外部数据目录',
-                        style: TextStyle(fontSize: 12, color: Colors.white60),
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: palette.textSecondary,
+                        ),
                       ),
                       const SizedBox(height: 4),
                       SelectableText(
                         dataDir ?? '尚未配置（请先选择外部数据目录）',
-                        style: const TextStyle(fontWeight: FontWeight.w500),
+                        style: TextStyle(
+                          fontWeight: FontWeight.w500,
+                          color: palette.textPrimary,
+                        ),
                       ),
                     ],
                   ),
@@ -585,26 +681,29 @@ class _SettingsPageState extends State<SettingsPage> {
               ],
             ),
             const Divider(height: 28),
-            if (isReady && env != null) ...[
-              _buildInfoRow('Python 解释器', env.pythonExecutable ?? '-'),
+            if (env != null && env.isReady) ...[
+              _buildInfoRow('Python 解释器', env.pythonExecutable ?? '-', palette),
               const SizedBox(height: 6),
-              _buildInfoRow('Engine 目录', env.engineDir ?? '-'),
+              _buildInfoRow('Engine 目录', env.engineDir ?? '-', palette),
               const SizedBox(height: 6),
-              _buildInfoRow('入口脚本', env.mainScriptPath ?? '-'),
+              _buildInfoRow('入口脚本', env.mainScriptPath ?? '-', palette),
             ] else if (env != null && env.guidanceMessage.isNotEmpty) ...[
               Container(
                 width: double.infinity,
                 padding: const EdgeInsets.all(12),
                 decoration: BoxDecoration(
-                  color: const Color(0xFFF59E0B).withValues(alpha: 0.12),
+                  color: palette.warningBg,
                   borderRadius: BorderRadius.circular(10),
                   border: Border.all(
-                    color: const Color(0xFFF59E0B).withValues(alpha: 0.4),
+                    color: palette.warningFg.withValues(alpha: 0.45),
                   ),
                 ),
                 child: Text(
                   env.guidanceMessage,
-                  style: const TextStyle(height: 1.45, color: Colors.white),
+                  style: TextStyle(
+                    height: 1.45,
+                    color: palette.warningFg,
+                  ),
                 ),
               ),
             ],
@@ -637,7 +736,7 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
-  Widget _buildInfoRow(String label, String value) {
+  Widget _buildInfoRow(String label, String value, UtaePalette palette) {
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -645,20 +744,20 @@ class _SettingsPageState extends State<SettingsPage> {
           width: 110,
           child: Text(
             label,
-            style: const TextStyle(fontSize: 13, color: Colors.white60),
+            style: TextStyle(fontSize: 13, color: palette.textSecondary),
           ),
         ),
         Expanded(
           child: SelectableText(
             value,
-            style: const TextStyle(fontSize: 13),
+            style: TextStyle(fontSize: 13, color: palette.textPrimary),
           ),
         ),
       ],
     );
   }
 
-  Widget _buildConfigCard() {
+  Widget _buildConfigCard(UtaePalette palette) {
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(20),
@@ -668,6 +767,7 @@ class _SettingsPageState extends State<SettingsPage> {
             _buildSectionHeader(
               icon: Icons.tune_rounded,
               title: '2. 引擎档位与大模型配置（config.json）',
+              palette: palette,
             ),
             const SizedBox(height: 16),
             _buildDropdownField(
@@ -739,9 +839,9 @@ class _SettingsPageState extends State<SettingsPage> {
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
               title: const Text('启用国内 HuggingFace 镜像加速（use_cn_mirror）'),
-              subtitle: const Text(
+              subtitle: Text(
                 '下载 Whisper / 模型权重时使用 hf-mirror.com，兼容系统代理',
-                style: TextStyle(fontSize: 12, color: Colors.white60),
+                style: TextStyle(fontSize: 12, color: palette.textSecondary),
               ),
               value: _config.useCnMirror,
               onChanged: (v) {
@@ -869,12 +969,13 @@ class _SettingsPageState extends State<SettingsPage> {
                 width: double.infinity,
                 padding: const EdgeInsets.all(12),
                 decoration: BoxDecoration(
-                  color: Colors.white.withValues(alpha: 0.04),
+                  color: palette.surfaceSubtle,
                   borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: palette.borderSubtle),
                 ),
-                child: const Text(
+                child: Text(
                   '当前为纯本地免 API 模式（local_nlp）：无需配置任何大模型 API Key，使用本地日语分词与内置离线词典。',
-                  style: TextStyle(color: Colors.white70),
+                  style: TextStyle(color: palette.textSecondary),
                 ),
               ),
             ],
@@ -899,9 +1000,12 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
-  Widget _buildDiagnosticsCard() {
+  Widget _buildDiagnosticsCard(UtaePalette palette) {
     final canRun =
         (_envStatus?.isReady ?? false) && widget.storage.hasConfiguredDataDir;
+    final diagnosticError = _diagnosticError;
+    final probeReport = _probeReport;
+    final checkReport = _checkReport;
 
     return Card(
       child: Padding(
@@ -912,6 +1016,7 @@ class _SettingsPageState extends State<SettingsPage> {
             _buildSectionHeader(
               icon: Icons.health_and_safety_rounded,
               title: '3. 一键体检',
+              palette: palette,
             ),
             const SizedBox(height: 14),
             Wrap(
@@ -947,29 +1052,31 @@ class _SettingsPageState extends State<SettingsPage> {
                 ),
               ],
             ),
-            if (_diagnosticError != null) ...[
+            if (diagnosticError != null) ...[
               const SizedBox(height: 14),
               Container(
                 width: double.infinity,
                 padding: const EdgeInsets.all(12),
                 decoration: BoxDecoration(
-                  color: Colors.red.withValues(alpha: 0.14),
+                  color: palette.dangerBg,
                   borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: Colors.red.withValues(alpha: 0.45)),
+                  border: Border.all(
+                    color: palette.dangerFg.withValues(alpha: 0.45),
+                  ),
                 ),
                 child: SelectableText(
-                  _diagnosticError!,
-                  style: const TextStyle(color: Colors.white, fontSize: 13),
+                  diagnosticError,
+                  style: TextStyle(color: palette.dangerFg, fontSize: 13),
                 ),
               ),
             ],
-            if (_probeReport != null) ...[
+            if (probeReport != null) ...[
               const SizedBox(height: 16),
-              _buildProbeResultView(_probeReport!),
+              _buildProbeResultView(probeReport, palette),
             ],
-            if (_checkReport != null) ...[
+            if (checkReport != null) ...[
               const SizedBox(height: 16),
-              _buildCheckConfigResultView(_checkReport!),
+              _buildCheckConfigResultView(checkReport, palette),
             ],
           ],
         ),
@@ -977,7 +1084,7 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
-  Widget _buildProbeResultView(ProbeReport report) {
+  Widget _buildProbeResultView(ProbeReport report, UtaePalette palette) {
     final hw = report.hardware;
     final rec = report.recommendedPreset;
     final gpuDesc = hw.nvidiaGpu.detected
@@ -994,24 +1101,29 @@ class _SettingsPageState extends State<SettingsPage> {
       width: double.infinity,
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
-        color: Colors.white.withValues(alpha: 0.04),
+        color: palette.surfaceSubtle,
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.08)),
+        border: Border.all(color: palette.borderSubtle),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
-              const Text(
+              Text(
                 '硬件体检结果',
-                style: TextStyle(fontWeight: FontWeight.w700),
+                style: TextStyle(
+                  fontWeight: FontWeight.w700,
+                  color: palette.textPrimary,
+                ),
               ),
               const Spacer(),
               if (rec != null)
                 _buildStatusPill(
                   label: '推荐：${rec.name}',
-                  color: Theme.of(context).colorScheme.primary,
+                  bg: palette.accentSoft,
+                  fg: palette.accent,
+                  borderColor: palette.accentBorder,
                 ),
             ],
           ),
@@ -1019,25 +1131,31 @@ class _SettingsPageState extends State<SettingsPage> {
           _buildInfoRow(
             'CPU / 内存',
             '${hw.cpuCores} 核 · 物理内存 ${hw.ramTotalMb} MB（可用 ${hw.ramAvailableMb} MB）',
+            palette,
           ),
           const SizedBox(height: 4),
-          _buildInfoRow('NVIDIA GPU', gpuDesc),
+          _buildInfoRow('NVIDIA GPU', gpuDesc, palette),
           const SizedBox(height: 4),
-          _buildInfoRow('DirectML', dmlDesc),
+          _buildInfoRow('DirectML', dmlDesc, palette),
           const SizedBox(height: 4),
           _buildInfoRow(
             'FFmpeg',
             hw.ffmpeg.available ? '可用 (${hw.ffmpeg.path})' : '未检测到',
+            palette,
           ),
           const SizedBox(height: 4),
-          _buildInfoRow('数据盘剩余', '${hw.diskFreeGb.toStringAsFixed(2)} GB'),
+          _buildInfoRow(
+            '数据盘剩余',
+            '${hw.diskFreeGb.toStringAsFixed(2)} GB',
+            palette,
+          ),
           const SizedBox(height: 4),
-          _buildInfoRow('本机大模型', ollamaDesc),
+          _buildInfoRow('本机大模型', ollamaDesc, palette),
           if (rec != null) ...[
             const Divider(height: 20),
             Text(
               '引擎推荐档位：audio_profile=${rec.audioProfile} · analysis_profile=${rec.analysisProfile} · tts=${rec.ttsProvider}（${rec.estimatedTimeDesc}）',
-              style: const TextStyle(fontSize: 13, color: Colors.white70),
+              style: TextStyle(fontSize: 13, color: palette.textSecondary),
             ),
           ],
         ],
@@ -1045,32 +1163,37 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
-  Widget _buildCheckConfigResultView(CheckConfigReport report) {
+  Widget _buildCheckConfigResultView(
+    CheckConfigReport report,
+    UtaePalette palette,
+  ) {
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
-        color: Colors.white.withValues(alpha: 0.04),
+        color: palette.surfaceSubtle,
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.08)),
+        border: Border.all(color: palette.borderSubtle),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
-              const Text(
+              Text(
                 '深度配置校验结果',
-                style: TextStyle(fontWeight: FontWeight.w700),
+                style: TextStyle(
+                  fontWeight: FontWeight.w700,
+                  color: palette.textPrimary,
+                ),
               ),
               const Spacer(),
               _buildStatusPill(
                 label: report.ok
                     ? '全部通过'
                     : '发现 ${report.errors.length} 项错误',
-                color: report.ok
-                    ? const Color(0xFF10B981)
-                    : const Color(0xFFEF4444),
+                bg: report.ok ? palette.successBg : palette.dangerBg,
+                fg: report.ok ? palette.successFg : palette.dangerFg,
               ),
             ],
           ),
@@ -1081,7 +1204,7 @@ class _SettingsPageState extends State<SettingsPage> {
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  _checkStatusIcon(item.status),
+                  _checkStatusIcon(item.status, palette),
                   const SizedBox(width: 8),
                   Expanded(
                     child: Column(
@@ -1089,15 +1212,18 @@ class _SettingsPageState extends State<SettingsPage> {
                       children: [
                         Text(
                           item.message,
-                          style: const TextStyle(fontSize: 13),
+                          style: TextStyle(
+                            fontSize: 13,
+                            color: palette.textPrimary,
+                          ),
                         ),
                         if (item.hint.isNotEmpty) ...[
                           const SizedBox(height: 2),
                           Text(
                             '建议：${item.hint}',
-                            style: const TextStyle(
+                            style: TextStyle(
                               fontSize: 12,
-                              color: Colors.white60,
+                              color: palette.textSecondary,
                             ),
                           ),
                         ],
@@ -1113,36 +1239,36 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
-  Widget _checkStatusIcon(String status) {
+  Widget _checkStatusIcon(String status, UtaePalette palette) {
     switch (status) {
       case 'ok':
-        return const Icon(
+        return Icon(
           Icons.check_circle_rounded,
           size: 18,
-          color: Color(0xFF10B981),
+          color: palette.successFg,
         );
       case 'warning':
-        return const Icon(
+        return Icon(
           Icons.warning_amber_rounded,
           size: 18,
-          color: Color(0xFFF59E0B),
+          color: palette.warningFg,
         );
       case 'error':
-        return const Icon(
+        return Icon(
           Icons.error_rounded,
           size: 18,
-          color: Color(0xFFEF4444),
+          color: palette.dangerFg,
         );
       default:
-        return const Icon(
+        return Icon(
           Icons.remove_circle_outline_rounded,
           size: 18,
-          color: Colors.white54,
+          color: palette.textMuted,
         );
     }
   }
 
-  Widget _buildModelsManagementCard() {
+  Widget _buildModelsManagementCard(UtaePalette palette) {
     final canClean =
         (_envStatus?.isReady ?? false) && widget.storage.hasConfiguredDataDir;
 
@@ -1155,6 +1281,7 @@ class _SettingsPageState extends State<SettingsPage> {
             _buildSectionHeader(
               icon: Icons.storage_rounded,
               title: '4. 外置模型管理',
+              palette: palette,
               trailing: IconButton(
                 tooltip: '刷新磁盘占用',
                 onPressed: _busyEngineTask ? null : _refreshModelsSize,
@@ -1168,16 +1295,20 @@ class _SettingsPageState extends State<SettingsPage> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Text(
+                      Text(
                         'Utae_Data/models/ 当前磁盘占用',
-                        style: TextStyle(fontSize: 12, color: Colors.white60),
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: palette.textSecondary,
+                        ),
                       ),
                       const SizedBox(height: 4),
                       Text(
                         _formatBytes(_modelsSizeBytes),
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 20,
                           fontWeight: FontWeight.w700,
+                          color: palette.textPrimary,
                         ),
                       ),
                     ],
@@ -1185,7 +1316,8 @@ class _SettingsPageState extends State<SettingsPage> {
                 ),
                 FilledButton.icon(
                   style: FilledButton.styleFrom(
-                    backgroundColor: Colors.red.shade700,
+                    backgroundColor: palette.dangerBg,
+                    foregroundColor: palette.dangerFg,
                   ),
                   onPressed: (!canClean || _busyEngineTask)
                       ? null

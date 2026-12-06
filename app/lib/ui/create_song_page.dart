@@ -12,6 +12,7 @@ import '../services/storage.dart';
 import 'engine_task_dialog.dart';
 import 'practice_page.dart';
 import 'settings_page.dart';
+import 'theme/utae_theme.dart';
 
 enum _SourceMode { url, localAudio }
 
@@ -21,11 +22,13 @@ enum _LyricsStrategy { candidate, manual, auto }
 class CreateSongPage extends StatefulWidget {
   final StorageService storage;
   final EngineRunner? engineRunner;
+  final bool? isDesktopOverride;
 
   const CreateSongPage({
     super.key,
     required this.storage,
     this.engineRunner,
+    this.isDesktopOverride,
   });
 
   @override
@@ -34,6 +37,8 @@ class CreateSongPage extends StatefulWidget {
 
 class _CreateSongPageState extends State<CreateSongPage> {
   late final EngineRunner _runner;
+
+  bool get _isDesktop => widget.isDesktopOverride ?? _runner.isDesktopPlatform;
 
   EngineEnvironmentStatus? _envStatus;
   bool _checkingEnv = true;
@@ -80,6 +85,10 @@ class _CreateSongPageState extends State<CreateSongPage> {
   void initState() {
     super.initState();
     _runner = widget.engineRunner ?? EngineRunner(storage: widget.storage);
+    if (!_isDesktop) {
+      _checkingEnv = false;
+      return;
+    }
     _loadEnv();
   }
 
@@ -120,10 +129,14 @@ class _CreateSongPageState extends State<CreateSongPage> {
   }
 
   void _showSnack(String msg, {bool isError = false}) {
+    final palette = UtaePalette.of(context);
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text(msg),
-        backgroundColor: isError ? Colors.red.shade800 : null,
+        content: Text(
+          msg,
+          style: isError ? TextStyle(color: palette.dangerFg) : null,
+        ),
+        backgroundColor: isError ? palette.dangerBg : null,
       ),
     );
   }
@@ -158,18 +171,21 @@ class _CreateSongPageState extends State<CreateSongPage> {
     }
   }
 
-  static Color _sourceColor(String source) {
+  static ({Color bg, Color fg}) _sourceColors(
+    String source,
+    UtaePalette palette,
+  ) {
     switch (source) {
       case 'netease':
-        return const Color(0xFFE11D48);
+        return (bg: palette.dangerBg, fg: palette.dangerFg);
       case 'lrclib':
-        return const Color(0xFF0284C7);
+        return (bg: palette.infoBg, fg: palette.infoFg);
       case 'utaten':
-        return const Color(0xFF7C3AED);
+        return (bg: palette.accentSoft, fg: palette.accent);
       case 'utanet':
-        return const Color(0xFF059669);
+        return (bg: palette.successBg, fg: palette.successFg);
       default:
-        return const Color(0xFF64748B);
+        return (bg: palette.surfaceSubtle, fg: palette.textSecondary);
     }
   }
 
@@ -245,6 +261,7 @@ class _CreateSongPageState extends State<CreateSongPage> {
   }
 
   Future<void> _inspectMedia() async {
+    if (!_isDesktop) return;
     final env = _envStatus;
     if (env == null || !env.isReady) {
       _showSnack('引擎环境未就绪，请先前往引擎设置完成配置', isError: true);
@@ -306,6 +323,7 @@ class _CreateSongPageState extends State<CreateSongPage> {
   }
 
   Future<void> _searchLyrics() async {
+    if (!_isDesktop) return;
     final env = _envStatus;
     if (env == null || !env.isReady) {
       _showSnack('引擎环境未就绪，请先前往引擎设置完成配置', isError: true);
@@ -397,6 +415,7 @@ class _CreateSongPageState extends State<CreateSongPage> {
   }
 
   Future<void> _showFullLyricsDialog(LyricsCandidate candidate) async {
+    final palette = UtaePalette.of(context);
     await showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -406,14 +425,18 @@ class _CreateSongPageState extends State<CreateSongPage> {
           children: [
             Text(
               candidate.title.isEmpty ? '候选歌词全文' : candidate.title,
-              style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
+              style: TextStyle(
+                fontSize: 17,
+                fontWeight: FontWeight.w700,
+                color: palette.textPrimary,
+              ),
             ),
             const SizedBox(height: 4),
             Text(
               '${_sourceLabel(candidate.source)}'
               '${candidate.artist.isNotEmpty ? ' · ${candidate.artist}' : ''}'
               ' · ${candidate.lineCount} 句',
-              style: const TextStyle(fontSize: 12, color: Colors.white60),
+              style: TextStyle(fontSize: 12, color: palette.textSecondary),
             ),
           ],
         ),
@@ -423,15 +446,20 @@ class _CreateSongPageState extends State<CreateSongPage> {
           child: Container(
             padding: const EdgeInsets.all(12),
             decoration: BoxDecoration(
-              color: Colors.black.withValues(alpha: 0.3),
+              color: palette.surfaceSubtle,
               borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: palette.borderSubtle),
             ),
             child: SingleChildScrollView(
               child: SelectableText(
                 candidate.lrcText.trim().isEmpty
                     ? '（无全文内容）'
                     : candidate.lrcText,
-                style: const TextStyle(fontSize: 13.5, height: 1.65),
+                style: TextStyle(
+                  fontSize: 13.5,
+                  height: 1.65,
+                  color: palette.textPrimary,
+                ),
               ),
             ),
           ),
@@ -466,6 +494,7 @@ class _CreateSongPageState extends State<CreateSongPage> {
   }
 
   Future<void> _startCreation() async {
+    if (!_isDesktop) return;
     if (_creating) return;
     final env = _envStatus;
     if (env == null || !env.isReady) {
@@ -639,6 +668,74 @@ class _CreateSongPageState extends State<CreateSongPage> {
 
   @override
   Widget build(BuildContext context) {
+    final palette = UtaePalette.of(context);
+    if (!_isDesktop) {
+      return Scaffold(
+        backgroundColor: palette.canvasBg,
+        appBar: AppBar(
+          backgroundColor: palette.surfaceCard,
+          surfaceTintColor: Colors.transparent,
+          bottom: PreferredSize(
+            preferredSize: const Size.fromHeight(1),
+            child: Container(height: 1, color: palette.borderSubtle),
+          ),
+          title: Text(
+            '桌面端制歌工作台',
+            style: TextStyle(
+              fontWeight: FontWeight.w700,
+              color: palette.textPrimary,
+            ),
+          ),
+        ),
+        body: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 440),
+            child: Card(
+              margin: const EdgeInsets.all(24),
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.desktop_windows_rounded,
+                      size: 48,
+                      color: palette.accent,
+                    ),
+                    const SizedBox(height: 14),
+                    Text(
+                      '桌面端专属功能',
+                      style: TextStyle(
+                        fontSize: 18,
+                        fontWeight: FontWeight.w700,
+                        color: palette.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      '移动端仅提供纯离线练唱播放，桌面制歌工作台仅在 Windows 桌面端可用',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        height: 1.5,
+                        color: palette.textSecondary,
+                      ),
+                    ),
+                    const SizedBox(height: 20),
+                    FilledButton.icon(
+                      onPressed: () => Navigator.of(context).maybePop(),
+                      icon: const Icon(Icons.arrow_back_rounded, size: 18),
+                      label: const Text('返回'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
     final env = _envStatus;
     final envReady = env?.isReady ?? false;
 
@@ -650,10 +747,20 @@ class _CreateSongPageState extends State<CreateSongPage> {
         }
       },
       child: Scaffold(
+        backgroundColor: palette.canvasBg,
         appBar: AppBar(
-          title: const Text(
+          backgroundColor: palette.surfaceCard,
+          surfaceTintColor: Colors.transparent,
+          bottom: PreferredSize(
+            preferredSize: const Size.fromHeight(1),
+            child: Container(height: 1, color: palette.borderSubtle),
+          ),
+          title: Text(
             '桌面端制歌工作台',
-            style: TextStyle(fontWeight: FontWeight.w700),
+            style: TextStyle(
+              fontWeight: FontWeight.w700,
+              color: palette.textPrimary,
+            ),
           ),
           leading: IconButton(
             tooltip: '返回曲库',
@@ -680,12 +787,12 @@ class _CreateSongPageState extends State<CreateSongPage> {
                   child: ListView(
                     padding: const EdgeInsets.all(20),
                     children: [
-                      if (!envReady) _buildEnvNotReadyBanner(env),
-                      _buildStep1SourceCard(envReady),
+                      if (!envReady) _buildEnvNotReadyBanner(env, palette),
+                      _buildStep1SourceCard(envReady, palette),
                       const SizedBox(height: 16),
-                      _buildStep2LyricsCard(envReady),
+                      _buildStep2LyricsCard(envReady, palette),
                       const SizedBox(height: 16),
-                      _buildStep3ExecutionCard(envReady),
+                      _buildStep3ExecutionCard(envReady, palette),
                       const SizedBox(height: 28),
                     ],
                   ),
@@ -695,29 +802,32 @@ class _CreateSongPageState extends State<CreateSongPage> {
     );
   }
 
-  Widget _buildEnvNotReadyBanner(EngineEnvironmentStatus? env) {
+  Widget _buildEnvNotReadyBanner(
+    EngineEnvironmentStatus? env,
+    UtaePalette palette,
+  ) {
     return Container(
       margin: const EdgeInsets.only(bottom: 16),
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
-        color: Colors.amber.withValues(alpha: 0.14),
+        color: palette.warningBg,
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: Colors.amber.withValues(alpha: 0.5)),
+        border: Border.all(color: palette.warningFg.withValues(alpha: 0.45)),
       ),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Icon(Icons.warning_amber_rounded, color: Colors.amber),
+          Icon(Icons.warning_amber_rounded, color: palette.warningFg),
           const SizedBox(width: 12),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text(
+                Text(
                   'Python 制歌引擎环境未就绪',
                   style: TextStyle(
                     fontWeight: FontWeight.w700,
-                    color: Colors.amber,
+                    color: palette.warningFg,
                   ),
                 ),
                 const SizedBox(height: 4),
@@ -725,7 +835,11 @@ class _CreateSongPageState extends State<CreateSongPage> {
                   (env != null && env.guidanceMessage.isNotEmpty)
                       ? env.guidanceMessage
                       : '请先前往设置页配置本机 engine/.venv/Scripts/python.exe。',
-                  style: const TextStyle(fontSize: 13, height: 1.45),
+                  style: TextStyle(
+                    fontSize: 13,
+                    height: 1.45,
+                    color: palette.textPrimary,
+                  ),
                 ),
               ],
             ),
@@ -741,7 +855,7 @@ class _CreateSongPageState extends State<CreateSongPage> {
     );
   }
 
-  Widget _buildStep1SourceCard(bool envReady) {
+  Widget _buildStep1SourceCard(bool envReady, UtaePalette palette) {
     final durSec = _detectedDurationSec;
     return Card(
       child: Padding(
@@ -751,11 +865,15 @@ class _CreateSongPageState extends State<CreateSongPage> {
           children: [
             Row(
               children: [
-                _buildStepNumber(1),
+                _buildStepNumber(1, palette),
                 const SizedBox(width: 10),
-                const Text(
+                Text(
                   '选择音源与基础信息',
-                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
+                    color: palette.textPrimary,
+                  ),
                 ),
                 const Spacer(),
                 if (durSec != null)
@@ -763,18 +881,18 @@ class _CreateSongPageState extends State<CreateSongPage> {
                     padding:
                         const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                     decoration: BoxDecoration(
-                      color: const Color(0xFF0284C7).withValues(alpha: 0.18),
+                      color: palette.infoBg,
                       borderRadius: BorderRadius.circular(20),
                       border: Border.all(
-                        color: const Color(0xFF0284C7).withValues(alpha: 0.5),
+                        color: palette.infoFg.withValues(alpha: 0.4),
                       ),
                     ),
                     child: Text(
                       '目标时长 ${_formatSeconds(durSec)}',
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 12,
                         fontWeight: FontWeight.w600,
-                        color: Color(0xFF38BDF8),
+                        color: palette.infoFg,
                       ),
                     ),
                   ),
@@ -846,11 +964,9 @@ class _CreateSongPageState extends State<CreateSongPage> {
                         vertical: 12,
                       ),
                       decoration: BoxDecoration(
-                        color: Colors.white.withValues(alpha: 0.04),
+                        color: palette.surfaceSubtle,
                         borderRadius: BorderRadius.circular(8),
-                        border: Border.all(
-                          color: Colors.white.withValues(alpha: 0.14),
-                        ),
+                        border: Border.all(color: palette.borderSubtle),
                       ),
                       child: Text(
                         _localAudioPath ?? '尚未选择本地音频（支持 MP3 / FLAC / WAV / M4A / OPUS 等）',
@@ -858,8 +974,8 @@ class _CreateSongPageState extends State<CreateSongPage> {
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
                           color: _localAudioPath == null
-                              ? Colors.white54
-                              : Colors.white,
+                              ? palette.textMuted
+                              : palette.textPrimary,
                         ),
                       ),
                     ),
@@ -930,12 +1046,15 @@ class _CreateSongPageState extends State<CreateSongPage> {
                 if (_coverPath != null) ...[
                   const SizedBox(width: 10),
                   Expanded(
-                    child: Text(
-                      p.basename(_coverPath ?? ''),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(color: Colors.white70, fontSize: 13),
-                    ),
+                      child: Text(
+                        p.basename(_coverPath ?? ''),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: palette.textSecondary,
+                          fontSize: 13,
+                        ),
+                      ),
                   ),
                   IconButton(
                     tooltip: '清除自定义封面',
@@ -988,7 +1107,7 @@ class _CreateSongPageState extends State<CreateSongPage> {
     );
   }
 
-  Widget _buildStep2LyricsCard(bool envReady) {
+  Widget _buildStep2LyricsCard(bool envReady, UtaePalette palette) {
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(18),
@@ -997,11 +1116,15 @@ class _CreateSongPageState extends State<CreateSongPage> {
           children: [
             Row(
               children: [
-                _buildStepNumber(2),
+                _buildStepNumber(2, palette),
                 const SizedBox(width: 10),
-                const Text(
+                Text(
                   '多源搜歌词与版本锁定（防片段错版）',
-                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
+                    color: palette.textPrimary,
+                  ),
                 ),
               ],
             ),
@@ -1079,32 +1202,32 @@ class _CreateSongPageState extends State<CreateSongPage> {
                 const SizedBox(height: 8),
                 Text(
                   '部分词源暂不可用：${_sourceErrors.keys.map(_sourceLabel).join('、')}',
-                  style: const TextStyle(fontSize: 12, color: Colors.amber),
+                  style: TextStyle(fontSize: 12, color: palette.warningFg),
                 ),
               ],
               const SizedBox(height: 12),
               if (!_hasSearchedLyrics)
-                const Text(
+                Text(
                   '点击「搜索多源歌词」即可并发检索网易云、LRCLIB、UtaTen、Uta-Net 候选歌词。勾选后将在制歌时 100% 锁定所选版本，不会二次抓错。',
-                  style: TextStyle(color: Colors.white60, fontSize: 13),
+                  style: TextStyle(color: palette.textSecondary, fontSize: 13),
                 )
               else if (_candidates.isEmpty)
-                const Text(
+                Text(
                   '未检索到候选日语歌词，可调整关键词重试，或切换为「手动粘贴 / 导入本地歌词」。',
-                  style: TextStyle(color: Colors.white60, fontSize: 13),
+                  style: TextStyle(color: palette.textSecondary, fontSize: 13),
                 )
               else
                 Column(
                   children: _candidates
-                      .map((c) => _buildCandidateCard(c))
+                      .map((c) => _buildCandidateCard(c, palette))
                       .toList(),
                 ),
             ] else if (_lyricsStrategy == _LyricsStrategy.manual) ...[
               Row(
                 children: [
-                  const Text(
+                  Text(
                     '支持 LRC 带时间轴歌词或纯文本日语歌词：',
-                    style: TextStyle(color: Colors.white70, fontSize: 13),
+                    style: TextStyle(color: palette.textSecondary, fontSize: 13),
                   ),
                   const Spacer(),
                   OutlinedButton.icon(
@@ -1126,9 +1249,13 @@ class _CreateSongPageState extends State<CreateSongPage> {
                 ),
               ),
             ] else
-              const Text(
+              Text(
                 '将直接由引擎内置多源瀑布流（网易云 → LRCLIB → UtaTen → Uta-Net → B 站简介/字幕）自动检索歌词。若歌曲存在 Game size / TV size 多个版本，建议优先使用「勾选上方候选版本」以防错版。',
-                style: TextStyle(color: Colors.white60, fontSize: 13, height: 1.5),
+                style: TextStyle(
+                  color: palette.textSecondary,
+                  fontSize: 13,
+                  height: 1.5,
+                ),
               ),
           ],
         ),
@@ -1136,9 +1263,9 @@ class _CreateSongPageState extends State<CreateSongPage> {
     );
   }
 
-  Widget _buildCandidateCard(LyricsCandidate c) {
+  Widget _buildCandidateCard(LyricsCandidate c, UtaePalette palette) {
     final isSelected = _selectedCandidateId == c.id;
-    final srcColor = _sourceColor(c.source);
+    final srcColors = _sourceColors(c.source, palette);
     final isMismatch = c.durationMismatchWarning == true;
     final durMs = c.durationMs;
     final preview = c.previewLines.take(5).join('\n');
@@ -1146,16 +1273,14 @@ class _CreateSongPageState extends State<CreateSongPage> {
     return Container(
       margin: const EdgeInsets.only(bottom: 10),
       decoration: BoxDecoration(
-        color: isSelected
-            ? Theme.of(context).colorScheme.primary.withValues(alpha: 0.12)
-            : Colors.white.withValues(alpha: 0.03),
+        color: isSelected ? palette.accentSoft : palette.surfaceSubtle,
         borderRadius: BorderRadius.circular(10),
         border: Border.all(
           color: isSelected
-              ? Theme.of(context).colorScheme.primary.withValues(alpha: 0.8)
+              ? palette.accentBorder
               : isMismatch
-                  ? Colors.redAccent.withValues(alpha: 0.45)
-                  : Colors.white.withValues(alpha: 0.12),
+                  ? palette.dangerFg.withValues(alpha: 0.5)
+                  : palette.borderSubtle,
           width: isSelected ? 1.5 : 1,
         ),
       ),
@@ -1176,21 +1301,24 @@ class _CreateSongPageState extends State<CreateSongPage> {
                         ? Icons.radio_button_checked_rounded
                         : Icons.radio_button_off_rounded,
                     size: 20,
-                    color: isSelected
-                        ? Theme.of(context).colorScheme.primary
-                        : Colors.white54,
+                    color: isSelected ? palette.accent : palette.textMuted,
                   ),
                   const SizedBox(width: 8),
-                  _buildTag(_sourceLabel(c.source), srcColor),
+                  _buildTag(
+                    _sourceLabel(c.source),
+                    bg: srcColors.bg,
+                    fg: srcColors.fg,
+                  ),
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
                       '${c.title}${c.artist.isNotEmpty ? ' — ${c.artist}' : ''}',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontWeight: FontWeight.w700,
                         fontSize: 14,
+                        color: palette.textPrimary,
                       ),
                     ),
                   ),
@@ -1206,23 +1334,35 @@ class _CreateSongPageState extends State<CreateSongPage> {
                 runSpacing: 6,
                 children: [
                   if (c.album.isNotEmpty)
-                    _buildTag('专辑：${c.album}', const Color(0xFF64748B)),
+                    _buildTag(
+                      '专辑：${c.album}',
+                      bg: palette.surfaceCard,
+                      fg: palette.textSecondary,
+                      borderColor: palette.borderSubtle,
+                    ),
                   if (durMs != null && durMs > 0)
                     _buildTag(
                       '时长 ${_formatSeconds(durMs / 1000.0)}',
-                      const Color(0xFF475569),
+                      bg: palette.surfaceCard,
+                      fg: palette.textSecondary,
+                      borderColor: palette.borderSubtle,
                     ),
-                  _buildTag('${c.lineCount} 句', const Color(0xFF475569)),
+                  _buildTag(
+                    '${c.lineCount} 句',
+                    bg: palette.surfaceCard,
+                    fg: palette.textSecondary,
+                    borderColor: palette.borderSubtle,
+                  ),
                   _buildTag(
                     c.hasTimestamps ? '带时间轴' : '纯文本',
-                    c.hasTimestamps
-                        ? const Color(0xFF059669)
-                        : const Color(0xFFD97706),
+                    bg: c.hasTimestamps ? palette.successBg : palette.warningBg,
+                    fg: c.hasTimestamps ? palette.successFg : palette.warningFg,
                   ),
                   if (isMismatch)
                     _buildTag(
                       '错版预警：疑似 Game/TV size 片段',
-                      Colors.redAccent,
+                      bg: palette.dangerBg,
+                      fg: palette.dangerFg,
                     ),
                 ],
               ),
@@ -1232,14 +1372,15 @@ class _CreateSongPageState extends State<CreateSongPage> {
                   width: double.infinity,
                   padding: const EdgeInsets.all(8),
                   decoration: BoxDecoration(
-                    color: Colors.black.withValues(alpha: 0.25),
+                    color: palette.canvasBg,
                     borderRadius: BorderRadius.circular(6),
+                    border: Border.all(color: palette.borderSubtle),
                   ),
                   child: Text(
                     preview,
-                    style: const TextStyle(
+                    style: TextStyle(
                       fontSize: 12.5,
-                      color: Colors.white70,
+                      color: palette.textSecondary,
                       height: 1.45,
                     ),
                   ),
@@ -1252,7 +1393,7 @@ class _CreateSongPageState extends State<CreateSongPage> {
     );
   }
 
-  Widget _buildStep3ExecutionCard(bool envReady) {
+  Widget _buildStep3ExecutionCard(bool envReady, UtaePalette palette) {
     final pct = (_progress * 100).round();
     final err = _taskError;
     final doneId = _completedSongId;
@@ -1265,11 +1406,15 @@ class _CreateSongPageState extends State<CreateSongPage> {
           children: [
             Row(
               children: [
-                _buildStepNumber(3),
+                _buildStepNumber(3, palette),
                 const SizedBox(width: 10),
-                const Text(
+                Text(
                   '执行制歌与实时进度监控',
-                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
+                    color: palette.textPrimary,
+                  ),
                 ),
                 const Spacer(),
                 if (_creating)
@@ -1292,14 +1437,17 @@ class _CreateSongPageState extends State<CreateSongPage> {
                 children: [
                   Text(
                     engineStageLabelZh(_stage),
-                    style: const TextStyle(fontWeight: FontWeight.w600),
+                    style: TextStyle(
+                      fontWeight: FontWeight.w600,
+                      color: palette.textPrimary,
+                    ),
                   ),
                   const Spacer(),
                   Text(
                     '$pct%',
-                    style: const TextStyle(
+                    style: TextStyle(
                       fontWeight: FontWeight.w700,
-                      color: Colors.white70,
+                      color: palette.textSecondary,
                     ),
                   ),
                 ],
@@ -1315,7 +1463,7 @@ class _CreateSongPageState extends State<CreateSongPage> {
               const SizedBox(height: 8),
               Text(
                 _statusMessage,
-                style: const TextStyle(fontSize: 13, color: Colors.white70),
+                style: TextStyle(fontSize: 13, color: palette.textSecondary),
               ),
             ],
             if (_lyricsDurationMismatchWarning) ...[
@@ -1324,15 +1472,15 @@ class _CreateSongPageState extends State<CreateSongPage> {
                 width: double.infinity,
                 padding: const EdgeInsets.all(10),
                 decoration: BoxDecoration(
-                  color: Colors.amber.withValues(alpha: 0.14),
+                  color: palette.warningBg,
                   borderRadius: BorderRadius.circular(8),
                   border: Border.all(
-                    color: Colors.amber.withValues(alpha: 0.5),
+                    color: palette.warningFg.withValues(alpha: 0.45),
                   ),
                 ),
-                child: const Text(
+                child: Text(
                   '提示：引擎检测到歌词总跨度明显短于音频时长，疑似片段版歌词配全曲音频。如歌词不完整，可重新勾选完整版歌词制作。',
-                  style: TextStyle(fontSize: 12.5, color: Colors.amber),
+                  style: TextStyle(fontSize: 12.5, color: palette.warningFg),
                 ),
               ),
             ],
@@ -1342,17 +1490,17 @@ class _CreateSongPageState extends State<CreateSongPage> {
                 width: double.infinity,
                 padding: const EdgeInsets.all(12),
                 decoration: BoxDecoration(
-                  color: Colors.red.withValues(alpha: 0.14),
+                  color: palette.dangerBg,
                   borderRadius: BorderRadius.circular(8),
                   border: Border.all(
-                    color: Colors.redAccent.withValues(alpha: 0.5),
+                    color: palette.dangerFg.withValues(alpha: 0.45),
                   ),
                 ),
                 child: SelectableText(
                   err,
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontSize: 12.5,
-                    color: Colors.redAccent,
+                    color: palette.dangerFg,
                     height: 1.45,
                   ),
                 ),
@@ -1364,17 +1512,17 @@ class _CreateSongPageState extends State<CreateSongPage> {
                 width: double.infinity,
                 padding: const EdgeInsets.all(14),
                 decoration: BoxDecoration(
-                  color: const Color(0xFF059669).withValues(alpha: 0.14),
+                  color: palette.successBg,
                   borderRadius: BorderRadius.circular(10),
                   border: Border.all(
-                    color: const Color(0xFF10B981).withValues(alpha: 0.5),
+                    color: palette.successFg.withValues(alpha: 0.45),
                   ),
                 ),
                 child: Row(
                   children: [
-                    const Icon(
+                    Icon(
                       Icons.check_circle_rounded,
-                      color: Color(0xFF10B981),
+                      color: palette.successFg,
                       size: 28,
                     ),
                     const SizedBox(width: 12),
@@ -1382,20 +1530,20 @@ class _CreateSongPageState extends State<CreateSongPage> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          const Text(
+                          Text(
                             '歌曲制作完成，已写入离线曲库',
                             style: TextStyle(
                               fontWeight: FontWeight.w700,
-                              color: Color(0xFF34D399),
+                              color: palette.successFg,
                             ),
                           ),
                           const SizedBox(height: 2),
                           Text(
                             '歌曲 ID：$doneId'
                             '${_titleController.text.trim().isNotEmpty ? ' · ${_titleController.text.trim()}' : ''}',
-                            style: const TextStyle(
+                            style: TextStyle(
                               fontSize: 12.5,
-                              color: Colors.white70,
+                              color: palette.textSecondary,
                             ),
                           ),
                         ],
@@ -1430,14 +1578,14 @@ class _CreateSongPageState extends State<CreateSongPage> {
                             ? Icons.keyboard_arrow_down_rounded
                             : Icons.keyboard_arrow_right_rounded,
                         size: 20,
-                        color: Colors.white70,
+                        color: palette.textSecondary,
                       ),
                       const SizedBox(width: 4),
                       Text(
                         '详细日志（${_logs.length} 条）',
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 13,
-                          color: Colors.white70,
+                          color: palette.textSecondary,
                         ),
                       ),
                     ],
@@ -1451,16 +1599,17 @@ class _CreateSongPageState extends State<CreateSongPage> {
                   constraints: const BoxConstraints(maxHeight: 200),
                   padding: const EdgeInsets.all(10),
                   decoration: BoxDecoration(
-                    color: Colors.black.withValues(alpha: 0.35),
+                    color: palette.surfaceSubtle,
                     borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: palette.borderSubtle),
                   ),
                   child: SingleChildScrollView(
                     child: SelectableText(
                       _logs.join('\n'),
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 11.5,
                         fontFamily: 'monospace',
-                        color: Colors.white70,
+                        color: palette.textPrimary,
                         height: 1.45,
                       ),
                     ),
@@ -1473,43 +1622,48 @@ class _CreateSongPageState extends State<CreateSongPage> {
     );
   }
 
-  Widget _buildStepNumber(int num) {
+  Widget _buildStepNumber(int num, UtaePalette palette) {
     return Container(
       width: 24,
       height: 24,
       alignment: Alignment.center,
       decoration: BoxDecoration(
-        color: Theme.of(context).colorScheme.primary.withValues(alpha: 0.22),
+        color: palette.accentSoft,
         shape: BoxShape.circle,
-        border: Border.all(
-          color: Theme.of(context).colorScheme.primary.withValues(alpha: 0.7),
-        ),
+        border: Border.all(color: palette.accentBorder),
       ),
       child: Text(
         '$num',
         style: TextStyle(
           fontSize: 12,
           fontWeight: FontWeight.w700,
-          color: Theme.of(context).colorScheme.primary,
+          color: palette.accent,
         ),
       ),
     );
   }
 
-  Widget _buildTag(String label, Color color) {
+  Widget _buildTag(
+    String label, {
+    required Color bg,
+    required Color fg,
+    Color? borderColor,
+  }) {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
       decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.2),
+        color: bg,
         borderRadius: BorderRadius.circular(6),
-        border: Border.all(color: color.withValues(alpha: 0.55)),
+        border: Border.all(
+          color: borderColor ?? fg.withValues(alpha: 0.35),
+        ),
       ),
       child: Text(
         label,
         style: TextStyle(
           fontSize: 11,
           fontWeight: FontWeight.w600,
-          color: color.withValues(alpha: 0.95),
+          color: fg,
         ),
       ),
     );

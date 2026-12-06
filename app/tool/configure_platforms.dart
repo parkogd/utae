@@ -57,6 +57,34 @@ void _configureAndroid(Directory root) {
   } else if (rootGroovy.existsSync()) {
     _patchRootGradleGroovy(rootGroovy);
   }
+
+  // 5. 注入 Android 5 档启动图标，并移除默认自适应图标 XML（防止 Android 8+ 优先加载默认 Flutter 矢量图）
+  const mipmapDensities = <String>[
+    'mdpi',
+    'hdpi',
+    'xhdpi',
+    'xxhdpi',
+    'xxxhdpi',
+  ];
+  for (final density in mipmapDensities) {
+    final relPath = 'android/app/src/main/res/mipmap-$density/ic_launcher.png';
+    _copyBinaryFile(
+      source: File('${root.path}/platform_overrides/$relPath'),
+      destination: File('${root.path}/$relPath'),
+      label: 'mipmap-$density/ic_launcher.png',
+    );
+  }
+  const adaptiveIconXmlPaths = <String>[
+    'android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml',
+    'android/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml',
+  ];
+  for (final relPath in adaptiveIconXmlPaths) {
+    final xmlFile = File('${root.path}/$relPath');
+    if (xmlFile.existsSync()) {
+      xmlFile.deleteSync();
+      print('[configure_platforms] Removed default adaptive icon $relPath');
+    }
+  }
 }
 
 void _patchGradleKts(File file) {
@@ -233,4 +261,28 @@ void _configureWindows(Directory root) {
       print('[configure_platforms] Updated Windows title & initial size');
     }
   }
+
+  // 3. 注入 Windows 多分辨率应用图标
+  const winIconRelPath = 'windows/runner/resources/app_icon.ico';
+  _copyBinaryFile(
+    source: File('${root.path}/platform_overrides/$winIconRelPath'),
+    destination: File('${root.path}/$winIconRelPath'),
+    label: winIconRelPath,
+  );
+}
+
+/// 幂等复制二进制平台覆盖资源；若源文件缺失则立即抛错（fail-fast），避免 CI 静默回退默认图标。
+void _copyBinaryFile({
+  required File source,
+  required File destination,
+  required String label,
+}) {
+  if (!source.existsSync()) {
+    throw StateError(
+      '[configure_platforms] Missing required override asset: ${source.path}',
+    );
+  }
+  destination.parent.createSync(recursive: true);
+  destination.writeAsBytesSync(source.readAsBytesSync(), flush: true);
+  print('[configure_platforms] Copied $label');
 }

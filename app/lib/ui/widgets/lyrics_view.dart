@@ -177,7 +177,7 @@ class _LyricsViewState extends State<LyricsView> {
     final abEnd = widget.engineState.abEndLineIndex;
 
     return ListView.builder(
-      padding: const EdgeInsets.fromLTRB(16, 28, 16, 228),
+      padding: const EdgeInsets.fromLTRB(16, 28, 16, 272),
       itemCount: widget.lines.length,
       itemBuilder: (context, index) {
         final line = widget.lines[index];

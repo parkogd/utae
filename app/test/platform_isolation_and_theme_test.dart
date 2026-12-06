@@ -1,0 +1,269 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:utae/models/engine_models.dart';
+import 'package:utae/models/library_index.dart';
+import 'package:utae/services/engine_runner.dart';
+import 'package:utae/services/storage.dart';
+import 'package:utae/ui/create_song_page.dart';
+import 'package:utae/ui/engine_task_dialog.dart';
+import 'package:utae/ui/library_page.dart';
+import 'package:utae/ui/settings_page.dart';
+import 'package:utae/ui/theme/utae_theme.dart';
+
+/// 零文件系统副作用的内存曲库存储桩，适用于跨平台 CI Widget 测试。
+class _FakeStorageService extends StorageService {
+  final String _virtualDir;
+  final List<LibraryIndexEntry> _entries;
+
+  _FakeStorageService({
+    String virtualDir = '/virtual/Utae_Data',
+    List<LibraryIndexEntry> entries = const [],
+  })  : _virtualDir = virtualDir,
+        _entries = entries,
+        super(initialDataDir: virtualDir);
+
+  @override
+  String? get dataDir => _virtualDir;
+
+  @override
+  bool get hasConfiguredDataDir => _virtualDir.isNotEmpty;
+
+  @override
+  Future<String?> initDataDir() async => _virtualDir;
+
+  @override
+  Future<List<LibraryIndexEntry>> loadLibrary() async => _entries;
+
+  @override
+  String coverPathFor(String songId, {String coverFile = 'cover.jpg'}) =>
+      '$_virtualDir/songs/$songId/$coverFile';
+}
+
+Widget _wrapWithTheme(Widget home) {
+  return ValueListenableBuilder<ThemeMode>(
+    valueListenable: UtaeThemeController.instance,
+    builder: (context, mode, _) {
+      return MaterialApp(
+        theme: UtaeTheme.lightTheme(),
+        darkTheme: UtaeTheme.darkTheme(),
+        themeMode: mode,
+        home: home,
+      );
+    },
+  );
+}
+
+void main() {
+  setUp(() async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    await UtaeThemeController.instance.setMode(ThemeMode.light);
+  });
+
+  tearDown(() async {
+    await UtaeThemeController.instance.setMode(ThemeMode.light);
+  });
+
+  group('Android 平台隔离与双主题回归测试', () {
+    testWidgets(
+      'LibraryPage 在 360x640 窄屏 Android 模式下不溢出、零桌面入口且支持日夜主题切换',
+      (tester) async {
+        tester.view.physicalSize = const Size(360, 640);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        final storage = _FakeStorageService(
+          entries: const [
+            LibraryIndexEntry(
+              songId: 'song_001',
+              title: '夜に駆ける',
+              artist: 'YOASOBI',
+              durationMs: 261000,
+              audioMode: 'dual',
+              alignmentQuality: 'aligned',
+            ),
+            LibraryIndexEntry(
+              songId: 'song_002',
+              title: 'Lemon',
+              artist: '米津玄師',
+              durationMs: 255000,
+              audioMode: 'single',
+              alignmentQuality: 'unaligned_estimate',
+            ),
+          ],
+        );
+
+        await tester.pumpWidget(
+          _wrapWithTheme(
+            LibraryPage(
+              storage: storage,
+              isDesktopOverride: false,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(find.text('Utae 练唱曲库'), findsOneWidget);
+        expect(find.text('夜に駆ける'), findsOneWidget);
+        expect(find.text('Lemon'), findsOneWidget);
+
+        // Android 端严禁出现桌面专属入口与单曲升级菜单
+        expect(find.text('制作新歌'), findsNothing);
+        expect(find.byTooltip('引擎设置与体检中心'), findsNothing);
+        expect(find.byTooltip('切换 Utae_Data 目录'), findsNothing);
+        expect(find.byIcon(Icons.settings_rounded), findsNothing);
+        expect(find.byIcon(Icons.more_vert_rounded), findsNothing);
+
+        // 浅色 -> 深色主题切换
+        expect(UtaeThemeController.instance.value, ThemeMode.light);
+        expect(find.byIcon(Icons.dark_mode_rounded), findsOneWidget);
+        await tester.tap(find.byIcon(Icons.dark_mode_rounded));
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(UtaeThemeController.instance.value, ThemeMode.dark);
+        expect(find.byIcon(Icons.light_mode_rounded), findsOneWidget);
+
+        // 深色 -> 浅色主题切换
+        await tester.tap(find.byIcon(Icons.light_mode_rounded));
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(UtaeThemeController.instance.value, ThemeMode.light);
+        expect(find.byIcon(Icons.dark_mode_rounded), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'CreateSongPage 在 Android 模式下命中组件级守卫且绝不调用外部引擎',
+      (tester) async {
+        final storage = _FakeStorageService();
+        var engineCalled = false;
+        final runner = EngineRunner(
+          storage: storage,
+          isDesktopOverride: false,
+          commandExecutor: (
+            executable,
+            arguments, {
+            workingDirectory,
+            environment,
+            timeout,
+          }) async {
+            engineCalled = true;
+            return const RawCommandResult(
+              exitCode: 0,
+              stdoutText: '{}',
+              stderrTail: '',
+            );
+          },
+        );
+
+        await tester.pumpWidget(
+          _wrapWithTheme(
+            CreateSongPage(
+              storage: storage,
+              engineRunner: runner,
+              isDesktopOverride: false,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          find.text('移动端仅提供纯离线练唱播放，桌面制歌工作台仅在 Windows 桌面端可用'),
+          findsOneWidget,
+        );
+        expect(find.text('返回'), findsOneWidget);
+        expect(find.text('开始制作'), findsNothing);
+        expect(find.text('搜索多源歌词'), findsNothing);
+        expect(engineCalled, isFalse);
+      },
+    );
+
+    testWidgets(
+      'EngineTaskDialog 在 Android 模式下零触发 streamBuilder 并显示守卫弹窗',
+      (tester) async {
+        final storage = _FakeStorageService();
+        final runner = EngineRunner(
+          storage: storage,
+          isDesktopOverride: false,
+        );
+        var builderCalled = 0;
+
+        await tester.pumpWidget(
+          _wrapWithTheme(
+            Builder(
+              builder: (context) => Scaffold(
+                body: Center(
+                  child: FilledButton(
+                    onPressed: () {
+                      EngineTaskDialog.show(
+                        context,
+                        title: '重新对轴',
+                        subtitle: '测试副标题',
+                        runner: runner,
+                        isDesktopOverride: false,
+                        streamBuilder: () {
+                          builderCalled += 1;
+                          return const Stream<EngineProgressEvent>.empty();
+                        },
+                      );
+                    },
+                    child: const Text('打开任务弹窗'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('打开任务弹窗'));
+        await tester.pumpAndSettle();
+
+        expect(builderCalled, 0);
+        expect(find.text('该桌面引擎任务仅在 Windows 桌面端可用'), findsOneWidget);
+        expect(find.text('关闭'), findsOneWidget);
+
+        await tester.tap(find.text('关闭'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('该桌面引擎任务仅在 Windows 桌面端可用'), findsNothing);
+        expect(builderCalled, 0);
+      },
+    );
+
+    testWidgets(
+      'SettingsPage 在 Android 模式下显示守卫页且不暴露 Python 路径或体检按钮',
+      (tester) async {
+        final storage = _FakeStorageService();
+        final runner = EngineRunner(
+          storage: storage,
+          isDesktopOverride: false,
+        );
+
+        await tester.pumpWidget(
+          _wrapWithTheme(
+            SettingsPage(
+              storage: storage,
+              engineRunner: runner,
+              isDesktopOverride: false,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          find.text('移动端仅提供纯离线练唱播放，桌面端引擎设置与体检中心仅在 Windows 桌面端可用。'),
+          findsOneWidget,
+        );
+        expect(find.text('手动指定 python.exe'), findsNothing);
+        expect(find.text('硬件体检（--probe）'), findsNothing);
+        expect(find.text('深度配置校验（--check-config --deep）'), findsNothing);
+      },
+    );
+  });
+}

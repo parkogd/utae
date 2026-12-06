@@ -574,16 +574,6 @@ class _PracticePageState extends State<PracticePage> {
     return '$sign${seconds.toStringAsFixed(1)}s';
   }
 
-  static String _shortMixLabel(MixPreset preset) {
-    return switch (preset) {
-      MixPreset.original => '原唱',
-      MixPreset.guide => '导唱',
-      MixPreset.ktv => 'KTV',
-      MixPreset.acapella => '清唱',
-      MixPreset.custom => '自定义',
-    };
-  }
-
   @override
   void dispose() {
     _notesSaveDebounce?.cancel();
@@ -1097,7 +1087,7 @@ class _PracticePageState extends State<PracticePage> {
     );
   }
 
-  /// 第 2 行：宽屏（>=580px）左右并排，窄屏上下堆叠。
+  /// 第 2 行：宽屏（>=600px）左右均衡两栏紧凑排布，窄屏上下紧凑堆叠。
   Widget _buildDockMixerRow({
     required UtaePalette palette,
     required AudioEngineState st,
@@ -1107,15 +1097,15 @@ class _PracticePageState extends State<PracticePage> {
 
     return LayoutBuilder(
       builder: (context, constraints) {
-        if (constraints.maxWidth >= 580) {
+        if (constraints.maxWidth >= 600) {
           return Row(
             crossAxisAlignment: CrossAxisAlignment.center,
             children: [
               Expanded(flex: 5, child: speedWidget),
               const SizedBox(width: 14),
-              Container(width: 1, height: 42, color: palette.borderSubtle),
+              Container(width: 1, height: 84, color: palette.borderSubtle),
               const SizedBox(width: 14),
-              Expanded(flex: 7, child: stemsWidget),
+              Expanded(flex: 6, child: stemsWidget),
             ],
           );
         }
@@ -1124,7 +1114,9 @@ class _PracticePageState extends State<PracticePage> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             speedWidget,
-            const SizedBox(height: 6),
+            const SizedBox(height: 8),
+            Divider(height: 1, color: palette.borderSubtle),
+            const SizedBox(height: 8),
             stemsWidget,
           ],
         );
@@ -1132,43 +1124,45 @@ class _PracticePageState extends State<PracticePage> {
     );
   }
 
+  /// 左栏（保调变速区）：标签 + 数值、紧凑短滑块、4 枚快捷倍速芯片。
   Widget _buildCompactSpeedControl({
     required UtaePalette palette,
     required AudioEngineState st,
   }) {
-    final speedText = (st.speed * 10 - (st.speed * 10).round()).abs() < 0.01
-        ? '${st.speed.toStringAsFixed(1)}x'
-        : '${st.speed.toStringAsFixed(2)}x';
-
-    return Row(
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(
-          '速度',
-          style: TextStyle(
-            fontSize: 12,
-            fontWeight: FontWeight.w600,
-            color: palette.textSecondary,
-          ),
-        ),
-        const SizedBox(width: 6),
-        SizedBox(
-          width: 44,
-          child: Text(
-            speedText,
-            style: TextStyle(
-              fontSize: 12,
-              fontFamily: 'monospace',
-              fontWeight: FontWeight.w700,
-              color: palette.accent,
+        Row(
+          children: [
+            Text(
+              '保调变速',
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
+                color: palette.textPrimary,
+              ),
             ),
-          ),
+            const Spacer(),
+            Text(
+              '${st.speed.toStringAsFixed(2)}x',
+              style: TextStyle(
+                fontSize: 12,
+                fontFamily: 'monospace',
+                fontWeight: FontWeight.w700,
+                color: palette.accent,
+              ),
+            ),
+          ],
         ),
-        Expanded(
+        const SizedBox(height: 2),
+        SizedBox(
+          height: 24,
           child: SliderTheme(
             data: SliderTheme.of(context).copyWith(
-              trackHeight: 3,
-              thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 5.5),
-              overlayShape: const RoundSliderOverlayShape(overlayRadius: 11),
+              trackHeight: 2.8,
+              thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 5),
+              overlayShape: const RoundSliderOverlayShape(overlayRadius: 10),
             ),
             child: Slider(
               value:
@@ -1180,30 +1174,48 @@ class _PracticePageState extends State<PracticePage> {
             ),
           ),
         ),
+        const SizedBox(height: 4),
+        Wrap(
+          spacing: 5,
+          runSpacing: 5,
+          children: const [0.7, 0.85, 1.0, 1.15].map((sp) {
+            final selected = (st.speed - sp).abs() < 0.01;
+            return _dockMiniChip(
+              palette: palette,
+              label: '${sp}x',
+              selected: selected,
+              onTap: () => _onSpeedChanged(sp),
+            );
+          }).toList(),
+        ),
       ],
     );
   }
 
-  /// 用户定制：分开竖直编排人声/伴奏双滑块 + 紧挨右侧混音预设下拉胶囊。
+  /// 右栏（双轨混音区）：4 枚紧凑混音预设芯片 + 两行竖直分开编排的短滑块。
   Widget _buildCompactStemsControl({
     required UtaePalette palette,
     required AudioEngineState st,
   }) {
     if (!st.isDualTrack) {
       return Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
         decoration: BoxDecoration(
           color: palette.surfaceSubtle,
           borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: palette.borderSubtle),
         ),
         child: Row(
           children: [
-            Icon(Icons.audiotrack_rounded,
-                size: 14, color: palette.textSecondary),
+            Icon(
+              Icons.audiotrack_rounded,
+              size: 14,
+              color: palette.textSecondary,
+            ),
             const SizedBox(width: 6),
             Expanded(
               child: Text(
-                '单轨音频（无独立人声/伴奏滑块）',
+                '单轨模式（升级双轨后可调人声/伴奏）',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(fontSize: 11.5, color: palette.textSecondary),
@@ -1214,74 +1226,84 @@ class _PracticePageState extends State<PracticePage> {
       );
     }
 
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.center,
+    const presets = <(MixPreset, String)>[
+      (MixPreset.original, '原唱'),
+      (MixPreset.guide, '导唱35%'),
+      (MixPreset.ktv, '纯享KTV'),
+      (MixPreset.acapella, '纯清唱'),
+    ];
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Expanded(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              _compactStemSlider(
-                palette: palette,
-                label: '人声',
-                value: st.vocalsVolume,
-                onChanged: _engine.setVocalsVolume,
-              ),
-              _compactStemSlider(
-                palette: palette,
-                label: '伴奏',
-                value: st.instrumentalVolume,
-                onChanged: _engine.setInstrumentalVolume,
-              ),
-            ],
-          ),
+        Wrap(
+          spacing: 5,
+          runSpacing: 5,
+          children: presets.map((entry) {
+            final preset = entry.$1;
+            final label = entry.$2;
+            final selected = st.mixPreset == preset;
+            return _dockMiniChip(
+              palette: palette,
+              label: label,
+              selected: selected,
+              onTap: () => _engine.applyMixPreset(preset),
+            );
+          }).toList(),
         ),
-        const SizedBox(width: 8),
-        PopupMenuButton<MixPreset>(
-          tooltip: '切换双轨混音预设',
-          onSelected: _engine.applyMixPreset,
-          itemBuilder: (context) => const [
-            PopupMenuItem(value: MixPreset.original, child: Text('原唱（人声100% / 伴奏100%）')),
-            PopupMenuItem(value: MixPreset.guide, child: Text('导唱（人声35% / 伴奏100%）')),
-            PopupMenuItem(value: MixPreset.ktv, child: Text('纯享 KTV（人声0% / 伴奏100%）')),
-            PopupMenuItem(value: MixPreset.acapella, child: Text('纯清唱（人声100% / 伴奏0%）')),
-          ],
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-            decoration: BoxDecoration(
-              color: palette.accentSoft,
-              borderRadius: BorderRadius.circular(999),
-              border: Border.all(
-                color: palette.accentBorder.withValues(alpha: 0.7),
-              ),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  _shortMixLabel(st.mixPreset),
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: palette.accent,
-                  ),
-                ),
-                const SizedBox(width: 2),
-                Icon(
-                  Icons.arrow_drop_down_rounded,
-                  size: 16,
-                  color: palette.accent,
-                ),
-              ],
-            ),
-          ),
+        const SizedBox(height: 6),
+        _compactStemSlider(
+          palette: palette,
+          icon: Icons.mic_rounded,
+          label: '人声',
+          value: st.vocalsVolume,
+          onChanged: _engine.setVocalsVolume,
+        ),
+        _compactStemSlider(
+          palette: palette,
+          icon: Icons.piano_rounded,
+          label: '伴奏',
+          value: st.instrumentalVolume,
+          onChanged: _engine.setInstrumentalVolume,
         ),
       ],
     );
   }
 
+  Widget _dockMiniChip({
+    required UtaePalette palette,
+    required String label,
+    required bool selected,
+    required VoidCallback onTap,
+  }) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(999),
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8.5, vertical: 3.5),
+        decoration: BoxDecoration(
+          color: selected ? palette.accentSoft : palette.surfaceSubtle,
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(
+            color: selected ? palette.accentBorder : palette.borderSubtle,
+          ),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 11,
+            fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+            color: selected ? palette.accent : palette.textSecondary,
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _compactStemSlider({
     required UtaePalette palette,
+    required IconData icon,
     required String label,
     required double value,
     required ValueChanged<double> onChanged,
@@ -1290,6 +1312,8 @@ class _PracticePageState extends State<PracticePage> {
       height: 24,
       child: Row(
         children: [
+          Icon(icon, size: 14, color: palette.textSecondary),
+          const SizedBox(width: 4),
           SizedBox(
             width: 28,
             child: Text(
@@ -1301,23 +1325,28 @@ class _PracticePageState extends State<PracticePage> {
               ),
             ),
           ),
-          Expanded(
-            child: SliderTheme(
-              data: SliderTheme.of(context).copyWith(
-                trackHeight: 2.8,
-                thumbShape:
-                    const RoundSliderThumbShape(enabledThumbRadius: 5),
-                overlayShape:
-                    const RoundSliderOverlayShape(overlayRadius: 10),
-              ),
-              child: Slider(
-                value: value.clamp(0, 100),
-                min: 0,
-                max: 100,
-                onChanged: onChanged,
+          const SizedBox(width: 2),
+          Flexible(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 164),
+              child: SliderTheme(
+                data: SliderTheme.of(context).copyWith(
+                  trackHeight: 2.8,
+                  thumbShape:
+                      const RoundSliderThumbShape(enabledThumbRadius: 5),
+                  overlayShape:
+                      const RoundSliderOverlayShape(overlayRadius: 10),
+                ),
+                child: Slider(
+                  value: value.clamp(0, 100),
+                  min: 0,
+                  max: 100,
+                  onChanged: onChanged,
+                ),
               ),
             ),
           ),
+          const SizedBox(width: 2),
           SizedBox(
             width: 34,
             child: Text(
@@ -1658,12 +1687,13 @@ class _PracticePageState extends State<PracticePage> {
             Divider(height: 1, color: palette.borderSubtle),
             const SizedBox(height: 16),
 
-            // 分区 2：混音与练唱参数
+            // 分区 2：低频练唱偏好（Pre-roll 缓冲、循环状态与点词暂停背景）
             MixerPanel(
               engine: _engine,
               onSpeedChanged: _onSpeedChanged,
               onClearLoop: _engine.clearLoop,
               showTransport: false,
+              showMixerAndSpeed: false,
             ),
             const SizedBox(height: 14),
             Divider(height: 1, color: palette.borderSubtle),

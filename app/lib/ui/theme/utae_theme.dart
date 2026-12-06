@@ -29,6 +29,12 @@ class UtaePalette extends ThemeExtension<UtaePalette> {
   final Color rubyActive;
   final Color warningBg;
   final Color warningFg;
+  final Color successBg;
+  final Color successFg;
+  final Color dangerBg;
+  final Color dangerFg;
+  final Color infoBg;
+  final Color infoFg;
   final Color shadowColor;
 
   const UtaePalette({
@@ -46,6 +52,12 @@ class UtaePalette extends ThemeExtension<UtaePalette> {
     required this.rubyActive,
     required this.warningBg,
     required this.warningFg,
+    required this.successBg,
+    required this.successFg,
+    required this.dangerBg,
+    required this.dangerFg,
+    required this.infoBg,
+    required this.infoFg,
     required this.shadowColor,
   });
 
@@ -65,6 +77,12 @@ class UtaePalette extends ThemeExtension<UtaePalette> {
     rubyActive: Color(0xFF18A09E),
     warningBg: Color(0xFFFEF3C7),
     warningFg: Color(0xFFB45309),
+    successBg: Color(0xFFDCFCE7),
+    successFg: Color(0xFF15803D),
+    dangerBg: Color(0xFFFEE2E2),
+    dangerFg: Color(0xFFB91C1C),
+    infoBg: Color(0xFFE0F2FE),
+    infoFg: Color(0xFF0369A1),
     shadowColor: Color(0x140F172A),
   );
 
@@ -84,6 +102,12 @@ class UtaePalette extends ThemeExtension<UtaePalette> {
     rubyActive: Color(0xFF2DD4BF),
     warningBg: Color(0xFF422006),
     warningFg: Color(0xFFFBBF24),
+    successBg: Color(0xFF052E16),
+    successFg: Color(0xFF4ADE80),
+    dangerBg: Color(0xFF450A0A),
+    dangerFg: Color(0xFFF87171),
+    infoBg: Color(0xFF0C2D48),
+    infoFg: Color(0xFF38BDF8),
     shadowColor: Color(0x40000000),
   );
 
@@ -110,6 +134,12 @@ class UtaePalette extends ThemeExtension<UtaePalette> {
     Color? rubyActive,
     Color? warningBg,
     Color? warningFg,
+    Color? successBg,
+    Color? successFg,
+    Color? dangerBg,
+    Color? dangerFg,
+    Color? infoBg,
+    Color? infoFg,
     Color? shadowColor,
   }) {
     return UtaePalette(
@@ -127,6 +157,12 @@ class UtaePalette extends ThemeExtension<UtaePalette> {
       rubyActive: rubyActive ?? this.rubyActive,
       warningBg: warningBg ?? this.warningBg,
       warningFg: warningFg ?? this.warningFg,
+      successBg: successBg ?? this.successBg,
+      successFg: successFg ?? this.successFg,
+      dangerBg: dangerBg ?? this.dangerBg,
+      dangerFg: dangerFg ?? this.dangerFg,
+      infoBg: infoBg ?? this.infoBg,
+      infoFg: infoFg ?? this.infoFg,
       shadowColor: shadowColor ?? this.shadowColor,
     );
   }
@@ -153,6 +189,12 @@ class UtaePalette extends ThemeExtension<UtaePalette> {
       rubyActive: Color.lerp(rubyActive, other.rubyActive, t) ?? rubyActive,
       warningBg: Color.lerp(warningBg, other.warningBg, t) ?? warningBg,
       warningFg: Color.lerp(warningFg, other.warningFg, t) ?? warningFg,
+      successBg: Color.lerp(successBg, other.successBg, t) ?? successBg,
+      successFg: Color.lerp(successFg, other.successFg, t) ?? successFg,
+      dangerBg: Color.lerp(dangerBg, other.dangerBg, t) ?? dangerBg,
+      dangerFg: Color.lerp(dangerFg, other.dangerFg, t) ?? dangerFg,
+      infoBg: Color.lerp(infoBg, other.infoBg, t) ?? infoBg,
+      infoFg: Color.lerp(infoFg, other.infoFg, t) ?? infoFg,
       shadowColor: Color.lerp(shadowColor, other.shadowColor, t) ?? shadowColor,
     );
   }
