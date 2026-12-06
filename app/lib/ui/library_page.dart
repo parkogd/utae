@@ -10,6 +10,7 @@ import 'create_song_page.dart';
 import 'engine_task_dialog.dart';
 import 'practice_page.dart';
 import 'settings_page.dart';
+import 'study_book_page.dart';
 import 'sync_dialog.dart';
 import 'theme/utae_theme.dart';
 
@@ -194,6 +195,21 @@ class _LibraryPageState extends State<LibraryPage> {
       isDesktopOverride: widget.isDesktopOverride,
     );
     if (changed && mounted) {
+      await _refreshLibrary();
+    }
+  }
+
+  Future<void> _openStudyBook() async {
+    if (!widget.storage.hasConfiguredDataDir) {
+      _showSnack('请先选择 Utae_Data 数据目录后再打开学习本');
+      return;
+    }
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => StudyBookPage(storage: widget.storage),
+      ),
+    );
+    if (mounted) {
       await _refreshLibrary();
     }
   }
@@ -478,9 +494,26 @@ class _LibraryPageState extends State<LibraryPage> {
           else
             IconButton(
               visualDensity: VisualDensity.compact,
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
               tooltip: '导入 .utae 歌曲包',
               onPressed: _importUtae,
-              icon: const Icon(Icons.file_open_rounded),
+              icon: const Icon(Icons.file_open_rounded, size: 20),
+            ),
+          if (hasDir && isDesktop)
+            TextButton.icon(
+              onPressed: _openStudyBook,
+              icon: const Icon(Icons.auto_stories_rounded, size: 18),
+              label: const Text('学习本'),
+            )
+          else if (hasDir)
+            IconButton(
+              visualDensity: VisualDensity.compact,
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+              tooltip: '学习本',
+              onPressed: _openStudyBook,
+              icon: const Icon(Icons.auto_stories_rounded, size: 20),
             ),
           if (hasDir && isDesktop)
             TextButton.icon(
@@ -491,9 +524,11 @@ class _LibraryPageState extends State<LibraryPage> {
           else if (hasDir)
             IconButton(
               visualDensity: VisualDensity.compact,
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
               tooltip: '同步与备份',
               onPressed: _openSyncDialog,
-              icon: const Icon(Icons.sync_rounded),
+              icon: const Icon(Icons.sync_rounded, size: 20),
             ),
           ValueListenableBuilder<ThemeMode>(
             valueListenable: UtaeThemeController.instance,
@@ -501,10 +536,15 @@ class _LibraryPageState extends State<LibraryPage> {
               final isDark = mode == ThemeMode.dark;
               return IconButton(
                 visualDensity: VisualDensity.compact,
+                padding: isDesktop ? null : EdgeInsets.zero,
+                constraints: isDesktop
+                    ? null
+                    : const BoxConstraints(minWidth: 34, minHeight: 34),
                 tooltip: isDark ? '切换浅色主题' : '切换深色主题',
                 onPressed: UtaeThemeController.instance.toggle,
                 icon: Icon(
                   isDark ? Icons.light_mode_rounded : Icons.dark_mode_rounded,
+                  size: isDesktop ? 22 : 20,
                 ),
               );
             },
@@ -525,9 +565,13 @@ class _LibraryPageState extends State<LibraryPage> {
             ),
           IconButton(
             visualDensity: VisualDensity.compact,
+            padding: isDesktop ? null : EdgeInsets.zero,
+            constraints: isDesktop
+                ? null
+                : const BoxConstraints(minWidth: 34, minHeight: 34),
             tooltip: '刷新曲库',
             onPressed: _refreshLibrary,
-            icon: const Icon(Icons.refresh_rounded),
+            icon: Icon(Icons.refresh_rounded, size: isDesktop ? 22 : 20),
           ),
           const SizedBox(width: 4),
         ],

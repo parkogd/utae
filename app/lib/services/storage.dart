@@ -10,6 +10,7 @@ import '../models/engine_config.dart';
 import '../models/library_index.dart';
 import '../models/song_data.dart';
 import '../models/user_notes.dart';
+import '../models/vocab_book.dart';
 
 /// 加载后的本地歌曲上下文（包含只读歌曲目录绝对路径与有效音频路径）。
 class LoadedSongBundle {
@@ -171,6 +172,9 @@ class StorageService {
 
   String _notesFilePath(String songId) =>
       p.join(_requireDataDir(), 'user_data', 'notes', '$songId.json');
+
+  String _vocabBookPath() =>
+      p.join(_requireDataDir(), 'user_data', 'vocab_book.json');
 
   String _libraryIndexPath() =>
       p.join(_requireDataDir(), 'library_index.json');
@@ -473,22 +477,73 @@ class StorageService {
     );
   }
 
-  /// 导出全部本地笔记为标准离线备份 JSON（原子落盘）。
+  /// 读取跨歌曲全局生词本（`user_data/vocab_book.json`）；缺失或损坏时回退空生词本。
+  Future<VocabBook> loadVocabBook() async {
+    final file = File(_vocabBookPath());
+    if (!file.existsSync()) {
+      return VocabBook.empty();
+    }
+    try {
+      final raw = await file.readAsString(encoding: utf8);
+      if (raw.trim().isEmpty) {
+        return VocabBook.empty();
+      }
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic>) {
+        return VocabBook.fromJson(decoded);
+      }
+    } catch (_) {
+      // 生词本文件异常时回退为空，避免崩溃
+    }
+    return VocabBook.empty();
+  }
+
+  /// 原子持久化跨歌曲全局生词本到 `user_data/vocab_book.json`。
+  Future<void> saveVocabBook(
+    VocabBook book, {
+    bool preserveUpdatedAt = false,
+  }) async {
+    final targetPath = _vocabBookPath();
+    final updated = preserveUpdatedAt && book.updatedAt.trim().isNotEmpty
+        ? book
+        : book.copyWith(updatedAt: VocabBook.utcNowIso());
+    const encoder = JsonEncoder.withIndent('  ');
+    await _atomicWriteText(targetPath, '${encoder.convert(updated.toJson())}\n');
+  }
+
+  /// 与本地生词本按 `updatedAt` 逐条双向合并；若产生更新则原子落盘。
+  Future<({VocabBook merged, int updatedFromIncoming})> mergeIncomingVocabBook(
+    VocabBook incoming,
+  ) async {
+    final local = await loadVocabBook();
+    final result = VocabBook.merge(local, incoming);
+    if (result.updatedFromIncoming > 0) {
+      await saveVocabBook(result.merged, preserveUpdatedAt: true);
+    }
+    return (
+      merged: result.merged,
+      updatedFromIncoming: result.updatedFromIncoming,
+    );
+  }
+
+  /// 导出全部本地笔记与全局生词本为标准离线备份 JSON（原子落盘）。
   Future<File> exportNotesBackup(String outputFilePath) async {
     final notes = await loadAllUserNotes();
+    final vocabBook = await loadVocabBook();
     final exportedAt = DateTime.now().toUtc().toIso8601String();
     final payload = <String, dynamic>{
       'schema_version': 1,
       'app': 'utae',
       'exported_at': exportedAt,
       'notes': notes.map((songId, note) => MapEntry(songId, note.toJson())),
+      'vocab_book': vocabBook.toJson(),
     };
     const encoder = JsonEncoder.withIndent('  ');
     await _atomicWriteText(outputFilePath, '${encoder.convert(payload)}\n');
     return File(outputFilePath);
   }
 
-  /// 导入离线笔记备份 JSON，并按 `updatedAt` 智能合并（绝不粗暴覆盖本地更新的笔记）。
+  /// 导入离线笔记备份 JSON，并按 `updatedAt` 智能合并（绝不粗暴覆盖本地更新的笔记；兼容不含 `vocab_book` 的旧备份）。
   Future<NotesMergeSummary> importNotesBackup(String inputFilePath) async {
     final file = File(inputFilePath);
     if (!file.existsSync()) {
@@ -515,6 +570,14 @@ class StorageService {
         incoming[key] = note;
       }
     });
+
+    final rawVocabBook = decoded['vocab_book'];
+    if (rawVocabBook is Map) {
+      final incomingVocab = VocabBook.fromJson(
+        Map<String, dynamic>.from(rawVocabBook),
+      );
+      await mergeIncomingVocabBook(incomingVocab);
+    }
 
     return mergeIncomingNotes(incoming);
   }

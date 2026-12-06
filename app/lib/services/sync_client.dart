@@ -6,6 +6,7 @@ import 'package:path/path.dart' as p;
 
 import '../models/library_index.dart';
 import '../models/user_notes.dart';
+import '../models/vocab_book.dart';
 import 'storage.dart';
 
 /// 局域网同步客户端异常（携带 HTTP 状态码，便于 UI 区分 401 配对码错误与网络故障）。
@@ -273,8 +274,10 @@ class SyncClient {
 
     try {
       final localNotes = await storage.loadAllUserNotes();
+      final localVocabBook = await storage.loadVocabBook();
       final payload = <String, dynamic>{
         'notes': localNotes.map((k, v) => MapEntry(k, v.toJson())),
+        'vocab_book': localVocabBook.toJson(),
       };
 
       final mergeResp = await _postJson(
@@ -305,6 +308,14 @@ class SyncClient {
         final localMerge =
             await storage.mergeIncomingNotes(incomingFromServer);
         notesUpdatedFromServer = localMerge.updatedCount;
+      }
+
+      final rawServerVocab = mergeResp['vocab_book'];
+      if (rawServerVocab is Map) {
+        final incomingVocab = VocabBook.fromJson(
+          Map<String, dynamic>.from(rawServerVocab),
+        );
+        await storage.mergeIncomingVocabBook(incomingVocab);
       }
     } catch (e) {
       errors.add('个人笔记合并失败：$e');

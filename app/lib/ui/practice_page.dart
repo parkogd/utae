@@ -1,12 +1,15 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../models/song_data.dart';
 import '../../models/user_notes.dart';
+import '../../models/vocab_book.dart';
 import '../../services/alignment_calculator.dart';
 import '../../services/audio_engine.dart';
+import '../../services/progressive_speed.dart';
 import '../../services/storage.dart';
 import 'theme/utae_theme.dart';
 import 'widgets/line_detail_sheet.dart';
@@ -19,11 +22,13 @@ import 'widgets/vocab_sheet.dart';
 class PracticePage extends StatefulWidget {
   final StorageService storage;
   final LoadedSongBundle initialBundle;
+  final int? initialLineIndex;
 
   const PracticePage({
     super.key,
     required this.storage,
     required this.initialBundle,
+    this.initialLineIndex,
   });
 
   @override
@@ -39,6 +44,16 @@ class _PracticePageState extends State<PracticePage> {
   late final AudioEngine _engine;
   late UserNotes _notes;
   late List<EffectiveLineTiming> _timings;
+  VocabBook _vocabBook = VocabBook.empty();
+
+  final ProgressiveSpeedTrainer _progressiveTrainer = ProgressiveSpeedTrainer();
+  ProgressiveSpeedConfig _progressiveConfig = const ProgressiveSpeedConfig();
+  StreamSubscription<int>? _loopCycleSub;
+
+  bool _tapSyncMode = false;
+  int _tapSyncCursor = 0;
+  final Map<String, int> _tapSyncRecorded = <String, int>{};
+  final FocusNode _tapSyncFocusNode = FocusNode();
 
   LyricsLayerConfig _layerConfig = LyricsLayerConfig.beginner;
   int? _selectedLineIndex;
@@ -61,9 +76,42 @@ class _PracticePageState extends State<PracticePage> {
     super.initState();
     _notes = widget.initialBundle.userNotes;
     _timings = AlignmentCalculator.compute(_song.lines, _notes);
+    final initialIdx = widget.initialLineIndex;
+    if (initialIdx != null &&
+        initialIdx >= 0 &&
+        initialIdx < _song.lines.length) {
+      _selectedLineIndex = initialIdx;
+    }
     _engine = AudioEngine();
+    _loopCycleSub = _engine.loopCycleStream.listen((_) {
+      if (!mounted) return;
+      final nextSpeed = _progressiveTrainer.onLoopCompleted();
+      setState(() {});
+      if (nextSpeed != null) {
+        _setSpeed(nextSpeed, debounce: false);
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              content: Text('渐进加速：已提升至 ${nextSpeed.toStringAsFixed(2)}x'),
+              duration: const Duration(seconds: 2),
+            ),
+          );
+      }
+    });
     unawaited(_loadTtsPreferences());
+    unawaited(_loadVocabBook());
     _initAudio();
+  }
+
+  Future<void> _loadVocabBook() async {
+    try {
+      final book = await widget.storage.loadVocabBook();
+      if (!mounted) return;
+      setState(() => _vocabBook = book);
+    } catch (_) {
+      // 读取生词本异常时回退空生词本
+    }
   }
 
   Future<void> _loadTtsPreferences() async {
@@ -107,6 +155,14 @@ class _PracticePageState extends State<PracticePage> {
         originalPath: widget.initialBundle.originalPath,
         initialSpeed: _notes.preferredSpeed,
       );
+      if (!mounted) return;
+      final initialIdx = widget.initialLineIndex;
+      if (initialIdx != null &&
+          initialIdx >= 0 &&
+          initialIdx < _timings.length) {
+        final targetMs = _timings[initialIdx].effectiveStartMs;
+        await _engine.seek(Duration(milliseconds: targetMs));
+      }
     } catch (e) {
       if (!mounted) return;
       setState(() => _loadError = '音频加载失败：$e');
@@ -159,11 +215,15 @@ class _PracticePageState extends State<PracticePage> {
     }
   }
 
-  void _onSpeedChanged(double speed) {
-    unawaited(_engine.setSpeed(speed, debounce: true));
+  void _setSpeed(double speed, {bool debounce = true}) {
+    unawaited(_engine.setSpeed(speed, debounce: debounce));
     final next = _notes.copyWith(preferredSpeed: _engine.state.speed);
     _notes = next;
     _scheduleSaveNotes(next);
+  }
+
+  void _onSpeedChanged(double speed) {
+    _setSpeed(speed, debounce: true);
   }
 
   void _nudgeGlobalOffset(int deltaMs) {
@@ -346,7 +406,318 @@ class _PracticePageState extends State<PracticePage> {
     _onSetAbPoint(targetIdx);
   }
 
-  void _onTokenTap(int lineIndex, TokenItem token) {
+  ReadingOverride? _findReadingOverride(String lineId, int tokenIndex) {
+    for (final ov in _notes.readingOverrides) {
+      if (ov.lineId == lineId && ov.tokenIndex == tokenIndex) {
+        return ov;
+      }
+    }
+    return null;
+  }
+
+  bool _hasBreathMarkAfter(String lineId, int tokenIndex) {
+    for (final b in _notes.breathMarks) {
+      if (b.lineId == lineId && b.afterTokenIndex == tokenIndex) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void _toggleStarLine(int index) {
+    if (index < 0 || index >= _song.lines.length) return;
+    final lineId = _song.lines[index].id;
+    final next = List<String>.from(_notes.starredLines);
+    if (next.contains(lineId)) {
+      next.remove(lineId);
+    } else {
+      next.add(lineId);
+    }
+    _updateNotes(_notes.copyWith(starredLines: List.unmodifiable(next)));
+  }
+
+  void _toggleBreathMark(String lineId, int tokenIndex) {
+    final next = List<BreathMark>.from(_notes.breathMarks);
+    final existingIdx = next.indexWhere(
+      (b) => b.lineId == lineId && b.afterTokenIndex == tokenIndex,
+    );
+    if (existingIdx >= 0) {
+      next.removeAt(existingIdx);
+    } else {
+      next.add(BreathMark(lineId: lineId, afterTokenIndex: tokenIndex));
+    }
+    _updateNotes(_notes.copyWith(breathMarks: List.unmodifiable(next)));
+  }
+
+  void _saveReadingOverride(
+    String lineId,
+    int tokenIndex,
+    String customReading,
+    String customRomaji,
+  ) {
+    final r = customReading.trim();
+    final rom = customRomaji.trim();
+    if (r.isEmpty && rom.isEmpty) {
+      _clearReadingOverride(lineId, tokenIndex);
+      return;
+    }
+    final next = List<ReadingOverride>.from(_notes.readingOverrides);
+    final existingIdx = next.indexWhere(
+      (ov) => ov.lineId == lineId && ov.tokenIndex == tokenIndex,
+    );
+    final item = ReadingOverride(
+      lineId: lineId,
+      tokenIndex: tokenIndex,
+      customReading: r,
+      customRomaji: rom,
+    );
+    if (existingIdx >= 0) {
+      next[existingIdx] = item;
+    } else {
+      next.add(item);
+    }
+    _updateNotes(_notes.copyWith(readingOverrides: List.unmodifiable(next)));
+  }
+
+  void _clearReadingOverride(String lineId, int tokenIndex) {
+    final next = _notes.readingOverrides
+        .where((ov) => !(ov.lineId == lineId && ov.tokenIndex == tokenIndex))
+        .toList();
+    _updateNotes(_notes.copyWith(readingOverrides: List.unmodifiable(next)));
+  }
+
+  void _saveLineMemo(String lineId, String memo) {
+    final trimmed = memo.trim();
+    final next = Map<String, String>.from(_notes.lineMemos);
+    if (trimmed.isEmpty) {
+      next.remove(lineId);
+    } else {
+      next[lineId] = trimmed;
+    }
+    _updateNotes(_notes.copyWith(lineMemos: Map.unmodifiable(next)));
+  }
+
+  String _vocabEntryIdFor(TokenItem token, VocabItem? vocab) {
+    final surface = token.surface.trim().isNotEmpty
+        ? token.surface.trim()
+        : (vocab?.lemma.trim() ?? '');
+    final reading = token.reading.trim().isNotEmpty
+        ? token.reading.trim()
+        : (vocab?.reading.trim() ?? '');
+    return VocabBookEntry.buildId(
+      songId: _song.songId,
+      surface: surface,
+      reading: reading,
+    );
+  }
+
+  void _toggleVocabBookEntry({
+    required int lineIndex,
+    required TokenItem token,
+    required VocabItem? vocab,
+  }) {
+    final entryId = _vocabEntryIdFor(token, vocab);
+    VocabBook updated;
+    if (_vocabBook.containsActive(entryId)) {
+      updated = _vocabBook.softDelete(entryId);
+    } else {
+      final line = (lineIndex >= 0 && lineIndex < _song.lines.length)
+          ? _song.lines[lineIndex]
+          : null;
+      final surface = token.surface.trim().isNotEmpty
+          ? token.surface.trim()
+          : (vocab?.lemma.trim() ?? '');
+      final reading = token.reading.trim().isNotEmpty
+          ? token.reading.trim()
+          : (vocab?.reading.trim() ?? '');
+      final relTts = token.hasTts
+          ? token.ttsFile
+          : ((vocab != null && vocab.hasTts) ? vocab.ttsFile : '');
+      updated = _vocabBook.upsertEntry(
+        VocabBookEntry(
+          id: entryId,
+          songId: _song.songId,
+          songTitle: _song.meta.title,
+          surface: surface,
+          lemma: vocab?.lemma ?? '',
+          reading: reading,
+          romaji: token.romaji,
+          pos: vocab?.pos ?? '',
+          meaningInContext: vocab?.meaningInContext ?? '',
+          lineId: line?.id ?? '',
+          lineOriginal: line?.original ?? '',
+          ttsFile: relTts,
+          updatedAt: VocabBook.utcNowIso(),
+          deleted: false,
+        ),
+      );
+    }
+    setState(() => _vocabBook = updated);
+    unawaited(widget.storage.saveVocabBook(updated));
+  }
+
+  static bool _isEmptyLine(LineItem line) =>
+      line.original.trim().isEmpty && line.tokens.isEmpty;
+
+  int get _nonEmptyLineCount {
+    var count = 0;
+    for (final line in _song.lines) {
+      if (!_isEmptyLine(line)) count++;
+    }
+    return count;
+  }
+
+  int _nextNonEmptyLineIndex(int from) {
+    for (var i = from; i < _song.lines.length; i++) {
+      if (!_isEmptyLine(_song.lines[i])) return i;
+    }
+    return _song.lines.length;
+  }
+
+  int _prevNonEmptyLineIndex(int before) {
+    for (var i = before - 1; i >= 0; i--) {
+      if (!_isEmptyLine(_song.lines[i])) return i;
+    }
+    return -1;
+  }
+
+  void _enterTapSyncMode() {
+    final firstIdx = _nextNonEmptyLineIndex(0);
+    if (firstIdx >= _song.lines.length) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          const SnackBar(
+            content: Text('当前歌曲暂无可打轴歌词'),
+            duration: Duration(seconds: 2),
+          ),
+        );
+      return;
+    }
+    setState(() {
+      _tapSyncMode = true;
+      _tapSyncCursor = firstIdx;
+      _tapSyncRecorded.clear();
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _tapSyncFocusNode.requestFocus();
+    });
+  }
+
+  void _recordTapSyncPoint() {
+    if (!_tapSyncMode || _tapSyncCursor >= _song.lines.length) return;
+    final line = _song.lines[_tapSyncCursor];
+    final posMs = _engine.state.position.inMilliseconds;
+    setState(() {
+      _tapSyncRecorded[line.id] = posMs;
+      _selectedLineIndex = _tapSyncCursor;
+      _tapSyncCursor = _nextNonEmptyLineIndex(_tapSyncCursor + 1);
+    });
+  }
+
+  void _stepBackTapSync() {
+    if (!_tapSyncMode) return;
+    final prevIdx = _prevNonEmptyLineIndex(_tapSyncCursor);
+    if (prevIdx < 0) return;
+    final prevLineId = _song.lines[prevIdx].id;
+    setState(() {
+      _tapSyncCursor = prevIdx;
+      _tapSyncRecorded.remove(prevLineId);
+      _selectedLineIndex = prevIdx;
+    });
+  }
+
+  void _saveAndExitTapSyncMode() {
+    if (!_tapSyncMode) return;
+    final recordedCount = _tapSyncRecorded.length;
+    if (recordedCount == 0) {
+      setState(() => _tapSyncMode = false);
+      return;
+    }
+
+    final merged = <LineTimeOverride>[];
+    final handledIds = <String>{};
+    for (final existing in _notes.lineTimeOverrides) {
+      final newMs = _tapSyncRecorded[existing.lineId];
+      if (newMs != null) {
+        merged.add(
+          existing.copyWith(
+            startMs: newMs,
+            clearEndMs: true,
+            cascadeDeltaMs: 0,
+            source: 'tap_sync',
+          ),
+        );
+        handledIds.add(existing.lineId);
+      } else {
+        merged.add(existing);
+      }
+    }
+    for (final entry in _tapSyncRecorded.entries) {
+      if (!handledIds.contains(entry.key)) {
+        merged.add(
+          LineTimeOverride(
+            lineId: entry.key,
+            startMs: entry.value,
+            source: 'tap_sync',
+          ),
+        );
+      }
+    }
+
+    setState(() {
+      _tapSyncMode = false;
+      _tapSyncRecorded.clear();
+    });
+    _updateNotes(
+      _notes.copyWith(lineTimeOverrides: List.unmodifiable(merged)),
+      recordUndo: true,
+    );
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text('已保存 $recordedCount 句拍空格打轴记录（可点撤销恢复）'),
+          action: SnackBarAction(
+            label: '撤销',
+            onPressed: _undoAlignment,
+          ),
+        ),
+      );
+  }
+
+  void _cancelTapSyncMode() {
+    if (!_tapSyncMode) return;
+    setState(() {
+      _tapSyncMode = false;
+      _tapSyncRecorded.clear();
+    });
+  }
+
+  void _setProgressiveEnabled(bool enabled) {
+    if (enabled) {
+      final startSpeed = _progressiveTrainer.activate(_progressiveConfig);
+      _progressiveConfig = _progressiveTrainer.config;
+      _setSpeed(startSpeed, debounce: false);
+      setState(() {});
+    } else {
+      _progressiveTrainer.deactivate();
+      _progressiveConfig = _progressiveConfig.copyWith(enabled: false);
+      setState(() {});
+    }
+  }
+
+  void _updateProgressiveConfig(ProgressiveSpeedConfig next) {
+    final normalized = next.normalized(forceEnabled: _progressiveTrainer.isEnabled);
+    _progressiveConfig = normalized;
+    if (_progressiveTrainer.isEnabled) {
+      final startSpeed = _progressiveTrainer.activate(normalized);
+      _setSpeed(startSpeed, debounce: false);
+    }
+    setState(() {});
+  }
+
+  void _onTokenTap(int lineIndex, TokenItem token, {int? tokenIndex}) {
     final vocabId = token.vocabId;
     final vocab = vocabId != null ? _song.vocab[vocabId] : null;
     String? candidateTtsPath;
@@ -371,6 +742,16 @@ class _PracticePageState extends State<PracticePage> {
       unawaited(_engine.playTts(resolvedWordTts));
     }
 
+    final vocabEntryId = _vocabEntryIdFor(token, vocab);
+    final isInVocabBook = _vocabBook.containsActive(vocabEntryId);
+    final lineId = line?.id;
+    final hasBreath = (lineId != null && tokenIndex != null)
+        ? _hasBreathMarkAfter(lineId, tokenIndex)
+        : false;
+    final existingOverride = (lineId != null && tokenIndex != null)
+        ? _findReadingOverride(lineId, tokenIndex)
+        : null;
+
     final palette = UtaePalette.of(context);
     showModalBottomSheet<void>(
       context: context,
@@ -390,6 +771,28 @@ class _PracticePageState extends State<PracticePage> {
         onPlayLineTts: lineTtsPath != null
             ? () => _engine.playTts(lineTtsPath, rate: 0.85)
             : null,
+        isInVocabBook: isInVocabBook,
+        onToggleVocabBook: () => _toggleVocabBookEntry(
+          lineIndex: lineIndex,
+          token: token,
+          vocab: vocab,
+        ),
+        hasBreathMarkAfter: hasBreath,
+        onToggleBreathMark: (lineId != null && tokenIndex != null)
+            ? () => _toggleBreathMark(lineId, tokenIndex)
+            : null,
+        existingReadingOverride: existingOverride,
+        onSaveReadingOverride: (lineId != null && tokenIndex != null)
+            ? (customReading, customRomaji) => _saveReadingOverride(
+                  lineId,
+                  tokenIndex,
+                  customReading,
+                  customRomaji,
+                )
+            : null,
+        onClearReadingOverride: (lineId != null && tokenIndex != null)
+            ? () => _clearReadingOverride(lineId, tokenIndex)
+            : null,
       ),
     );
   }
@@ -400,6 +803,8 @@ class _PracticePageState extends State<PracticePage> {
     final ttsPath = line.hasTts
         ? widget.initialBundle.resolveExistingTtsPath(line.ttsFile)
         : null;
+    final isStarred = _notes.starredLines.contains(line.id);
+    final initialMemo = _notes.lineMemos[line.id] ?? '';
 
     final palette = UtaePalette.of(context);
     showModalBottomSheet<void>(
@@ -415,6 +820,10 @@ class _PracticePageState extends State<PracticePage> {
         onPlayLineTts: ttsPath != null
             ? (rate) => _engine.playTts(ttsPath, rate: rate)
             : null,
+        isStarred: isStarred,
+        onToggleStar: () => _toggleStarLine(index),
+        initialMemo: initialMemo,
+        onSaveMemo: (memo) => _saveLineMemo(line.id, memo),
       ),
     );
   }
@@ -614,6 +1023,8 @@ class _PracticePageState extends State<PracticePage> {
   @override
   void dispose() {
     _notesSaveDebounce?.cancel();
+    _loopCycleSub?.cancel();
+    _tapSyncFocusNode.dispose();
     unawaited(widget.storage.saveUserNotes(_notes));
     _engine.dispose();
     super.dispose();
@@ -623,98 +1034,208 @@ class _PracticePageState extends State<PracticePage> {
   Widget build(BuildContext context) {
     final palette = UtaePalette.of(context);
 
-    return Scaffold(
-      key: _scaffoldKey,
-      backgroundColor: palette.canvasBg,
-      endDrawer: _buildAdvancedDrawer(palette),
-      body: SafeArea(
-        child: Column(
-          children: [
-            _buildTopFloatingBar(palette),
-            _buildNoticeBanners(palette),
-            Expanded(
-              child: Stack(
-                children: [
-                  Positioned.fill(
-                    child: ListenableBuilder(
-                      listenable: _engine,
-                      builder: (context, _) {
-                        final activeIdx =
-                            AlignmentCalculator.findActiveLineIndex(
-                          _timings,
-                          _engine.state.position.inMilliseconds,
-                        );
-                        return LyricsView(
-                          lines: _song.lines,
-                          timings: _timings,
-                          userNotes: _notes,
-                          layerConfig: _layerConfig,
-                          activeLineIndex: activeIdx,
-                          selectedLineIndex: _selectedLineIndex,
-                          engineState: _engine.state,
-                          pendingAbStartIndex: _pendingAbStartIndex,
-                          onLineTap: _onLineTap,
-                          onToggleSingleLoop: _onToggleSingleLoop,
-                          onSetAbPoint: _onSetAbPoint,
-                          onOpenLineDetail: _onOpenLineDetail,
-                          onTokenTap: _onTokenTap,
-                          onPlayLineTts: _onPlayLineSlowTts,
-                          onAlignToLine: (idx) =>
-                              _alignLineToPlayhead(idx, cascade: true),
-                        );
-                      },
-                    ),
-                  ),
-                  // 顶部与底部通透渐变淡出罩（IgnorePointer 不拦截滚动与点击）
-                  Positioned(
-                    top: 0,
-                    left: 0,
-                    right: 0,
-                    height: 24,
-                    child: IgnorePointer(
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(
-                          gradient: LinearGradient(
-                            begin: Alignment.topCenter,
-                            end: Alignment.bottomCenter,
-                            colors: [
-                              palette.canvasBg,
-                              palette.canvasBg.withValues(alpha: 0),
-                            ],
+    return CallbackShortcuts(
+      bindings: _tapSyncMode
+          ? <ShortcutActivator, VoidCallback>{
+              const SingleActivator(LogicalKeyboardKey.space):
+                  _recordTapSyncPoint,
+            }
+          : const <ShortcutActivator, VoidCallback>{},
+      child: Focus(
+        focusNode: _tapSyncFocusNode,
+        child: Scaffold(
+          key: _scaffoldKey,
+          backgroundColor: palette.canvasBg,
+          endDrawer: _buildAdvancedDrawer(palette),
+          body: SafeArea(
+            child: Column(
+              children: [
+                _buildTopFloatingBar(palette),
+                _buildNoticeBanners(palette),
+                if (_tapSyncMode) _buildTapSyncBanner(palette),
+                Expanded(
+                  child: Stack(
+                    children: [
+                      Positioned.fill(
+                        child: ListenableBuilder(
+                          listenable: _engine,
+                          builder: (context, _) {
+                            final activeIdx =
+                                AlignmentCalculator.findActiveLineIndex(
+                              _timings,
+                              _engine.state.position.inMilliseconds,
+                            );
+                            return LyricsView(
+                              lines: _song.lines,
+                              timings: _timings,
+                              userNotes: _notes,
+                              layerConfig: _layerConfig,
+                              activeLineIndex: activeIdx,
+                              selectedLineIndex: _selectedLineIndex,
+                              engineState: _engine.state,
+                              pendingAbStartIndex: _pendingAbStartIndex,
+                              onLineTap: _onLineTap,
+                              onToggleSingleLoop: _onToggleSingleLoop,
+                              onSetAbPoint: _onSetAbPoint,
+                              onOpenLineDetail: _onOpenLineDetail,
+                              onTokenTap: (_, __) {},
+                              onTokenTapWithIndex: (lineIdx, tokenIdx, token) =>
+                                  _onTokenTap(
+                                lineIdx,
+                                token,
+                                tokenIndex: tokenIdx,
+                              ),
+                              onToggleStarLine: _toggleStarLine,
+                              onPlayLineTts: _onPlayLineSlowTts,
+                              onAlignToLine: (idx) =>
+                                  _alignLineToPlayhead(idx, cascade: true),
+                            );
+                          },
+                        ),
+                      ),
+                      // 顶部与底部通透渐变淡出罩（IgnorePointer 不拦截滚动与点击）
+                      Positioned(
+                        top: 0,
+                        left: 0,
+                        right: 0,
+                        height: 24,
+                        child: IgnorePointer(
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              gradient: LinearGradient(
+                                begin: Alignment.topCenter,
+                                end: Alignment.bottomCenter,
+                                colors: [
+                                  palette.canvasBg,
+                                  palette.canvasBg.withValues(alpha: 0),
+                                ],
+                              ),
+                            ),
                           ),
                         ),
                       ),
-                    ),
-                  ),
-                  Positioned(
-                    bottom: 0,
-                    left: 0,
-                    right: 0,
-                    height: 36,
-                    child: IgnorePointer(
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(
-                          gradient: LinearGradient(
-                            begin: Alignment.bottomCenter,
-                            end: Alignment.topCenter,
-                            colors: [
-                              palette.canvasBg,
-                              palette.canvasBg.withValues(alpha: 0),
-                            ],
+                      Positioned(
+                        bottom: 0,
+                        left: 0,
+                        right: 0,
+                        height: 36,
+                        child: IgnorePointer(
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              gradient: LinearGradient(
+                                begin: Alignment.bottomCenter,
+                                end: Alignment.topCenter,
+                                colors: [
+                                  palette.canvasBg,
+                                  palette.canvasBg.withValues(alpha: 0),
+                                ],
+                              ),
+                            ),
                           ),
                         ),
                       ),
-                    ),
+                      // 底部悬浮圆角播放坞
+                      Align(
+                        alignment: Alignment.bottomCenter,
+                        child: _buildFloatingDock(palette),
+                      ),
+                    ],
                   ),
-                  // 底部悬浮圆角播放坞
-                  Align(
-                    alignment: Alignment.bottomCenter,
-                    child: _buildFloatingDock(palette),
-                  ),
-                ],
-              ),
+                ),
+              ],
             ),
-          ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 拍空格打轴模式顶栏引导条（居中限宽 720px）。
+  Widget _buildTapSyncBanner(UtaePalette palette) {
+    final total = _nonEmptyLineCount;
+    final doneCount = _tapSyncRecorded.length;
+    final hasNext = _tapSyncCursor < _song.lines.length;
+    final nextText = hasNext
+        ? _song.lines[_tapSyncCursor].original
+        : '全部歌词已打点完成，请点击「保存退出」生效';
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 6),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 720),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            decoration: BoxDecoration(
+              color: palette.accentSoft,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: palette.accentBorder),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  children: [
+                    Icon(
+                      Icons.touch_app_rounded,
+                      size: 16,
+                      color: palette.accent,
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      '拍空格打轴模式 · 打轴进度 $doneCount/$total',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                        color: palette.accent,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  hasNext ? '下一句：$nextText' : nextText,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                    color: palette.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    FilledButton.icon(
+                      onPressed: hasNext ? _recordTapSyncPoint : null,
+                      icon: const Icon(Icons.space_bar_rounded, size: 16),
+                      label: const Text('打点下一句（空格）'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed:
+                          _prevNonEmptyLineIndex(_tapSyncCursor) >= 0
+                              ? _stepBackTapSync
+                              : null,
+                      icon: const Icon(Icons.undo_rounded, size: 15),
+                      label: const Text('退回一句'),
+                    ),
+                    FilledButton.tonalIcon(
+                      onPressed: _saveAndExitTapSyncMode,
+                      icon: const Icon(Icons.check_rounded, size: 16),
+                      label: const Text('保存退出'),
+                    ),
+                    TextButton(
+                      onPressed: _cancelTapSyncMode,
+                      child: const Text('取消'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
         ),
       ),
     );
@@ -1700,6 +2221,15 @@ class _PracticePageState extends State<PracticePage> {
               label: const Text('仅对齐当前句（不顺延）'),
             ),
             const SizedBox(height: 6),
+            OutlinedButton.icon(
+              onPressed: () {
+                Navigator.of(context).maybePop();
+                _enterTapSyncMode();
+              },
+              icon: const Icon(Icons.touch_app_rounded, size: 16),
+              label: const Text('进入拍空格打轴（Tap-to-Sync）'),
+            ),
+            const SizedBox(height: 6),
             Row(
               children: [
                 Expanded(
@@ -1720,6 +2250,12 @@ class _PracticePageState extends State<PracticePage> {
                 ),
               ],
             ),
+            const SizedBox(height: 16),
+            Divider(height: 1, color: palette.borderSubtle),
+            const SizedBox(height: 14),
+
+            // 分区 1.5：渐进加速训练器
+            _buildProgressiveTrainerSection(palette),
             const SizedBox(height: 16),
             Divider(height: 1, color: palette.borderSubtle),
             const SizedBox(height: 16),
@@ -1769,6 +2305,172 @@ class _PracticePageState extends State<PracticePage> {
           ],
         ),
       ),
+    );
+  }
+
+  /// 右侧抽屉：渐进加速训练器分组卡片。
+  Widget _buildProgressiveTrainerSection(UtaePalette palette) {
+    final cfg = _progressiveConfig;
+    final isEnabled = _progressiveTrainer.isEnabled;
+
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: palette.surfaceSubtle,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: isEnabled ? palette.accentBorder : palette.borderSubtle,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.trending_up_rounded, size: 16, color: palette.accent),
+              const SizedBox(width: 6),
+              Text(
+                '渐进加速训练器',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700,
+                  color: palette.textPrimary,
+                ),
+              ),
+            ],
+          ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            dense: true,
+            title: Text(
+              '启用循环渐进加速',
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+                color: palette.textPrimary,
+              ),
+            ),
+            value: isEnabled,
+            onChanged: _setProgressiveEnabled,
+          ),
+          if (isEnabled) ...[
+            Container(
+              width: double.infinity,
+              margin: const EdgeInsets.only(bottom: 8),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              decoration: BoxDecoration(
+                color: palette.accentSoft,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: palette.accentBorder),
+              ),
+              child: Text(
+                _progressiveTrainer.statusSummary,
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                  color: palette.accent,
+                ),
+              ),
+            ),
+          ],
+          _buildTrainerSelectorRow<double>(
+            palette: palette,
+            label: '起始速度',
+            options: const [0.60, 0.70, 0.80],
+            selected: cfg.startSpeed,
+            format: (v) => '${v.toStringAsFixed(1)}x',
+            isSame: (a, b) => (a - b).abs() < 0.01,
+            onSelect: (v) => _updateProgressiveConfig(
+              cfg.copyWith(
+                startSpeed: v,
+                targetSpeed: cfg.targetSpeed < v ? v : cfg.targetSpeed,
+              ),
+            ),
+          ),
+          const SizedBox(height: 6),
+          _buildTrainerSelectorRow<double>(
+            palette: palette,
+            label: '目标速度',
+            options: const [0.90, 1.00, 1.10],
+            selected: cfg.targetSpeed,
+            format: (v) => '${v.toStringAsFixed(1)}x',
+            isSame: (a, b) => (a - b).abs() < 0.01,
+            onSelect: (v) => _updateProgressiveConfig(
+              cfg.copyWith(targetSpeed: v),
+            ),
+          ),
+          const SizedBox(height: 6),
+          _buildTrainerSelectorRow<double>(
+            palette: palette,
+            label: '每次递增',
+            options: const [0.05, 0.10],
+            selected: cfg.stepSpeed,
+            format: (v) => '+${v.toStringAsFixed(2)}x',
+            isSame: (a, b) => (a - b).abs() < 0.005,
+            onSelect: (v) => _updateProgressiveConfig(
+              cfg.copyWith(stepSpeed: v),
+            ),
+          ),
+          const SizedBox(height: 6),
+          _buildTrainerSelectorRow<int>(
+            palette: palette,
+            label: '每 N 遍加速',
+            options: const [1, 2, 3],
+            selected: cfg.loopsPerStep,
+            format: (v) => '$v 遍',
+            isSame: (a, b) => a == b,
+            onSelect: (v) => _updateProgressiveConfig(
+              cfg.copyWith(loopsPerStep: v),
+            ),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            '需配合单句循环或 A-B 循环使用',
+            style: TextStyle(
+              fontSize: 11,
+              color: palette.textSecondary,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTrainerSelectorRow<T>({
+    required UtaePalette palette,
+    required String label,
+    required List<T> options,
+    required T selected,
+    required String Function(T) format,
+    required bool Function(T, T) isSame,
+    required ValueChanged<T> onSelect,
+  }) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          label,
+          style: TextStyle(
+            fontSize: 11.5,
+            color: palette.textSecondary,
+            fontWeight: FontWeight.w500,
+          ),
+        ),
+        const SizedBox(height: 4),
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          children: options.map((opt) {
+            final isSel = isSame(opt, selected);
+            return _dockMiniChip(
+              palette: palette,
+              label: format(opt),
+              selected: isSel,
+              onTap: () => onSelect(opt),
+            );
+          }).toList(),
+        ),
+      ],
     );
   }
 }

@@ -279,6 +279,13 @@ class AudioEngine extends ChangeNotifier {
   bool _isDucked = false;
   bool _disposed = false;
 
+  final StreamController<int> _loopCycleController =
+      StreamController<int>.broadcast();
+  int _loopCycleCount = 0;
+
+  /// 单句或 A-B 区间循环每次回跳起点后广播当前累计完成的循环遍数（只读流）。
+  Stream<int> get loopCycleStream => _loopCycleController.stream;
+
   AudioEngine({
     AudioTrackDriver? instDriver,
     AudioTrackDriver? vocalsDriver,
@@ -339,6 +346,7 @@ class AudioEngine extends ChangeNotifier {
     Duration readyTimeout = const Duration(seconds: 4),
   }) async {
     await stop();
+    _loopCycleCount = 0;
     final isSingle = audioMode == 'single';
     final clampedSpeed = initialSpeed.clamp(minSpeed, maxSpeed);
 
@@ -505,6 +513,7 @@ class AudioEngine extends ChangeNotifier {
     _loopWatchdogTimer?.cancel();
     _ttsSafetyTimer?.cancel();
     _speedDebounceTimer?.cancel();
+    _loopCycleCount = 0;
     _isDucked = false;
     await Future.wait([
       _instDriver.stop(),
@@ -723,6 +732,7 @@ class AudioEngine extends ChangeNotifier {
     required int effectiveEndMs,
     bool autoPlay = true,
   }) async {
+    _loopCycleCount = 0;
     final startWithPreRoll = math.max(0, effectiveStartMs - _state.preRollMs);
     final safeEnd = math.max(startWithPreRoll + 200, effectiveEndMs);
     _state = _state.copyWith(
@@ -748,6 +758,7 @@ class AudioEngine extends ChangeNotifier {
     required int rangeEndMs,
     bool autoPlay = true,
   }) async {
+    _loopCycleCount = 0;
     final a = math.min(startLineIndex, endLineIndex);
     final b = math.max(startLineIndex, endLineIndex);
     final startWithPreRoll = math.max(0, rangeStartMs - _state.preRollMs);
@@ -786,6 +797,7 @@ class AudioEngine extends ChangeNotifier {
 
   /// 取消所有循环。
   void clearLoop() {
+    _loopCycleCount = 0;
     _state = _state.copyWith(
       loopMode: LoopMode.none,
       clearLoopBounds: true,
@@ -808,6 +820,10 @@ class AudioEngine extends ChangeNotifier {
   Future<void> _jumpToLoopStart() async {
     if (_isSeeking || _state.loopStartMs == null) return;
     await seek(Duration(milliseconds: _state.loopStartMs!));
+    if (!_disposed) {
+      ++_loopCycleCount;
+      _loopCycleController.add(_loopCycleCount);
+    }
     if (!_state.isPlaying && _state.loopMode != LoopMode.none) {
       await play();
     }
@@ -903,6 +919,7 @@ class AudioEngine extends ChangeNotifier {
     unawaited(_instDriver.dispose());
     unawaited(_vocalsDriver.dispose());
     unawaited(_ttsDriver.dispose());
+    unawaited(_loopCycleController.close());
     super.dispose();
   }
 }

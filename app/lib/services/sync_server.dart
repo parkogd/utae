@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 
 import '../models/user_notes.dart';
+import '../models/vocab_book.dart';
 import 'storage.dart';
 
 /// 局域网可选网卡地址候选。
@@ -501,14 +502,29 @@ class SyncServer {
         entry.key: entry.value.toJson(),
     };
 
+    VocabBook mergedVocabBook;
+    var serverVocabUpdated = 0;
+    final rawVocabBook = decoded['vocab_book'];
+    if (rawVocabBook is Map) {
+      final incomingVocab = VocabBook.fromJson(
+        Map<String, dynamic>.from(rawVocabBook),
+      );
+      final vocabMerge = await _storage.mergeIncomingVocabBook(incomingVocab);
+      mergedVocabBook = vocabMerge.merged;
+      serverVocabUpdated = vocabMerge.updatedFromIncoming;
+    } else {
+      mergedVocabBook = await _storage.loadVocabBook();
+    }
+
     _appendLog(
-      '笔记双向合并完成：电脑端更新 ${summary.updatedCount} 份，回传手机端 ${notesForClient.length} 份',
+      '笔记双向合并完成：电脑端更新 ${summary.updatedCount} 份笔记 / $serverVocabUpdated 条生词，回传手机端 ${notesForClient.length} 份笔记',
     );
 
     await _sendJson(request.response, HttpStatus.ok, {
       'ok': true,
       'server_updated': summary.updatedCount,
       'notes_for_client': notesForClient,
+      'vocab_book': mergedVocabBook.toJson(),
     });
   }
 

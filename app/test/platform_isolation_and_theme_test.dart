@@ -3,12 +3,16 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:utae/models/engine_models.dart';
 import 'package:utae/models/library_index.dart';
+import 'package:utae/models/song_data.dart';
+import 'package:utae/models/user_notes.dart';
+import 'package:utae/models/vocab_book.dart';
 import 'package:utae/services/engine_runner.dart';
 import 'package:utae/services/storage.dart';
 import 'package:utae/ui/create_song_page.dart';
 import 'package:utae/ui/engine_task_dialog.dart';
 import 'package:utae/ui/library_page.dart';
 import 'package:utae/ui/settings_page.dart';
+import 'package:utae/ui/study_book_page.dart';
 import 'package:utae/ui/sync_dialog.dart';
 import 'package:utae/ui/theme/utae_theme.dart';
 
@@ -16,12 +20,21 @@ import 'package:utae/ui/theme/utae_theme.dart';
 class _FakeStorageService extends StorageService {
   final String _virtualDir;
   final List<LibraryIndexEntry> _entries;
+  final Map<String, UserNotes> _notesBySong;
+  final Map<String, LoadedSongBundle> _bundlesBySong;
+  VocabBook _vocabBook;
 
   _FakeStorageService({
     String virtualDir = '/virtual/Utae_Data',
     List<LibraryIndexEntry> entries = const [],
+    Map<String, UserNotes> notesBySong = const {},
+    Map<String, LoadedSongBundle> bundlesBySong = const {},
+    VocabBook? vocabBook,
   })  : _virtualDir = virtualDir,
         _entries = entries,
+        _notesBySong = Map<String, UserNotes>.from(notesBySong),
+        _bundlesBySong = Map<String, LoadedSongBundle>.from(bundlesBySong),
+        _vocabBook = vocabBook ?? VocabBook.empty(),
         super(initialDataDir: virtualDir);
 
   @override
@@ -35,6 +48,42 @@ class _FakeStorageService extends StorageService {
 
   @override
   Future<List<LibraryIndexEntry>> loadLibrary() async => _entries;
+
+  @override
+  Future<Map<String, UserNotes>> loadAllUserNotes() async =>
+      Map<String, UserNotes>.unmodifiable(_notesBySong);
+
+  @override
+  Future<UserNotes> loadUserNotes(String songId) async =>
+      _notesBySong[songId] ?? UserNotes.empty(songId);
+
+  @override
+  Future<void> saveUserNotes(
+    UserNotes notes, {
+    bool preserveUpdatedAt = false,
+  }) async {
+    _notesBySong[notes.songId] = notes;
+  }
+
+  @override
+  Future<LoadedSongBundle> loadSongBundle(String songId) async {
+    final bundle = _bundlesBySong[songId];
+    if (bundle == null) {
+      throw StateError('mock song not found: $songId');
+    }
+    return bundle;
+  }
+
+  @override
+  Future<VocabBook> loadVocabBook() async => _vocabBook;
+
+  @override
+  Future<void> saveVocabBook(
+    VocabBook book, {
+    bool preserveUpdatedAt = false,
+  }) async {
+    _vocabBook = book;
+  }
 
   @override
   String coverPathFor(String songId, {String coverFile = 'cover.jpg'}) =>
@@ -111,6 +160,7 @@ void main() {
         expect(find.text('Utae 练唱曲库'), findsOneWidget);
         expect(find.text('夜に駆ける'), findsOneWidget);
         expect(find.text('Lemon'), findsOneWidget);
+        expect(find.byTooltip('学习本'), findsOneWidget);
 
         // Android 端严禁出现桌面专属入口与单曲升级菜单
         expect(find.text('制作新歌'), findsNothing);
@@ -339,6 +389,119 @@ void main() {
         expect(tester.takeException(), isNull);
         expect(find.text('局域网扫码双向同步'), findsOneWidget);
         expect(find.text('离线笔记备份'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'StudyBookPage 在双主题下正常渲染难句错题本与生词本双 Tab 且不触发 libmpv 初始化',
+      (tester) async {
+        tester.view.physicalSize = const Size(360, 640);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        const songData = SongData(
+          songId: 'song_001',
+          meta: SongMeta(
+            title: '夜に駆ける',
+            artist: 'YOASOBI',
+            durationMs: 261000,
+          ),
+          lines: [
+            LineItem(
+              id: 'L01',
+              startMs: 1000,
+              endMs: 4000,
+              original: '沈むように溶けてゆくように',
+              translationNatural: '仿佛沉沦般仿佛融化般',
+            ),
+          ],
+          vocab: {},
+        );
+        final notes = UserNotes.empty('song_001').copyWith(
+          starredLines: const ['L01'],
+          lineMemos: const {'L01': '开头轻声进入'},
+        );
+        final bundle = LoadedSongBundle(
+          songData: songData,
+          songDirPath: '/virtual/Utae_Data/songs/song_001',
+          userNotes: notes,
+        );
+        final vocabBook = VocabBook.empty().upsertEntry(
+          VocabBookEntry(
+            id: VocabBookEntry.buildId(
+              songId: 'song_001',
+              surface: '沈む',
+              reading: 'しずむ',
+            ),
+            songId: 'song_001',
+            songTitle: '夜に駆ける',
+            surface: '沈む',
+            reading: 'しずむ',
+            romaji: 'shizumu',
+            pos: '动词',
+            meaningInContext: '沉没、沉沦',
+            lineId: 'L01',
+            lineOriginal: '沈むように溶けてゆくように',
+            ttsFile: 'tts/v_001.opus',
+            updatedAt: VocabBook.utcNowIso(),
+          ),
+        );
+
+        final storage = _FakeStorageService(
+          entries: const [
+            LibraryIndexEntry(
+              songId: 'song_001',
+              title: '夜に駆ける',
+              artist: 'YOASOBI',
+              durationMs: 261000,
+              audioMode: 'dual',
+              alignmentQuality: 'aligned',
+            ),
+          ],
+          notesBySong: {'song_001': notes},
+          bundlesBySong: {'song_001': bundle},
+          vocabBook: vocabBook,
+        );
+
+        final playedPaths = <String>[];
+        await tester.pumpWidget(
+          _wrapWithTheme(
+            StudyBookPage(
+              storage: storage,
+              onPlayTtsOverride: (path) async => playedPaths.add(path),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(find.text('学习本'), findsOneWidget);
+        expect(find.text('沈むように溶けてゆくように'), findsOneWidget);
+        expect(find.text('开头轻声进入'), findsOneWidget);
+        expect(find.text('去练这句'), findsOneWidget);
+
+        // 切换到「生词本」Tab
+        await tester.tap(find.text('生词本 (1)'));
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(find.text('沈む'), findsOneWidget);
+        expect(find.text('沉没、沉沦'), findsOneWidget);
+        expect(find.text('发音'), findsOneWidget);
+
+        await tester.tap(find.text('发音'));
+        await tester.pump();
+        expect(playedPaths.length, 1);
+        expect(playedPaths.first, contains('tts'));
+
+        // 切换深色主题再次验证双主题无溢出
+        await UtaeThemeController.instance.setMode(ThemeMode.dark);
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(find.text('沈む'), findsOneWidget);
       },
     );
   });

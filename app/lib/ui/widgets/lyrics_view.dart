@@ -75,6 +75,13 @@ class LyricsView extends StatefulWidget {
   final ValueChanged<int> onOpenLineDetail;
   final void Function(int lineIndex, TokenItem token) onTokenTap;
 
+  /// 可选：带分词索引的点击回调（触发时优先调用，同时保持 `onTokenTap` 兼容触发）。
+  final void Function(int lineIndex, int tokenIndex, TokenItem token)?
+      onTokenTapWithIndex;
+
+  /// 可选：当前句内嵌「标星难句 / 已标星」切换回调。
+  final ValueChanged<int>? onToggleStarLine;
+
   /// 可选：当前句内嵌「慢速朗读」回调（仅当该句有有效 ttsFile 且传入回调时显示）。
   final ValueChanged<int>? onPlayLineTts;
 
@@ -96,6 +103,8 @@ class LyricsView extends StatefulWidget {
     required this.onSetAbPoint,
     required this.onOpenLineDetail,
     required this.onTokenTap,
+    this.onTokenTapWithIndex,
+    this.onToggleStarLine,
     this.onPlayLineTts,
     this.onAlignToLine,
   });
@@ -252,6 +261,8 @@ class _LyricsViewState extends State<LyricsView> {
     required String? abBadgeLabel,
   }) {
     final isSelectingAbEnd = widget.pendingAbStartIndex != null;
+    final isStarred = widget.userNotes.starredLines.contains(line.id);
+    final memo = widget.userNotes.lineMemos[line.id]?.trim() ?? '';
     final cardDecoration = isActive
         ? BoxDecoration(
             color: palette.accentSoft,
@@ -340,14 +351,60 @@ class _LyricsViewState extends State<LyricsView> {
                           style: TextStyle(
                             fontFamily: 'NotoSansJP',
                             fontFamilyFallback: kUtaeFontFallback,
-                            fontSize: isActive ? 15 : 14,
-                            fontWeight: FontWeight.w400,
-                            fontVariations: const [FontVariation('wght', 400)],
+                            fontSize: isActive ? 17 : 15.5,
+                            fontWeight:
+                                isActive ? FontWeight.w600 : FontWeight.w500,
+                            fontVariations: [
+                              FontVariation('wght', isActive ? 600 : 500),
+                            ],
                             color: isActive
-                                ? palette.textPrimary.withValues(alpha: 0.88)
-                                : palette.textSecondary,
-                            height: 1.5,
+                                ? palette.textPrimary.withValues(alpha: 0.92)
+                                : palette.textPrimary.withValues(alpha: 0.76),
+                            height: 1.52,
                           ),
+                        ),
+                      ),
+                    ],
+                    if (memo.isNotEmpty) ...[
+                      const SizedBox(height: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 4,
+                        ),
+                        decoration: BoxDecoration(
+                          color: isActive
+                              ? palette.surfaceCard.withValues(alpha: 0.72)
+                              : palette.surfaceSubtle.withValues(alpha: 0.85),
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(
+                            color: palette.borderSubtle.withValues(alpha: 0.7),
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.edit_note_rounded,
+                              size: 14,
+                              color: palette.accent,
+                            ),
+                            const SizedBox(width: 4),
+                            Flexible(
+                              child: Text(
+                                memo,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontFamily: 'NotoSansJP',
+                                  fontFamilyFallback: kUtaeFontFallback,
+                                  fontSize: 12.5,
+                                  color: palette.textSecondary,
+                                  height: 1.35,
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
                       ),
                     ],
@@ -358,11 +415,22 @@ class _LyricsViewState extends State<LyricsView> {
                         index: index,
                         line: line,
                         isSingleLooping: isSingleLooping,
+                        isStarred: isStarred,
                       ),
                     ],
                   ],
                 ),
               ),
+              if (!isActive && isStarred)
+                Positioned(
+                  top: 10,
+                  left: 10,
+                  child: Icon(
+                    Icons.star_rounded,
+                    size: 14,
+                    color: palette.warningFg,
+                  ),
+                ),
               if (abBadgeLabel != null)
                 Positioned(
                   top: 8,
@@ -400,9 +468,11 @@ class _LyricsViewState extends State<LyricsView> {
     required int index,
     required LineItem line,
     required bool isSingleLooping,
+    required bool isStarred,
   }) {
     final onPlayLineTts = widget.onPlayLineTts;
     final onAlignToLine = widget.onAlignToLine;
+    final onToggleStarLine = widget.onToggleStarLine;
     final showSlowRead = line.hasTts && onPlayLineTts != null;
 
     return Wrap(
@@ -431,6 +501,15 @@ class _LyricsViewState extends State<LyricsView> {
           label: '单句精读',
           onTap: () => widget.onOpenLineDetail(index),
         ),
+        if (onToggleStarLine != null)
+          _microAction(
+            palette: palette,
+            icon: isStarred ? Icons.star_rounded : Icons.star_outline_rounded,
+            label: isStarred ? '已标星' : '标星难句',
+            highlighted: isStarred,
+            highlightColor: palette.warningFg,
+            onTap: () => onToggleStarLine(index),
+          ),
         if (onAlignToLine != null)
           _microAction(
             palette: palette,
@@ -448,8 +527,11 @@ class _LyricsViewState extends State<LyricsView> {
     required String label,
     required VoidCallback onTap,
     bool highlighted = false,
+    Color? highlightColor,
   }) {
-    final fg = highlighted ? palette.accent : palette.textSecondary;
+    final fg = highlighted
+        ? (highlightColor ?? palette.accent)
+        : palette.textSecondary;
     return InkWell(
       borderRadius: BorderRadius.circular(8),
       onTap: onTap,
@@ -497,7 +579,11 @@ class _LyricsViewState extends State<LyricsView> {
       final romaji = (ov != null && ov.customRomaji.isNotEmpty)
           ? ov.customRomaji
           : tok.romaji;
-      if (_shouldShowFurigana(tok, reading)) {
+      if (_shouldShowFurigana(
+        tok,
+        reading,
+        hasOverride: ov != null && ov.customReading.isNotEmpty,
+      )) {
         lineHasFurigana = true;
       }
       if (widget.layerConfig.showRomaji && romaji.isNotEmpty) {
@@ -550,9 +636,13 @@ class _LyricsViewState extends State<LyricsView> {
     );
   }
 
-  bool _shouldShowFurigana(TokenItem token, String reading) {
+  bool _shouldShowFurigana(
+    TokenItem token,
+    String reading, {
+    bool hasOverride = false,
+  }) {
     if (!widget.layerConfig.showFurigana || reading.isEmpty) return false;
-    if (token.isAteji) return true;
+    if (hasOverride || token.isAteji) return true;
     return _kanjiRe.hasMatch(token.surface) && reading != token.surface;
   }
 
@@ -597,6 +687,9 @@ class _LyricsViewState extends State<LyricsView> {
     required bool reserveRomajiSlot,
   }) {
     final override = _findReadingOverride(lineId, tokenIndex);
+    final hasReadingOverride = override != null &&
+        (override.customReading.isNotEmpty ||
+            override.customRomaji.isNotEmpty);
     final reading = (override != null && override.customReading.isNotEmpty)
         ? override.customReading
         : token.reading;
@@ -604,7 +697,11 @@ class _LyricsViewState extends State<LyricsView> {
         ? override.customRomaji
         : token.romaji;
 
-    final showFuriganaText = _shouldShowFurigana(token, reading);
+    final showFuriganaText = _shouldShowFurigana(
+      token,
+      reading,
+      hasOverride: override != null && override.customReading.isNotEmpty,
+    );
     final showRomajiText = widget.layerConfig.showRomaji && romaji.isNotEmpty;
 
     double karaokeProgress = 0.0;
@@ -630,11 +727,13 @@ class _LyricsViewState extends State<LyricsView> {
     final unsungSurfaceColor = isActiveLine
         ? palette.textPrimary
         : palette.textPrimary.withValues(alpha: 0.85);
-    final furiganaColor = token.isAteji
-        ? atejiColor
-        : (karaokeProgress > 0.0
-            ? palette.rubyActive
-            : (isActiveLine ? palette.rubyActive : palette.rubyText));
+    final furiganaColor = hasReadingOverride
+        ? palette.accent
+        : (token.isAteji
+            ? atejiColor
+            : (karaokeProgress > 0.0
+                ? palette.rubyActive
+                : (isActiveLine ? palette.rubyActive : palette.rubyText)));
     final romajiColor = karaokeProgress > 0.0
         ? palette.accent
         : palette.textSecondary;
@@ -643,7 +742,10 @@ class _LyricsViewState extends State<LyricsView> {
       color: Colors.transparent,
       child: InkWell(
         borderRadius: BorderRadius.circular(8),
-        onTap: () => widget.onTokenTap(lineIndex, token),
+        onTap: () {
+          widget.onTokenTapWithIndex?.call(lineIndex, tokenIndex, token);
+          widget.onTokenTap(lineIndex, token);
+        },
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 3),
           decoration: BoxDecoration(
@@ -686,6 +788,16 @@ class _LyricsViewState extends State<LyricsView> {
                                 ],
                               ),
                             ),
+                            if (hasReadingOverride)
+                              Container(
+                                width: 4.5,
+                                height: 4.5,
+                                margin: const EdgeInsets.only(left: 3),
+                                decoration: BoxDecoration(
+                                  color: palette.accent,
+                                  shape: BoxShape.circle,
+                                ),
+                              ),
                             if (token.isAteji)
                               Padding(
                                 padding: const EdgeInsets.only(left: 2),

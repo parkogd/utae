@@ -312,4 +312,219 @@ void main() {
       });
     }
   });
+
+  group('M4.1 练唱批注、加大中文译文与精读备注回归测试', () {
+    testWidgets('LyricsView 渲染加大加粗中文译文、标星微操作条与 lineMemos 备注展示',
+        (tester) async {
+      const sampleLines = <LineItem>[
+        LineItem(
+          id: 'L01',
+          startMs: 1000,
+          endMs: 4000,
+          original: '夜空を見上げて',
+          translationNatural: '仰望璀璨夜空',
+          ttsFile: 'tts/L01.opus',
+          tokens: [
+            TokenItem(
+              surface: '夜空',
+              reading: 'よぞら',
+              romaji: 'yozora',
+              startMs: 1000,
+              endMs: 2500,
+            ),
+          ],
+        ),
+      ];
+      final notes = UserNotes.empty('test_song').copyWith(
+        starredLines: const ['L01'],
+        lineMemos: const {'L01': '副歌前深吸一口气，尾音轻收'},
+      );
+      final timings = AlignmentCalculator.compute(sampleLines, notes);
+      int? toggledStarIndex;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: UtaeTheme.lightTheme(),
+          home: Scaffold(
+            body: LyricsView(
+              lines: sampleLines,
+              timings: timings,
+              userNotes: notes,
+              layerConfig: LyricsLayerConfig.beginner,
+              activeLineIndex: 0,
+              selectedLineIndex: 0,
+              engineState: const AudioEngineState(
+                isReady: true,
+                position: Duration(milliseconds: 1500),
+                duration: Duration(milliseconds: 10000),
+              ),
+              pendingAbStartIndex: null,
+              onLineTap: (_) {},
+              onToggleSingleLoop: (_) {},
+              onSetAbPoint: (_) {},
+              onOpenLineDetail: (_) {},
+              onTokenTap: (_, __) {},
+              onToggleStarLine: (i) => toggledStarIndex = i,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final transWidget = tester.widget<Text>(find.text('仰望璀璨夜空'));
+      expect(transWidget.style?.fontSize, greaterThanOrEqualTo(16));
+      expect(transWidget.style?.fontWeight, FontWeight.w600);
+      expect(find.text('副歌前深吸一口气，尾音轻收'), findsOneWidget);
+      expect(find.text('已标星'), findsOneWidget);
+
+      await tester.tap(find.text('已标星'));
+      await tester.pump();
+      expect(toggledStarIndex, 0);
+    });
+
+    testWidgets(
+      'VocabCardSheet 在 360x640 小屏下渲染练唱批注区无溢出且回调正确触发',
+      (tester) async {
+        tester.view.physicalSize = const Size(360, 640);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        var vocabToggled = 0;
+        var breathToggled = 0;
+        String? savedReading;
+        String? savedRomaji;
+        var clearedReading = 0;
+
+        const token = TokenItem(
+          surface: '星',
+          reading: 'ほし',
+          romaji: 'hoshi',
+          startMs: 0,
+          endMs: 1000,
+          vocabId: 'v_hoshi',
+        );
+        const vocab = VocabItem(
+          lemma: '星',
+          reading: 'ほし',
+          pos: '名词',
+          meaningInContext: '星星、星辰',
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: UtaeTheme.lightTheme(),
+            home: Scaffold(
+              body: VocabCardSheet(
+                token: token,
+                vocab: vocab,
+                resolvedTtsPath: '/mock/word.opus',
+                onReplayTts: () {},
+                isInVocabBook: false,
+                onToggleVocabBook: () => vocabToggled++,
+                hasBreathMarkAfter: false,
+                onToggleBreathMark: () => breathToggled++,
+                onSaveReadingOverride: (r, rom) {
+                  savedReading = r;
+                  savedRomaji = rom;
+                },
+                onClearReadingOverride: () => clearedReading++,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(find.text('练唱批注'), findsOneWidget);
+        expect(find.text('加入生词本'), findsOneWidget);
+        expect(find.text('词后换气 V'), findsOneWidget);
+        expect(find.text('修改唱音'), findsOneWidget);
+
+        await tester.tap(find.text('加入生词本'));
+        await tester.pump();
+        expect(vocabToggled, 1);
+        expect(find.text('已收藏生词'), findsOneWidget);
+
+        await tester.tap(find.text('词后换气 V'));
+        await tester.pump();
+        expect(breathToggled, 1);
+        expect(find.text('已标换气 V'), findsOneWidget);
+
+        await tester.tap(find.text('修改唱音'));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+
+        await tester.enterText(
+          find.widgetWithText(TextField, '自定义假名读音（如 ほし）'),
+          'せい',
+        );
+        await tester.enterText(
+          find.widgetWithText(TextField, '自定义罗马音（可选）'),
+          'sei',
+        );
+        await tester.ensureVisible(find.text('保存唱音'));
+        await tester.tap(find.text('保存唱音'));
+        await tester.pumpAndSettle();
+
+        expect(savedReading, 'せい');
+        expect(savedRomaji, 'sei');
+        expect(find.text('已改唱音'), findsOneWidget);
+
+        await tester.tap(find.text('修改唱音'));
+        await tester.pumpAndSettle();
+        await tester.ensureVisible(find.text('恢复原读音'));
+        await tester.tap(find.text('恢复原读音'));
+        await tester.pumpAndSettle();
+        expect(clearedReading, 1);
+      },
+    );
+
+    testWidgets('LineDetailSheet 渲染标星与单句备注保存回调正确触发', (tester) async {
+      const sampleLine = LineItem(
+        id: 'L10',
+        startMs: 10000,
+        endMs: 14000,
+        original: '君の手を離さないように',
+        translationNatural: '为了不松开你的手',
+        grammarNotes: ['「〜ないように」表示否定目的。'],
+        ttsFile: 'tts/L10.opus',
+      );
+
+      var starToggled = 0;
+      String? savedMemo;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: UtaeTheme.lightTheme(),
+          home: Scaffold(
+            body: LineDetailSheet(
+              line: sampleLine,
+              resolvedLineTtsPath: '/mock/L10.opus',
+              onPlayLineTts: (_) {},
+              isStarred: false,
+              onToggleStar: () => starToggled++,
+              initialMemo: '原备注',
+              onSaveMemo: (m) => savedMemo = m,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byTooltip('收藏/取消难句'), findsOneWidget);
+      await tester.tap(find.byTooltip('收藏/取消难句'));
+      await tester.pump();
+      expect(starToggled, 1);
+
+      expect(find.text('个人练唱备注'), findsOneWidget);
+      await tester.enterText(find.byType(TextField), '此处转假声更轻松');
+      await tester.ensureVisible(find.text('保存备注'));
+      await tester.tap(find.text('保存备注'));
+      await tester.pumpAndSettle();
+
+      expect(savedMemo, '此处转假声更轻松');
+      expect(find.text('已保存备注'), findsOneWidget);
+    });
+  });
 }
