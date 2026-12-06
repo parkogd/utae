@@ -517,9 +517,21 @@ void main() {
       await tester.pump();
       expect(starToggled, 1);
 
+      await tester.scrollUntilVisible(
+        find.byType(TextField),
+        150,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
+
       expect(find.text('个人练唱备注'), findsOneWidget);
       await tester.enterText(find.byType(TextField), '此处转假声更轻松');
-      await tester.ensureVisible(find.text('保存备注'));
+      await tester.scrollUntilVisible(
+        find.text('保存备注'),
+        150,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
       await tester.tap(find.text('保存备注'));
       await tester.pumpAndSettle();
 
