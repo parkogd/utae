@@ -35,7 +35,7 @@ utae/
 │   │   ├── local_llm_analyzer.py # 本地大模型解析（Ollama/llama.cpp 服务或本地 GGUF 串行加载）
 │   │   ├── local_nlp_analyzer.py # 纯本地零 API 传统日语分词 + pykakasi + 离线词典解析
 │   │   ├── tts_generator.py      # 可插拔发音后端（edge-tts / sherpa-onnx 本地离线 / auto 自动降级）
-│   │   ├── upgrader.py           # 单轨升双轨 (--upgrade-audio) 与 NLP 升 AI (--upgrade-analysis) 无损升级
+│   │   ├── upgrader.py           # 单轨升双轨 (--upgrade-audio)、NLP 升 AI (--upgrade-analysis) 与无损重对轴 (--realign)
 │   │   ├── packager.py           # 组装歌曲目录（兼容双轨/单轨）、更新索引、导出/解包 .utae (ZIP)
 │   │   └── data/jmdict_mini.json # 内置轻量离线日语核心词典
 │   └── tests/
@@ -190,7 +190,7 @@ Utae_Data/
 - **两种 stdout 输出形态（客户端必须区分）**：
   - **单行 JSONL 进度流**：制歌 / 升级 / 导出 / 导入的进度与失败事件，每行一个紧凑 JSON 对象，逐行解析。
   - **多行缩进 JSON（整段 stdout 即一个 JSON 文档）**：`--probe`、`--check-config`、`--clean-models`，需等进程结束后整体 `json.loads`。
-- **统一失败事件**：`--upgrade-*`、`--export`、`--import-utae`、`--clean-models` 及批量制歌的未捕获异常，统一输出 `{"job_id": "...", "stage": "failed", "progress": 1.0, "message": "...", "error": "..."}` 并以退出码 `1` 结束。
+- **统一失败事件**：`--upgrade-*`、`--realign`、`--export`、`--import-utae`、`--clean-models` 及批量制歌的未捕获异常，统一输出 `{"job_id": "...", "stage": "failed", "progress": 1.0, "message": "...", "error": "..."}` 并以退出码 `1` 结束。
 - **升级完成事件**附带 `"notes_may_be_stale": true`：升级会重做时间轴 / 分词，`user_data/notes/` 中的绝对 `start_ms/end_ms` 覆写与 `token_index` 类覆写可能失效（引擎绝不改写 notes，由客户端提示用户复核）。
 - **开箱辅助与升级命令**：
   - `--probe`：硬件体检（NVIDIA GPU / DirectML / CPU / 内存 / 磁盘 / 本机 Ollama / 已装依赖组）并输出 5 套开箱预设推荐 JSON（返回字段见下方「`--probe` 返回字段表」）。
@@ -198,6 +198,7 @@ Utae_Data/
   - `--clean-models`：清理 `{data_dir}/models/` 外置模型缓存并输出释放空间统计。
   - `--upgrade-audio <song_id>`：将单轨歌曲无损升级为双轨精准对齐（移除 `original.opus`，绝不触碰 `user_data/notes/`）。
   - `--upgrade-analysis <song_id>`：将轻量 NLP 歌曲无损升级为 AI 深度翻译/词典（复用音轨与时间轴，绝不触碰 `user_data/notes/`）。
+  - `--realign <song_id>`：无损极速重新对轴。复用已有 `songs/{song_id}/` 中的音轨（双轨优先 `vocals.opus`，单轨使用 `original.opus`）、封面、歌词分词、翻译词典与 TTS 资产，跳过下载/人声分离/LLM/TTS，仅重新执行 Whisper 语音对齐并原位原子更新 `song_data.json` 与 `library_index.json`（绝不触碰 `user_data/notes/`，完成事件附带 `"notes_may_be_stale": true`）；`lite_single` 档位或 Whisper 无识别词时报错中断，不覆盖旧轴。
 - **三维度正交后端与显存串行调度**：
   - 音频后端 `audio_profile`：`local_cuda` | `local_directml` | `local_cpu` | `cloud_full` | `lite_single`。其中 `local_cpu` 是 100% 稳定兜底；`local_directml` 不会静默回退 CPU，且需用户自备「单波形输入 `[1, 2, samples]` → 波形输出」的 Demucs ONNX 模型（放入 `{data_dir}/models/onnx/`，含频谱双输入或需 STFT 预处理的模型不被支持，加载时会校验输入契约并给出明确报错）。`cloud_full` 的 Replicate 分离通过 Files API 上传音频（不再内联 base64）。
   - 文本解析后端 `analysis_profile`：`cloud_llm`（多厂商 OpenAI 兼容预设；`DEEPSEEK_*` 环境变量仅当最终 provider 为 `deepseek` 时生效，各厂商默认 `max_tokens` 见预设，可用 `deepseek.max_tokens` / `UTAE_LLM_MAX_TOKENS` 覆盖；未知 `UTAE_LLM_PROVIDER` 直接报错）| `local_llm`（**首选零编译方案：本机 Ollama**，`mode="openai_server"`；进阶：内置 GGUF 需 `--with-llm` 从 abetlen 预编译 CUDA 轮子源安装 llama-cpp-python，`--check-config` 会检查其 GPU offload 支持）| `local_nlp`（纯本地零 API 日语分词 + 离线词典）

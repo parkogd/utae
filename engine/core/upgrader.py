@@ -1,4 +1,4 @@
-"""无损升级能力：--upgrade-audio <song_id> 与 --upgrade-analysis <song_id>。
+"""无损升级与重对轴能力：--upgrade-audio / --upgrade-analysis / --realign <song_id>。
 
 严守动静分离红线：
 - 仅更新 {data_dir}/songs/{song_id}/ 与 library_index.json；
@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import shutil
 import tempfile
 from pathlib import Path
@@ -22,12 +23,13 @@ from core.aligner import (
     detect_lyrics_duration_mismatch,
     infer_alignment_quality,
 )
+from core.audio_utils import probe_audio_info
 from core.llm_analyzer import AnalysisBackend, CloudLLMAnalyzer
 from core.local_llm_analyzer import LocalLLMAnalyzer
 from core.local_nlp_analyzer import LocalNLPAnalyzer
 from core.lyrics_fetcher import RawLyricLine, TimedWord
 from core.models import EngineConfig, LineItem, SongData, VocabItem
-from core.packager import package_song
+from core.packager import package_song, update_library_index
 from core.progress import ProgressReporter
 from core.separator import SeparationBackend, create_separation_backend
 from core.tts_generator import (
@@ -410,3 +412,136 @@ async def upgrade_song_analysis(
         if owns_analyzer:
             backend.unload()
         shutil.rmtree(tmp_root, ignore_errors=True)
+
+
+async def realign_song(
+    song_id: str,
+    *,
+    data_dir: Path,
+    config: EngineConfig,
+    aligner: AlignmentBackend | None = None,
+    reporter: ProgressReporter | None = None,
+) -> Path:
+    """无损极速重新对轴：复用现有音轨与解析资产，仅重跑 Whisper 对齐并原位原子回写 song_data.json。"""
+    song_dir = data_dir / "songs" / song_id
+    song_json_path = song_dir / "song_data.json"
+    if not song_json_path.is_file():
+        raise FileNotFoundError(f"未找到指定歌曲包: {song_dir}")
+
+    if aligner is None and config.audio_profile == "lite_single":
+        raise RuntimeError(
+            "当前音频档位为 lite_single（未启用语音识别对齐后端），无法执行重新对轴。"
+            "请先在设置中切回 local_cuda / local_directml / local_cpu / cloud_full 档位后再试。"
+        )
+
+    song_data = SongData.model_validate_json(song_json_path.read_text(encoding="utf-8"))
+
+    vocals_path = song_dir / "vocals.opus"
+    original_path = song_dir / "original.opus"
+    is_single_fallback = False
+    if vocals_path.is_file():
+        target_audio = vocals_path
+    elif original_path.is_file():
+        target_audio = original_path
+        is_single_fallback = True
+    else:
+        raise FileNotFoundError(
+            f"歌曲 {song_id} 缺少可用音轨（未找到 vocals.opus 或 original.opus）。"
+        )
+
+    duration_ms = song_data.meta.duration_ms
+    try:
+        audio_info = await asyncio.to_thread(
+            probe_audio_info,
+            target_audio,
+            config.ffmpeg_path,
+        )
+        probed_ms = int(audio_info.get("duration_ms") or 0)
+        if probed_ms > 0:
+            duration_ms = probed_ms
+    except Exception:  # noqa: BLE001
+        logger.debug("探测音轨时长失败，回退使用 song_data.meta.duration_ms=%d", duration_ms)
+
+    owns_align = aligner is None
+    align_backend = aligner or create_alignment_backend(config)
+
+    try:
+        if reporter:
+            start_msg = (
+                f"正在基于单轨原曲 original.opus 对 {song_id} 重新执行 Whisper 语音对齐..."
+                if is_single_fallback
+                else f"正在基于纯人声轨 vocals.opus 对 {song_id} 重新执行 Whisper 语音对齐..."
+            )
+            reporter.emit("realign", "aligning", 0.10, start_msg)
+
+        whisper_words = await asyncio.to_thread(
+            align_backend.transcribe_vocals,
+            target_audio,
+            on_progress=(
+                (lambda r, m: reporter.emit("realign", "aligning", 0.15 + 0.65 * r, m))
+                if reporter
+                else None
+            ),
+        )
+
+        if not whisper_words:
+            raise RuntimeError(
+                "Whisper 未识别到有效人声词，已中止重对轴以保留原有时间轴（未覆盖 song_data.json）。"
+            )
+
+        was_estimated = song_data.meta.alignment_quality == "unaligned_estimate"
+        raw_lines = [
+            RawLyricLine(
+                text=ln.original,
+                start_ms=None if was_estimated else ln.start_ms,
+                end_ms=None if was_estimated else ln.end_ms,
+                translation=ln.translation_natural,
+            )
+            for ln in song_data.lines
+        ]
+        drafts, offset_ms = align_lines(raw_lines, whisper_words, duration_ms=duration_ms)
+        if len(drafts) != len(song_data.lines):
+            raise RuntimeError(
+                f"重对轴句数异常（预期 {len(song_data.lines)} 句，实际 {len(drafts)} 句），已中止以避免破坏原数据。"
+            )
+
+        for draft, line_item in zip(drafts, song_data.lines):
+            line_item.start_ms = draft.start_ms
+            line_item.end_ms = draft.end_ms
+            align_tokens_for_line(draft, line_item.tokens, whisper_words)
+
+        song_data.meta.duration_ms = duration_ms
+        song_data.meta.alignment_quality = infer_alignment_quality(
+            raw_lines,
+            whisper_words,
+            line_count=len(song_data.lines),
+        )
+        duration_check = detect_lyrics_duration_mismatch(drafts, duration_ms)
+        song_data.meta.lyrics_duration_mismatch = duration_check.lyrics_duration_mismatch
+        song_data.meta.lyrics_span_ms = duration_check.lyrics_span_ms
+
+        if reporter:
+            reporter.emit("realign", "packaging", 0.90, "正在原子更新歌曲时间轴与曲库索引...")
+
+        tmp_json = song_dir / "song_data.json.tmp"
+        tmp_json.write_text(song_data.model_dump_json(indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_json, song_json_path)
+        await asyncio.to_thread(update_library_index, data_dir, song_data)
+
+        if reporter:
+            reporter.emit(
+                "realign",
+                "completed",
+                1.0,
+                (
+                    f"重新对轴完成：{song_id}（质量：{song_data.meta.alignment_quality}，"
+                    f"Whisper 词数：{len(whisper_words)}，全局偏移修正：{offset_ms:+d}ms，"
+                    f"共 {len(song_data.lines)} 句）"
+                ),
+                song_id=song_id,
+                notes_may_be_stale=True,
+            )
+        return song_dir
+    finally:
+        if owns_align:
+            align_backend.unload()

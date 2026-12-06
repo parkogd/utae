@@ -707,5 +707,53 @@ Warning: "dangling quote in noise
       expect(streamCalls[2].args, containsAllInOrder(['--upgrade-analysis', 'song_001']));
       expect(streamCalls[2].args, isNot(contains('--lyrics')));
     });
+
+    test('realignSongStream passes --realign and preserves notesMayBeStale', () async {
+      final manualPy = p.join('E:', 'py', 'python.exe');
+      final manualDir = p.join('E:', 'engine');
+      final validFiles = <String>{
+        p.normalize(manualPy),
+        p.normalize(p.join(manualDir, 'main.py')),
+      };
+      final streamCalls = <({List<String> args, Duration? timeout})>[];
+
+      final runner = EngineRunner(
+        storage: storage,
+        isDesktopOverride: true,
+        initialManualPythonPath: manualPy,
+        initialManualEngineDir: manualDir,
+        fileExists: (path) => validFiles.contains(p.normalize(path)),
+        streamExecutor: (exe, args, {workingDirectory, environment, timeout}) async* {
+          streamCalls.add((args: List<String>.from(args), timeout: timeout));
+          yield const EngineProgressEvent(
+            jobId: 'realign',
+            stage: 'aligning',
+            progress: 0.4,
+            message: '正在重新执行 Whisper 语音对齐...',
+          );
+          yield const EngineProgressEvent(
+            jobId: 'realign',
+            stage: 'completed',
+            progress: 1.0,
+            message: '重新对轴完成',
+            songId: 'song_001',
+            notesMayBeStale: true,
+          );
+        },
+      );
+
+      final events =
+          await runner.realignSongStream(songId: 'song_001').toList();
+      expect(events.length, 2);
+      expect(events.last.isCompleted, isTrue);
+      expect(events.last.songId, 'song_001');
+      expect(events.last.notesMayBeStale, isTrue);
+      expect(streamCalls.length, 1);
+      expect(streamCalls.first.timeout, isNull);
+      expect(
+        streamCalls.first.args,
+        containsAllInOrder(['--realign', 'song_001']),
+      );
+    });
   });
 }

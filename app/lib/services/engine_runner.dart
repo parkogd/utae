@@ -918,6 +918,20 @@ class EngineRunner {
     return runStream(<String>['--upgrade-analysis', cleanId], timeout: timeout);
   }
 
+  /// 流式执行无损极速重新对轴（`--realign <song_id>`，默认不设超时）。
+  Stream<EngineProgressEvent> realignSongStream({
+    required String songId,
+    Duration? timeout,
+  }) {
+    final cleanId = songId.trim();
+    if (cleanId.isEmpty) {
+      return Stream<EngineProgressEvent>.error(
+        const EngineExecutionException('songId 不能为空'),
+      );
+    }
+    return runStream(<String>['--realign', cleanId], timeout: timeout);
+  }
+
   /// 导出单文件 `.utae` 分享包（`--export <song_id> --out <outputPath>`）。
   Future<EngineProgressEvent> exportUtae(
     String songId,

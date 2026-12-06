@@ -13,6 +13,7 @@ import 'settings_page.dart';
 
 enum _DesktopSongAction {
   exportUtae,
+  realign,
   upgradeAudio,
   upgradeAnalysis,
 }
@@ -208,6 +209,8 @@ class _LibraryPageState extends State<LibraryPage> {
     switch (action) {
       case _DesktopSongAction.exportUtae:
         await _exportSongUtae(entry);
+      case _DesktopSongAction.realign:
+        await _realignSong(entry);
       case _DesktopSongAction.upgradeAudio:
         await _upgradeSongAudio(entry);
       case _DesktopSongAction.upgradeAnalysis:
@@ -246,6 +249,31 @@ class _LibraryPageState extends State<LibraryPage> {
     } finally {
       if (mounted) {
         setState(() => _exporting = false);
+      }
+    }
+  }
+
+  Future<void> _realignSong(LibraryIndexEntry entry) async {
+    final runner = await _prepareDesktopRunner();
+    if (runner == null || !mounted) return;
+
+    final result = await EngineTaskDialog.show(
+      context,
+      title: '重新对轴 · ${entry.title}',
+      subtitle: '仅复用已有音轨与解析资产重跑语音对齐（数秒完成，不重下音频也不消耗 LLM 额度）',
+      runner: runner,
+      streamBuilder: () => runner.realignSongStream(songId: entry.songId),
+    );
+    if (!mounted) return;
+    if (result != null && result.succeeded) {
+      await _refreshLibrary();
+      if (!mounted) return;
+      if (result.notesMayBeStale) {
+        _showSnack(
+          '已完成重新对轴！若您此前对该曲设置过手动偏移或单句覆写，请进入练唱页点击「重置对齐」以体验新版自动对轴效果。',
+        );
+      } else {
+        _showSnack('《${entry.title}》已完成重新对轴');
       }
     }
   }
@@ -643,6 +671,15 @@ class _LibraryPageState extends State<LibraryPage> {
                         contentPadding: EdgeInsets.zero,
                         leading: Icon(Icons.ios_share_rounded, size: 20),
                         title: Text('导出 .utae 分享包'),
+                      ),
+                    ),
+                    const PopupMenuItem<_DesktopSongAction>(
+                      value: _DesktopSongAction.realign,
+                      child: ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        leading: Icon(Icons.sync_alt_rounded, size: 20),
+                        title: Text('重新对轴'),
                       ),
                     ),
                     if (!entry.isDualTrack)

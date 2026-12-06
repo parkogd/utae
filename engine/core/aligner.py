@@ -638,6 +638,165 @@ def _collect_whisper_text_in_window(
     return "".join(picked).strip()
 
 
+def _align_plain_lines_with_whisper(
+    lyric_lines: list[RawLyricLine],
+    whisper_words: list[WhisperWord],
+    duration_ms: int,
+    weights: list[float],
+) -> list[tuple[int, int]] | None:
+    """用整曲规范化字符时间网格对无时间戳纯文本歌词做单调强制对齐。
+
+    对命中字符覆盖率较高的行直接锚定真实起止时间；未命中行在前后锚点之间按拍数权重平滑插值。
+    若整体匹配覆盖率过低，返回 None 交由调用方回退权重铺满策略。
+    """
+    if not lyric_lines or not whisper_words:
+        return None
+
+    best_anchors: list[tuple[int, int] | None] | None = None
+    best_matched_chars = 0
+    best_stream_len = 0
+    best_anchored_count = 0
+
+    for use_kakasi in (False, True):
+        if use_kakasi and _get_kakasi() is None:
+            continue
+        grid_text, grid_times = _build_char_time_grid(whisper_words, use_kakasi=use_kakasi)
+        if not grid_text or not grid_times:
+            continue
+
+        line_spans: list[tuple[int, int]] = []
+        parts: list[str] = []
+        cursor = 0
+        for ln in lyric_lines:
+            norm = _to_hiragana_norm(ln.text) if use_kakasi else _normalize_text(ln.text)
+            parts.append(norm)
+            line_spans.append((cursor, cursor + len(norm)))
+            cursor += len(norm)
+
+        line_stream = "".join(parts)
+        if not line_stream:
+            continue
+
+        char_map: list[int | None] = [None] * len(line_stream)
+        for block in difflib.SequenceMatcher(None, line_stream, grid_text, autojunk=False).get_matching_blocks():
+            if block.size <= 0:
+                continue
+            for offset in range(block.size):
+                char_map[block.a + offset] = block.b + offset
+
+        anchors: list[tuple[int, int] | None] = []
+        matched_chars = 0
+        anchored_count = 0
+        for a_start, a_end in line_spans:
+            line_len = a_end - a_start
+            if line_len <= 0:
+                anchors.append(None)
+                continue
+            hits = [char_map[pos] for pos in range(a_start, a_end) if char_map[pos] is not None]
+            row_cov = len(hits) / line_len
+            if hits and (
+                (len(hits) >= 2 and row_cov >= 0.40)
+                or (line_len <= 2 and len(hits) == line_len)
+            ):
+                first_g = min(hits)
+                last_g = max(hits)
+                s_ms = grid_times[first_g][0]
+                e_ms = max(s_ms, grid_times[last_g][1])
+                anchors.append((s_ms, e_ms))
+                matched_chars += len(hits)
+                anchored_count += 1
+            else:
+                anchors.append(None)
+
+        if matched_chars > best_matched_chars or (
+            matched_chars == best_matched_chars and anchored_count > best_anchored_count
+        ):
+            best_anchors = anchors
+            best_matched_chars = matched_chars
+            best_stream_len = len(line_stream)
+            best_anchored_count = anchored_count
+
+    if (
+        best_anchors is None
+        or best_anchored_count == 0
+        or best_stream_len <= 0
+        or (best_matched_chars / best_stream_len) < 0.25
+    ):
+        return None
+
+    safe_max = duration_ms if duration_ms > 0 else max(whisper_words[-1].end_ms, 1000)
+
+    # 1. 对已命中锚点做边界钳位与严格单调保护
+    norm_anchors: list[tuple[int, int] | None] = []
+    prev_end = 0
+    for anc in best_anchors:
+        if anc is None:
+            norm_anchors.append(None)
+        else:
+            s = max(prev_end, min(safe_max, int(anc[0])))
+            e = max(s, min(safe_max, int(anc[1])))
+            norm_anchors.append((s, e))
+            prev_end = e
+
+    n = len(lyric_lines)
+    intervals: list[tuple[int, int]] = [(0, 0)] * n
+    for idx, anc in enumerate(norm_anchors):
+        if anc is not None:
+            intervals[idx] = anc
+
+    # 2. 对未命中连续行段在前后锚点之间按拍数权重平滑插值
+    i = 0
+    while i < n:
+        if norm_anchors[i] is not None:
+            i += 1
+            continue
+        seg_l = i
+        while i < n and norm_anchors[i] is None:
+            i += 1
+        seg_r = i - 1
+
+        if seg_r == n - 1:
+            right_ms = min(safe_max, max(whisper_words[-1].end_ms, 0))
+        else:
+            right_ms = intervals[seg_r + 1][0]
+
+        if seg_l == 0:
+            left_ms = min(max(0, whisper_words[0].start_ms), right_ms)
+        else:
+            left_ms = intervals[seg_l - 1][1]
+
+        right_ms = max(left_ms, right_ms)
+        seg_weights = weights[seg_l : seg_r + 1]
+        seg_total_w = sum(seg_weights) or 1.0
+        seg_span = right_ms - left_ms
+        seg_cursor = float(left_ms)
+        seg_prev_end = left_ms
+        seg_last = seg_r - seg_l
+        for offset, w in enumerate(seg_weights):
+            dur = seg_span * (w / seg_total_w)
+            s_ms = max(seg_prev_end, min(right_ms, int(round(seg_cursor))))
+            if offset == seg_last:
+                e_ms = max(s_ms, right_ms)
+            else:
+                e_ms = max(s_ms, min(right_ms, int(round(seg_cursor + dur))))
+            intervals[seg_l + offset] = (s_ms, e_ms)
+            seg_prev_end = e_ms
+            seg_cursor += dur
+
+    # 3. 最终单调与非零时长微保底（不突破下句起点与 safe_max）
+    for idx in range(n):
+        s_ms, e_ms = intervals[idx]
+        if idx > 0 and s_ms < intervals[idx - 1][1]:
+            s_ms = intervals[idx - 1][1]
+        if e_ms <= s_ms:
+            next_limit = intervals[idx + 1][0] if idx + 1 < n else safe_max
+            upper = min(safe_max, next_limit)
+            e_ms = min(upper, s_ms + 300) if upper > s_ms else s_ms
+        intervals[idx] = (s_ms, max(s_ms, e_ms))
+
+    return intervals
+
+
 def align_lines(
     lyric_lines: list[RawLyricLine],
     whisper_words: list[WhisperWord],
@@ -748,9 +907,34 @@ def align_lines(
                 _clamp_yrc_words_to_line(cur)
         return drafts, offset_ms
 
-    # 情况 2：无时间戳纯文本歌词，按日语假名拍数权重映射到活跃语音区间或全曲占位区间
+    # 情况 2：无时间戳纯文本歌词，优先借 Whisper 整曲字符网格做真实逐句强制对齐，
+    # 覆盖率不足时回退按日语假名拍数权重映射到活跃语音区间或全曲占位区间
     weights = [_estimate_mora_weight(ln.text) for ln in lyric_lines]
     total_w = sum(weights) or 1.0
+
+    if whisper_words:
+        anchored_intervals = _align_plain_lines_with_whisper(
+            lyric_lines,
+            whisper_words,
+            duration_ms,
+            weights,
+        )
+        if anchored_intervals is not None:
+            drafts = []
+            for idx, (ln, (s_ms, e_ms)) in enumerate(zip(lyric_lines, anchored_intervals), start=1):
+                heard = _collect_whisper_text_in_window(whisper_words, s_ms, e_ms)
+                drafts.append(
+                    AlignedLineDraft(
+                        id=f"l_{idx:03d}",
+                        start_ms=s_ms,
+                        end_ms=e_ms,
+                        original=ln.text,
+                        whisper_heard=heard,
+                        reference_translation=ln.translation,
+                        ruby_hints=list(ln.ruby_hints),
+                    )
+                )
+            return drafts, 0
 
     if whisper_words:
         vocal_start = whisper_words[0].start_ms

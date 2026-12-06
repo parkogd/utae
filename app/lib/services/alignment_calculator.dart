@@ -267,12 +267,29 @@ class AlignmentCalculator {
     if (cascade) {
       if (existingIdx >= 0) {
         final existing = updatedOverrides[existingIdx];
-        updatedOverrides[existingIdx] = existing.copyWith(
-          cascadeDeltaMs: existing.cascadeDeltaMs + delta,
-          clearStartMs: true,
-          clearEndMs: true,
-          source: 'cascade',
-        );
+        final oldStart = existing.startMs;
+        final oldEnd = existing.endMs;
+        if (oldStart != null || oldEnd != null) {
+          final int? nextStart = oldStart != null
+              ? ((oldStart + delta) < 0 ? 0 : (oldStart + delta))
+              : null;
+          final int? nextEnd = oldEnd != null
+              ? ((oldEnd + delta) < (nextStart ?? 0)
+                  ? (nextStart ?? 0)
+                  : (oldEnd + delta))
+              : null;
+          updatedOverrides[existingIdx] = existing.copyWith(
+            cascadeDeltaMs: existing.cascadeDeltaMs + delta,
+            startMs: nextStart,
+            endMs: nextEnd,
+            source: 'cascade',
+          );
+        } else {
+          updatedOverrides[existingIdx] = existing.copyWith(
+            cascadeDeltaMs: existing.cascadeDeltaMs + delta,
+            source: 'cascade',
+          );
+        }
       } else {
         updatedOverrides.add(
           LineTimeOverride(

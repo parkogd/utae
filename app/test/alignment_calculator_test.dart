@@ -365,5 +365,41 @@ void main() {
       expect(timings[1].tokenTimings[1].effectiveStartMs, 5750);
       expect(timings[1].tokenTimings[1].effectiveEndMs, 7500);
     });
+
+    test('已有绝对覆写的句子调用 cascade 对齐时保留原句长并同步平移本句与后续句子', () {
+      // l_002 原本为 4000..6000，用户曾对其手动设置绝对覆写 5000..7000（句长 2000ms）
+      const notesWithAbsOverride = UserNotes(
+        songId: 's_cascade_abs',
+        updatedAt: '2026-12-06T00:00:00Z',
+        lineTimeOverrides: [
+          LineTimeOverride(
+            lineId: 'l_002',
+            startMs: 5000,
+            endMs: 7000,
+            source: 'manual',
+          ),
+        ],
+      );
+
+      // 再次以 cascade=true 将 l_002 对齐到 4600ms（delta = 4600 - 5000 = -400ms）
+      final updated = AlignmentCalculator.alignLineToPosition(
+        lines: sampleLines,
+        currentNotes: notesWithAbsOverride,
+        lineIndex: 1,
+        targetPositionMs: 4600,
+        cascade: true,
+      );
+
+      final timings = AlignmentCalculator.compute(sampleLines, updated);
+      // l_001 不受影响
+      expect(timings[0].effectiveStartMs, 1000);
+      expect(timings[0].effectiveEndMs, 3000);
+      // l_002 精确落在 4600..6600（原 2000ms 句长保留）
+      expect(timings[1].effectiveStartMs, 4600);
+      expect(timings[1].effectiveEndMs, 6600);
+      // l_003（原 7000..9000）同步前移 -400ms -> 6600..8600
+      expect(timings[2].effectiveStartMs, 6600);
+      expect(timings[2].effectiveEndMs, 8600);
+    });
   });
 }

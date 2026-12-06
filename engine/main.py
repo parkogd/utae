@@ -60,7 +60,7 @@ from core.probe import check_config_and_env, probe_hardware_and_presets
 from core.progress import ProgressReporter, setup_logging
 from core.separator import DemucsSeparator, SeparationBackend, create_separation_backend
 from core.tts_generator import generate_tts_assets, sync_tts_file_fields
-from core.upgrader import upgrade_song_analysis, upgrade_song_audio
+from core.upgrader import realign_song, upgrade_song_analysis, upgrade_song_audio
 
 logger = logging.getLogger(__name__)
 
@@ -498,9 +498,15 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--duration-sec", type=float, default=None, help="配合 --search-lyrics：目标音频时长（秒），用于片段错版预警")
     parser.add_argument("--limit", type=int, default=10, help="配合 --search-lyrics：最多返回的候选歌词条数（默认 10）")
 
-    # 无损升级命令
+    # 无损升级与重对轴命令
     parser.add_argument("--upgrade-audio", default="", help="将指定 song_id 从单轨无损升级为双轨精准对齐")
     parser.add_argument("--upgrade-analysis", default="", help="将指定 song_id 无损升级为当前分析档位（如 AI 深度解析）")
+    parser.add_argument(
+        "--realign",
+        default="",
+        metavar="SONG_ID",
+        help="无损极速重新对轴：复用已有音轨与解析资产，仅重跑 Whisper 语音对齐并原位原子更新 song_data.json",
+    )
 
     # 档位临时覆盖参数
     parser.add_argument(
@@ -785,6 +791,20 @@ def _main_impl(argv: list[str] | None, out: TextIO) -> int:
 
         return _run_tool(reporter, "upgrade_analysis", _up_analysis)
 
+    if args.realign:
+        def _realign() -> int:
+            asyncio.run(
+                realign_song(
+                    args.realign,
+                    data_dir=data_dir,
+                    config=config,
+                    reporter=reporter,
+                )
+            )
+            return 0
+
+        return _run_tool(reporter, "realign", _realign)
+
     jobs: list[JobSpec]
     if args.jobs:
         try:
@@ -809,7 +829,7 @@ def _main_impl(argv: list[str] | None, out: TextIO) -> int:
         ]
     else:
         parser.error(
-            "请指定 --jobs / --url / --audio，或使用 --probe / --check-config / --clean-models / --search-lyrics / --upgrade-audio / --upgrade-analysis / --export / --import-utae。"
+            "请指定 --jobs / --url / --audio，或使用 --probe / --check-config / --clean-models / --search-lyrics / --upgrade-audio / --upgrade-analysis / --realign / --export / --import-utae。"
         )
         return 2
 

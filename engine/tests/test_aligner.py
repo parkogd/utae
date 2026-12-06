@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import io
+import json
 from pathlib import Path
+
+import pytest
 
 from core.aligner import (
     AlignedLineDraft,
@@ -17,7 +21,8 @@ from core.aligner import (
 )
 from core.lyrics_fetcher import RawLyricLine, TimedWord
 from core.models import EngineConfig, LineItem, SongData, SongMeta, TokenItem, VocabItem
-from core.upgrader import upgrade_song_analysis
+from core.progress import ProgressReporter
+from core.upgrader import realign_song, upgrade_song_analysis
 
 
 def test_estimate_mv_offset_eliminates_5s_intro() -> None:
@@ -423,3 +428,267 @@ def test_upgrade_song_analysis_preserves_non_uniform_token_timing(tmp_path: Path
     assert toks[2].start_ms == 13_500
     assert toks[3].end_ms == 14_000
     assert (toks[1].end_ms - toks[1].start_ms) > (toks[0].end_ms - toks[0].start_ms) * 5
+
+
+def test_realign_song_dual_track_lossless_and_preserves_assets(tmp_path: Path) -> None:
+    """realign_song 对双轨歌包无损重对轴：保留音轨/封面/TTS/notes，修正句轴与非均匀 token 轴并标记 notes_may_be_stale。"""
+    song_id = "song_realign_dual"
+    song_dir = tmp_path / "songs" / song_id
+    tts_dir = song_dir / "tts"
+    notes_dir = tmp_path / "user_data" / "notes"
+    tts_dir.mkdir(parents=True)
+    notes_dir.mkdir(parents=True)
+
+    vocals_bytes = b"OggS_vocals_payload"
+    inst_bytes = b"OggS_instrumental_payload"
+    cover_bytes = b"\xff\xd8\xff\xe0_cover_jpg"
+    line_tts_bytes = b"OggS_line_tts"
+    vocab_tts_bytes = b"OggS_vocab_tts"
+    notes_text = json.dumps(
+        {"song_id": song_id, "lyrics_offset_ms": 250, "starred_lines": ["l_001"]},
+        ensure_ascii=False,
+    )
+
+    (song_dir / "vocals.opus").write_bytes(vocals_bytes)
+    (song_dir / "instrumental.opus").write_bytes(inst_bytes)
+    (song_dir / "cover.jpg").write_bytes(cover_bytes)
+    (tts_dir / "l_001.opus").write_bytes(line_tts_bytes)
+    (tts_dir / "v_001.opus").write_bytes(vocab_tts_bytes)
+    notes_path = notes_dir / f"{song_id}.json"
+    notes_path.write_text(notes_text, encoding="utf-8")
+
+    # 构造旧歌包：整体比真实人声早 4000ms，且 token 为均匀平分轴
+    old_song = SongData(
+        schema_version=1,
+        song_id=song_id,
+        meta=SongMeta(
+            title="夜に駆ける",
+            artist="YOASOBI",
+            duration_ms=40_000,
+            source_url="https://example.com/bv",
+            lyrics_source="netease",
+            audio_mode="dual",
+            audio_profile="local_cuda",
+            analysis_profile="cloud_llm",
+            alignment_quality="synced_lyrics",
+        ),
+        lines=[
+            LineItem(
+                id="l_001",
+                start_ms=10_000,
+                end_ms=14_000,
+                original="さくらひらりまいちる",
+                translation_natural="樱花翩翩飘落",
+                translation_literal="樱花轻轻飞散",
+                tts_file="tts/l_001.opus",
+                tokens=[
+                    TokenItem(surface="さくら", reading="さくら", romaji="sakura", start_ms=10_000, end_ms=11_333, vocab_id="v_001"),
+                    TokenItem(surface="ひらり", reading="ひらり", romaji="hirari", start_ms=11_333, end_ms=12_666),
+                    TokenItem(surface="まいちる", reading="まいちる", romaji="maichiru", start_ms=12_666, end_ms=14_000),
+                ],
+            ),
+            LineItem(
+                id="l_002",
+                start_ms=15_000,
+                end_ms=19_000,
+                original="よるをこえてゆこう",
+                translation_natural="跨越黑夜前行",
+                translation_literal="越过夜晚走吧",
+                tts_file="",
+                tokens=[
+                    TokenItem(surface="よるを", reading="よるを", romaji="yoruwo", start_ms=15_000, end_ms=17_000),
+                    TokenItem(surface="こえてゆこう", reading="こえてゆこう", romaji="koeteyukou", start_ms=17_000, end_ms=19_000),
+                ],
+            ),
+        ],
+        vocab={
+            "v_001": VocabItem(
+                lemma="桜",
+                reading="さくら",
+                pos="名词",
+                meaning_in_context="樱花",
+                tts_file="tts/v_001.opus",
+            )
+        },
+    )
+    (song_dir / "song_data.json").write_text(old_song.model_dump_json(indent=2), encoding="utf-8")
+
+    class _StubAligner:
+        uses_gpu_vram = False
+
+        def transcribe_vocals(self, vocals_audio, *, language="ja", on_progress=None):
+            assert Path(vocals_audio).name == "vocals.opus"
+            if on_progress:
+                on_progress(1.0, "ok")
+            return [
+                WhisperWord(text="さくら", start_ms=14_000, end_ms=14_350),
+                WhisperWord(text="ひらり", start_ms=14_400, end_ms=17_200),
+                WhisperWord(text="まいちる", start_ms=17_250, end_ms=18_000),
+                WhisperWord(text="よるを", start_ms=19_000, end_ms=20_200),
+                WhisperWord(text="こえてゆこう", start_ms=20_300, end_ms=23_000),
+            ]
+
+        def unload(self) -> None:
+            return None
+
+    stream = io.StringIO()
+    reporter = ProgressReporter(stream=stream)
+    cfg = EngineConfig(audio_profile="local_cuda")
+
+    asyncio.run(
+        realign_song(
+            song_id,
+            data_dir=tmp_path,
+            config=cfg,
+            aligner=_StubAligner(),
+            reporter=reporter,
+        )
+    )
+
+    # 1. 所有静态资产与个人笔记原封不动
+    assert (song_dir / "vocals.opus").read_bytes() == vocals_bytes
+    assert (song_dir / "instrumental.opus").read_bytes() == inst_bytes
+    assert (song_dir / "cover.jpg").read_bytes() == cover_bytes
+    assert (tts_dir / "l_001.opus").read_bytes() == line_tts_bytes
+    assert (tts_dir / "v_001.opus").read_bytes() == vocab_tts_bytes
+    assert notes_path.read_text(encoding="utf-8") == notes_text
+
+    # 2. song_data.json 句轴与 token 轴被修正为贴近 Whisper，且 meta 非对齐字段未变
+    realigned = SongData.model_validate_json((song_dir / "song_data.json").read_text(encoding="utf-8"))
+    assert realigned.meta.audio_mode == "dual"
+    assert realigned.meta.audio_profile == "local_cuda"
+    assert realigned.meta.analysis_profile == "cloud_llm"
+    assert realigned.meta.lyrics_source == "netease"
+    assert realigned.meta.alignment_quality == "aligned"
+    assert realigned.lines[0].tts_file == "tts/l_001.opus"
+    assert realigned.vocab["v_001"].tts_file == "tts/v_001.opus"
+
+    assert 13_800 <= realigned.lines[0].start_ms <= 14_200
+    toks0 = realigned.lines[0].tokens
+    assert toks0[0].start_ms == 14_000 and toks0[0].end_ms == 14_350
+    assert toks0[1].start_ms == 14_400 and toks0[1].end_ms == 17_200
+    assert toks0[2].start_ms == 17_250 and toks0[2].end_ms == 18_000
+
+    # 3. 曲库索引已更新，且 completed 事件带 notes_may_be_stale=True
+    assert (tmp_path / "library_index.json").is_file()
+    events = [json.loads(line) for line in stream.getvalue().splitlines() if line.strip()]
+    completed = [e for e in events if e.get("stage") == "completed"]
+    assert len(completed) == 1
+    assert completed[0]["song_id"] == song_id
+    assert completed[0]["notes_may_be_stale"] is True
+
+
+def test_realign_song_rejects_lite_single_without_modifying_song_data(tmp_path: Path) -> None:
+    """lite_single 档位下 realign_song 应直接报错且不修改原 song_data.json。"""
+    song_id = "song_realign_lite"
+    song_dir = tmp_path / "songs" / song_id
+    song_dir.mkdir(parents=True)
+    (song_dir / "original.opus").write_bytes(b"OggS_single")
+
+    old_song = SongData(
+        schema_version=1,
+        song_id=song_id,
+        meta=SongMeta(
+            title="テスト",
+            artist="歌手",
+            duration_ms=10_000,
+            source_url="",
+            lyrics_source="manual",
+            audio_mode="single",
+            audio_profile="lite_single",
+            analysis_profile="local_nlp",
+            alignment_quality="unaligned_estimate",
+        ),
+        lines=[LineItem(id="l_001", start_ms=500, end_ms=4000, original="さくら", tokens=[])],
+        vocab={},
+    )
+    original_json = old_song.model_dump_json(indent=2)
+    (song_dir / "song_data.json").write_text(original_json, encoding="utf-8")
+
+    cfg = EngineConfig(audio_profile="lite_single")
+    with pytest.raises(RuntimeError, match="lite_single"):
+        asyncio.run(realign_song(song_id, data_dir=tmp_path, config=cfg))
+
+    assert (song_dir / "song_data.json").read_text(encoding="utf-8") == original_json
+
+
+def test_realign_song_aborts_on_empty_whisper_words(tmp_path: Path) -> None:
+    """Whisper 返回空词列表时 realign_song 应报错中止且绝不覆盖原 song_data.json。"""
+    song_id = "song_realign_empty"
+    song_dir = tmp_path / "songs" / song_id
+    song_dir.mkdir(parents=True)
+    (song_dir / "vocals.opus").write_bytes(b"OggS_vocals")
+
+    old_song = SongData(
+        schema_version=1,
+        song_id=song_id,
+        meta=SongMeta(
+            title="テスト",
+            artist="歌手",
+            duration_ms=15_000,
+            source_url="",
+            lyrics_source="netease",
+            audio_mode="dual",
+            audio_profile="local_cuda",
+            analysis_profile="cloud_llm",
+            alignment_quality="synced_lyrics",
+        ),
+        lines=[LineItem(id="l_001", start_ms=2000, end_ms=5000, original="さくら", tokens=[])],
+        vocab={},
+    )
+    original_json = old_song.model_dump_json(indent=2)
+    (song_dir / "song_data.json").write_text(original_json, encoding="utf-8")
+
+    class _EmptyAligner:
+        uses_gpu_vram = False
+
+        def transcribe_vocals(self, vocals_audio, *, language="ja", on_progress=None):
+            return []
+
+        def unload(self) -> None:
+            return None
+
+    cfg = EngineConfig(audio_profile="local_cuda")
+    with pytest.raises(RuntimeError, match="未识别到有效人声词"):
+        asyncio.run(
+            realign_song(
+                song_id,
+                data_dir=tmp_path,
+                config=cfg,
+                aligner=_EmptyAligner(),
+            )
+        )
+
+    assert (song_dir / "song_data.json").read_text(encoding="utf-8") == original_json
+
+
+def test_align_plain_text_lyrics_anchors_uneven_whisper_windows() -> None:
+    """无时间戳纯文本歌词在 Whisper 词流充足时，应锚定真实非均匀唱词窗口而非盲目均摊。"""
+    lyrics = [
+        RawLyricLine(text="さくらひらりまいちる"),
+        RawLyricLine(text="きみのなまえをよぶよ"),
+        RawLyricLine(text="あさやけのそらへかけだす"),
+    ]
+    # 第 1 句在 5s..8s，中间有 18s 间奏，第 2 句在 26s..29s，第 3 句在 30s..34s
+    whisper_words = [
+        WhisperWord(text="さくら", start_ms=5_000, end_ms=6_000),
+        WhisperWord(text="ひらり", start_ms=6_100, end_ms=7_000),
+        WhisperWord(text="まいちる", start_ms=7_100, end_ms=8_000),
+        WhisperWord(text="きみのなまえを", start_ms=26_000, end_ms=27_800),
+        WhisperWord(text="よぶよ", start_ms=27_900, end_ms=29_000),
+        WhisperWord(text="あさやけのそらへ", start_ms=30_000, end_ms=32_500),
+        WhisperWord(text="かけだす", start_ms=32_600, end_ms=34_000),
+    ]
+
+    drafts, offset = align_lines(lyrics, whisper_words, duration_ms=45_000)
+    assert offset == 0
+    assert len(drafts) == 3
+    # 若盲目均摊到 5s..34s，第 1 句会拖到 ~14s、第 2 句会在 ~14s..23s；
+    # 真实强制对齐后应精准锚定在各自的真实窗口
+    assert drafts[0].start_ms == 5_000
+    assert drafts[0].end_ms == 8_000
+    assert drafts[1].start_ms == 26_000
+    assert drafts[1].end_ms == 29_000
+    assert drafts[2].start_ms == 30_000
+    assert drafts[2].end_ms == 34_000
+    assert drafts[0].end_ms <= drafts[1].start_ms <= drafts[1].end_ms <= drafts[2].start_ms <= drafts[2].end_ms
