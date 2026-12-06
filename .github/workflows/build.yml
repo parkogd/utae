@@ -98,12 +98,58 @@ jobs:
       - name: Assemble Utae-Windows-Portable.zip
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $stage = Join-Path $PWD "Utae-Windows-Portable"
           if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
           New-Item -ItemType Directory -Path $stage | Out-Null
 
           # 1. 复制 Flutter Release 运行时与 utae.exe
           Copy-Item -Path "app/build/windows/x64/runner/Release/*" -Destination $stage -Recurse -Force
+
+          # 1.5 随包内置 VC++ (x64) App-Local 核心运行库（解决纯裸机/Windows 沙盒缺少 VCRUNTIME140_1.dll 报错）
+          $crtSourceDir = Get-ChildItem -Path "C:\Program Files\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC14*.CRT" -Directory -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          $copiedCrtDlls = @()
+          if ($crtSourceDir) {
+            Write-Host "Found VS VC++ Redist CRT directory: $($crtSourceDir.FullName)"
+            $crtFiles = Get-ChildItem -Path $crtSourceDir.FullName -Filter "*.dll" -File
+            foreach ($dll in $crtFiles) {
+              Copy-Item -Path $dll.FullName -Destination $stage -Force
+              $copiedCrtDlls += $dll.Name
+            }
+          } else {
+            Write-Host "VS VC++ Redist CRT directory not found, falling back to C:\Windows\System32..."
+            $fallbackDlls = @(
+              "vcruntime140.dll",
+              "vcruntime140_1.dll",
+              "msvcp140.dll",
+              "msvcp140_1.dll",
+              "msvcp140_2.dll",
+              "concrt140.dll"
+            )
+            foreach ($dllName in $fallbackDlls) {
+              $srcDll = Join-Path "C:\Windows\System32" $dllName
+              if (Test-Path $srcDll) {
+                Copy-Item -Path $srcDll -Destination $stage -Force
+                $copiedCrtDlls += $dllName
+              }
+            }
+          }
+
+          $requiredCrtDlls = @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")
+          foreach ($reqDll in $requiredCrtDlls) {
+            $destDll = Join-Path $stage $reqDll
+            if (-not (Test-Path $destDll)) {
+              throw "Missing required VC++ runtime DLL in staging directory: $reqDll"
+            }
+          }
+
+          Write-Host "Bundled VC++ CRT DLLs in staging directory:"
+          foreach ($dllName in ($copiedCrtDlls | Sort-Object -Unique)) {
+            $bundledFile = Get-Item -Path (Join-Path $stage $dllName)
+            Write-Host ("  - {0} ({1:N0} bytes)" -f $bundledFile.Name, $bundledFile.Length)
+          }
 
           # 2. 复制精简 engine/ 源码与初始化脚本（严格排除 .venv、缓存与密钥）
           $engineDest = Join-Path $stage "engine"
