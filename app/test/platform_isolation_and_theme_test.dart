@@ -484,9 +484,22 @@ void main() {
         expect(find.text('约 3.5～4 GB'), findsOneWidget);
         expect(find.text('约 480 MB'), findsOneWidget);
         expect(find.text('约 100 MB'), findsOneWidget);
-        expect(find.byKey(const Key('env_install_dir_section')), findsOneWidget);
-        expect(find.text('制歌环境存放位置'), findsOneWidget);
-        expect(find.text('更改位置'), findsOneWidget);
+        final envDirSection = find.byKey(const Key('env_install_dir_section'));
+        expect(envDirSection, findsOneWidget);
+        expect(
+          find.descendant(
+            of: envDirSection,
+            matching: find.text('制歌环境存放位置'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: envDirSection,
+            matching: find.text('更改位置'),
+          ),
+          findsOneWidget,
+        );
 
         expect(
           find.descendant(
