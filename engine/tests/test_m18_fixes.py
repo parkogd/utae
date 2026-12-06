@@ -1179,3 +1179,102 @@ def test_vocal_aligner_offline_cache_and_modelscope_fallback(
     assert calls_b[1][0] == "small" and "local_files_only" not in calls_b[1][1]
     # 3) 魔搭兜底下载后纯离线加载
     assert calls_b[2][0] == str(fallback_dir) and calls_b[2][1].get("local_files_only") is True
+
+
+# ---------------------------------------------------------------------------
+# 12. 语种自动判定与防前段飞跳护栏回归测试
+# ---------------------------------------------------------------------------
+
+
+def test_detect_lyrics_whisper_language_ja_en_auto() -> None:
+    """含日文假名返回 'ja'，纯英文返回 'en'，纯中文返回 None（自动检测）。"""
+    from core.aligner import detect_lyrics_whisper_language
+    from core.lyrics_fetcher import RawLyricLine
+
+    ja_lines = [RawLyricLine(text="夜に駆ける夢を見て")]
+    en_lines = [
+        RawLyricLine(text="Never gonna give you up"),
+        RawLyricLine(text="Never gonna let you down"),
+    ]
+    zh_lines = [
+        RawLyricLine(text="夜空中最亮的星"),
+        RawLyricLine(text="请照亮我前行"),
+    ]
+
+    assert detect_lyrics_whisper_language(ja_lines) == "ja"
+    assert detect_lyrics_whisper_language(en_lines) == "en"
+    assert detect_lyrics_whisper_language(zh_lines) is None
+
+
+def test_lrc_catastrophic_chorus_drift_falls_back_safely() -> None:
+    """LRC 前半段未命中且仅高潮命中少数句时，灾难性错锚护栏必须生效，第 1 句不得被推飞到高潮。"""
+    from core.aligner import WhisperWord, align_lines
+    from core.lyrics_fetcher import RawLyricLine
+
+    lyric_lines = [
+        # 前 5 句：5s~25s
+        RawLyricLine(text="あいうえおかきくけこ", start_ms=5_000, end_ms=9_000),
+        RawLyricLine(text="さしすせそたちつてと", start_ms=9_000, end_ms=13_000),
+        RawLyricLine(text="なにぬねのはひふへほ", start_ms=13_000, end_ms=17_000),
+        RawLyricLine(text="まみむめもやゆよらり", start_ms=17_000, end_ms=21_000),
+        RawLyricLine(text="るれろわをんがぎぐげ", start_ms=21_000, end_ms=25_000),
+        # 后 5 句高潮：90s~115s
+        RawLyricLine(text="さびのいちばんめのうた", start_ms=90_000, end_ms=95_000),
+        RawLyricLine(text="さびのにばんめのうた", start_ms=95_000, end_ms=100_000),
+        RawLyricLine(text="さびのさんばんめのうた", start_ms=100_000, end_ms=105_000),
+        RawLyricLine(text="さびのよんばんめのうた", start_ms=105_000, end_ms=110_000),
+        RawLyricLine(text="さびのごばんめのうた", start_ms=110_000, end_ms=115_000),
+    ]
+    # 模拟前半段完全不匹配，高潮前存在紧邻噪声词且仅高潮命中 3 句
+    whisper_words = [
+        WhisperWord(text="zzzzz", start_ms=88_000, end_ms=89_500),
+        WhisperWord(text="さびのいちばんめのうた", start_ms=90_000, end_ms=95_000),
+        WhisperWord(text="さびのにばんめのうた", start_ms=95_000, end_ms=100_000),
+        WhisperWord(text="さびのさんばんめのうた", start_ms=100_000, end_ms=105_000),
+    ]
+
+    drafts, _offset = align_lines(lyric_lines, whisper_words, duration_ms=120_000)
+
+    assert len(drafts) == 10
+    # 护栏必须拦截 +73.5s 的高潮错锚，第 1 句留在片头合理区间且保持正常句长不被压扁跳过
+    assert 0 <= drafts[0].start_ms <= 8_000
+    assert (drafts[0].end_ms - drafts[0].start_ms) >= 2_500
+    assert drafts[4].end_ms <= 30_000
+
+
+def test_plain_text_early_vocals_not_squashed_to_chorus() -> None:
+    """无时间戳纯文本前半段存在密集人声词流但未命中字符时，前 5 句应沿 10s~80s 真实人声区间展开。"""
+    from core.aligner import WhisperWord, align_lines
+    from core.lyrics_fetcher import RawLyricLine
+
+    lyric_lines = [
+        # 前 5 句未命中
+        RawLyricLine(text="あいうえおかきく"),
+        RawLyricLine(text="さしすせそたちつ"),
+        RawLyricLine(text="なにぬねのはひふ"),
+        RawLyricLine(text="まみむめもやゆよ"),
+        RawLyricLine(text="らりるれろわをん"),
+        # 后 3 句高潮命中
+        RawLyricLine(text="さびのいちばんめのうたごえ"),
+        RawLyricLine(text="さびのにばんめのうたごえ"),
+        RawLyricLine(text="さびのさんばんめのうたごえ"),
+    ]
+    # 10s~70s 密集人声词流但识别有误（与歌词字符不匹配）
+    early_words = [
+        WhisperWord(text="zzzz", start_ms=10_000 + i * 4_000, end_ms=13_000 + i * 4_000)
+        for i in range(15)
+    ]
+    chorus_words = [
+        WhisperWord(text="さびのいちばんめのうたごえ", start_ms=80_000, end_ms=86_000),
+        WhisperWord(text="さびのにばんめのうたごえ", start_ms=87_000, end_ms=93_000),
+        WhisperWord(text="さびのさんばんめのうたごえ", start_ms=94_000, end_ms=100_000),
+    ]
+
+    drafts, _offset = align_lines(lyric_lines, early_words + chorus_words, duration_ms=110_000)
+
+    assert len(drafts) == 8
+    # 第 1 句起点应落在 10s~25s 区间内，且前 5 句在 10s~80s 合理展开而非压扁到 72s~80s
+    assert 10_000 <= drafts[0].start_ms <= 25_000
+    assert drafts[4].end_ms <= 80_500
+    assert all((drafts[i].end_ms - drafts[i].start_ms) >= 5_000 for i in range(5))
+    assert abs(drafts[5].start_ms - 80_000) <= 1_000

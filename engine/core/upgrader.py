@@ -21,6 +21,7 @@ from core.aligner import (
     align_tokens_for_line,
     create_alignment_backend,
     detect_lyrics_duration_mismatch,
+    detect_lyrics_whisper_language,
     infer_alignment_quality,
 )
 from core.audio_utils import probe_audio_info
@@ -121,17 +122,6 @@ async def upgrade_song_audio(
         if reporter:
             reporter.emit("upgrade_audio", "aligning", 0.62, "正在使用 Whisper 重新精准对齐时间轴...")
 
-        whisper_words = await asyncio.to_thread(
-            align_backend.transcribe_vocals,
-            sep_res.vocals_opus,
-            on_progress=(
-                (lambda r, m: reporter.emit("upgrade_audio", "aligning", 0.62 + 0.25 * r, m))
-                if reporter
-                else None
-            ),
-        )
-
-        duration_ms = sep_res.duration_ms or song_data.meta.duration_ms
         # 将既有歌词转为 RawLyricLine：若原先是估算占位轴，则作为无轴重新对齐；否则保留原时间戳做偏移精校
         was_estimated = song_data.meta.alignment_quality == "unaligned_estimate"
         raw_lines = [
@@ -143,6 +133,19 @@ async def upgrade_song_audio(
             )
             for ln in song_data.lines
         ]
+        whisper_lang = detect_lyrics_whisper_language(raw_lines) if raw_lines else "ja"
+        whisper_words = await asyncio.to_thread(
+            align_backend.transcribe_vocals,
+            sep_res.vocals_opus,
+            language=whisper_lang,
+            on_progress=(
+                (lambda r, m: reporter.emit("upgrade_audio", "aligning", 0.62 + 0.25 * r, m))
+                if reporter
+                else None
+            ),
+        )
+
+        duration_ms = sep_res.duration_ms or song_data.meta.duration_ms
         drafts, _ = align_lines(raw_lines, whisper_words, duration_ms)
 
         for draft, line_item in zip(drafts, song_data.lines):
@@ -486,9 +489,21 @@ async def realign_song(
             )
             reporter.emit("realign", "aligning", 0.10, start_msg)
 
+        was_estimated = song_data.meta.alignment_quality == "unaligned_estimate"
+        raw_lines = [
+            RawLyricLine(
+                text=ln.original,
+                start_ms=None if was_estimated else ln.start_ms,
+                end_ms=None if was_estimated else ln.end_ms,
+                translation=ln.translation_natural,
+            )
+            for ln in song_data.lines
+        ]
+        whisper_lang = detect_lyrics_whisper_language(raw_lines) if raw_lines else "ja"
         whisper_words = await asyncio.to_thread(
             align_backend.transcribe_vocals,
             target_audio,
+            language=whisper_lang,
             on_progress=(
                 (lambda r, m: reporter.emit("realign", "aligning", 0.15 + 0.65 * r, m))
                 if reporter
@@ -501,16 +516,6 @@ async def realign_song(
                 "Whisper 未识别到有效人声词，已中止重对轴以保留原有时间轴（未覆盖 song_data.json）。"
             )
 
-        was_estimated = song_data.meta.alignment_quality == "unaligned_estimate"
-        raw_lines = [
-            RawLyricLine(
-                text=ln.original,
-                start_ms=None if was_estimated else ln.start_ms,
-                end_ms=None if was_estimated else ln.end_ms,
-                translation=ln.translation_natural,
-            )
-            for ln in song_data.lines
-        ]
         drafts, offset_ms = align_lines(raw_lines, whisper_words, duration_ms=duration_ms)
         if len(drafts) != len(song_data.lines):
             raise RuntimeError(

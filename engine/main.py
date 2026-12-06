@@ -72,6 +72,7 @@ from core.aligner import (
     align_tokens_for_line,
     create_alignment_backend,
     detect_lyrics_duration_mismatch,
+    detect_lyrics_whisper_language,
     infer_alignment_quality,
 )
 from core.config import load_engine_config
@@ -279,9 +280,15 @@ async def process_single_job(
         # ------------------------------------------------------------------
         reporter.emit(job_id, "aligning", 0.49, "正在执行歌词对齐...")
         align_audio = sep_result.audio_for_alignment or media.audio_path
+        whisper_lang = (
+            detect_lyrics_whisper_language(fetched_lyrics.lines)
+            if fetched_lyrics.lines
+            else "ja"
+        )
         whisper_words = await asyncio.to_thread(
             aligner.transcribe_vocals,
             align_audio,
+            language=whisper_lang,
             on_progress=lambda r, m: reporter.emit(job_id, "aligning", 0.50 + 0.14 * r, m),
         )
 

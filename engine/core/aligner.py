@@ -10,7 +10,7 @@ import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import median
-from typing import Any, Callable, Protocol, runtime_checkable
+from typing import Any, Callable, Protocol, Sequence, runtime_checkable
 
 import httpx
 from rapidfuzz import fuzz
@@ -123,6 +123,40 @@ class AlignedLineDraft:
     ruby_hints: list[tuple[str, str]] = field(default_factory=list)
 
 
+def detect_lyrics_whisper_language(lines: Sequence[RawLyricLine]) -> str | None:
+    """根据歌词文本自动判定 Whisper 解码语种（ja / en / None 自动检测）。
+
+    规则：
+    - 若包含日文平假名/片假名（\\u3040-\\u309f / \\u30a0-\\u30ff）>= 3 个，返回 "ja"；
+    - 否则若拉丁字母（A-Za-z）占全部字母/汉字数 >= 60% 且数量 >= 10，返回 "en"；
+    - 否则返回 None（由 Whisper 自动检测语种，如纯中文/韩语歌）。
+    """
+    kana_count = 0
+    latin_count = 0
+    letter_or_cjk_count = 0
+    for ln in lines:
+        text = ln.text or ""
+        for ch in text:
+            if ("\u3040" <= ch <= "\u309f") or ("\u30a0" <= ch <= "\u30ff"):
+                kana_count += 1
+                letter_or_cjk_count += 1
+            elif ("A" <= ch <= "Z") or ("a" <= ch <= "z"):
+                latin_count += 1
+                letter_or_cjk_count += 1
+            elif ch.isalpha():
+                letter_or_cjk_count += 1
+
+    if kana_count >= 3:
+        return "ja"
+    if (
+        letter_or_cjk_count > 0
+        and latin_count >= 10
+        and (latin_count / letter_or_cjk_count) >= 0.60
+    ):
+        return "en"
+    return None
+
+
 @runtime_checkable
 class AlignmentBackend(Protocol):
     """可插拔听写与对齐后端协议。"""
@@ -133,7 +167,7 @@ class AlignmentBackend(Protocol):
         self,
         vocals_audio: str | Path,
         *,
-        language: str = "ja",
+        language: str | None = "ja",
         on_progress: Callable[[float, str], None] | None = None,
     ) -> list[WhisperWord]: ...
 
@@ -680,6 +714,7 @@ def _align_lines_monotonically_with_whisper(
     weights: list[float],
     *,
     prior_intervals: list[tuple[int, int]] | None = None,
+    stats_out: dict[str, float] | None = None,
 ) -> list[tuple[int, int]] | None:
     """全曲单调强制对齐核心引擎（同时服务于带时间戳精校与无时间戳纯文本对齐）。
 
@@ -899,6 +934,12 @@ def _align_lines_monotonically_with_whisper(
                     cur_time_ms = est_end
 
     # 对仍未命中的剩余子段，在紧邻已锚定时间之间按拍数权重平滑插值
+    if stats_out is not None:
+        final_anchored_count = sum(1 for anc in best_anchors if anc is not None)
+        stats_out["anchor_hit_rate"] = final_anchored_count / max(1, n_lines)
+        stats_out["anchored_count"] = float(final_anchored_count)
+        stats_out["global_cov"] = float(global_cov)
+
     intervals: list[tuple[int, int]] = [(0, 0)] * n_lines
     for idx, anc in enumerate(best_anchors):
         if anc is not None:
@@ -942,8 +983,12 @@ def _align_lines_monotonically_with_whisper(
 
         if left_ms is None:
             whisper_head = max(0, whisper_words[0].start_ms)
-            if prior_seg_dur is not None:
-                if whisper_head < right_ms and (right_ms - whisper_head) <= int(prior_seg_dur * 1.5) + 2000:
+            if prior_intervals is not None and prior_seg_dur is not None:
+                prior_first_s = max(0, prior_intervals[0][0])
+                prior_last_e = prior_intervals[seg_r][1]
+                if prior_last_e <= right_ms + 3000 and prior_first_s < right_ms:
+                    left_ms = prior_first_s
+                elif whisper_head < right_ms and (right_ms - whisper_head) <= int(prior_seg_dur * 1.5) + 2000:
                     left_ms = whisper_head
                 else:
                     left_ms = max(0, right_ms - prior_seg_dur)
@@ -951,15 +996,34 @@ def _align_lines_monotonically_with_whisper(
                 left_ms = min(whisper_head, right_ms)
 
         right_ms = max(left_ms, right_ms)
-        eff_start, eff_end = _tighten_interlude_gap_window(
-            seg_l,
-            seg_r,
-            left_ms,
-            right_ms,
-            weights,
-            whisper_words,
-            prior_intervals,
-        )
+        seg_count = seg_r - seg_l + 1
+        skip_interlude_tighten = False
+        if seg_l == 0 and prior_intervals is None and seg_count >= 2:
+            head_words = [
+                w
+                for w in whisper_words
+                if w.start_ms < right_ms and w.end_ms >= w.start_ms
+            ]
+            if head_words:
+                earliest_head_ms = min(w.start_ms for w in head_words)
+                if (
+                    len(head_words) >= max(4, seg_count * 2)
+                    and earliest_head_ms < right_ms - 8000
+                ):
+                    eff_start = max(0, earliest_head_ms)
+                    eff_end = max(eff_start, right_ms)
+                    skip_interlude_tighten = True
+
+        if not skip_interlude_tighten:
+            eff_start, eff_end = _tighten_interlude_gap_window(
+                seg_l,
+                seg_r,
+                left_ms,
+                right_ms,
+                weights,
+                whisper_words,
+                prior_intervals,
+            )
         seg_total_w = sum(seg_weights) or 1.0
         seg_span = eff_end - eff_start
         seg_cursor = float(eff_start)
@@ -1439,30 +1503,64 @@ def align_lines(
         if whisper_words and not mismatch:
             line_weights = [_estimate_mora_weight(d.original) for d in drafts]
             prior_intervals = [(d.start_ms, d.end_ms) for d in drafts]
+            mono_stats: dict[str, float] = {}
             mono_intervals = _align_lines_monotonically_with_whisper(
                 [d.original for d in drafts],
                 whisper_words,
                 duration_ms,
                 line_weights,
                 prior_intervals=prior_intervals,
+                stats_out=mono_stats,
             )
             if mono_intervals is not None:
-                for draft, (new_s, new_e) in zip(drafts, mono_intervals):
-                    if draft.yrc_words:
-                        # 保护精确 YRC 逐字轴：仅在温和偏差内同步平移，避免误破坏原逐字轴
-                        if abs(new_s - draft.start_ms) <= 2400 and abs(new_e - draft.end_ms) <= 3000:
-                            shift = new_s - draft.start_ms
+                plain_lrc_pairs = [
+                    (draft, new_s, new_e)
+                    for draft, (new_s, new_e) in zip(drafts, mono_intervals)
+                    if not draft.yrc_words
+                ]
+                catastrophic_drift = False
+                if plain_lrc_pairs:
+                    large_drift_count = sum(
+                        1
+                        for draft, new_s, _ in plain_lrc_pairs
+                        if abs(new_s - draft.start_ms) > 6000
+                    )
+                    anchor_hit_rate = mono_stats.get("anchor_hit_rate", 1.0)
+                    first_pushed_late = (
+                        not drafts[0].yrc_words
+                        and (mono_intervals[0][0] - drafts[0].start_ms) > 12_000
+                        and anchor_hit_rate < 0.55
+                    )
+                    if (large_drift_count * 2 > len(plain_lrc_pairs)) or first_pushed_late:
+                        catastrophic_drift = True
+                        logger.warning(
+                            "普通 LRC 单调重排疑似灾难性错锚（大偏移句数=%d/%d, 首句偏移=%+dms, 锚点命中率=%.2f），"
+                            "放弃全曲覆写并退回局部精校",
+                            large_drift_count,
+                            len(plain_lrc_pairs),
+                            mono_intervals[0][0] - drafts[0].start_ms,
+                            anchor_hit_rate,
+                        )
+
+                if catastrophic_drift:
+                    _refine_timed_drafts_with_whisper(drafts, whisper_words, duration_ms)
+                else:
+                    for draft, (new_s, new_e) in zip(drafts, mono_intervals):
+                        if draft.yrc_words:
+                            # 保护精确 YRC 逐字轴：仅在温和偏差内同步平移，避免误破坏原逐字轴
+                            if abs(new_s - draft.start_ms) <= 2400 and abs(new_e - draft.end_ms) <= 3000:
+                                shift = new_s - draft.start_ms
+                                draft.start_ms = new_s
+                                draft.end_ms = max(new_s, new_e)
+                                _clamp_yrc_words_to_line(draft, shift_ms=shift)
+                            else:
+                                _clamp_yrc_words_to_line(draft)
+                        else:
                             draft.start_ms = new_s
                             draft.end_ms = max(new_s, new_e)
-                            _clamp_yrc_words_to_line(draft, shift_ms=shift)
-                        else:
-                            _clamp_yrc_words_to_line(draft)
-                    else:
-                        draft.start_ms = new_s
-                        draft.end_ms = max(new_s, new_e)
-                    draft.whisper_heard = _collect_whisper_text_in_window(
-                        whisper_words, draft.start_ms, draft.end_ms
-                    )
+                        draft.whisper_heard = _collect_whisper_text_in_window(
+                            whisper_words, draft.start_ms, draft.end_ms
+                        )
             else:
                 _refine_timed_drafts_with_whisper(drafts, whisper_words, duration_ms)
 
@@ -1870,7 +1968,7 @@ class VocalAligner:
         self,
         vocals_audio: str | Path,
         *,
-        language: str = "ja",
+        language: str | None = "ja",
         on_progress: Callable[[float, str], None] | None = None,
     ) -> list[WhisperWord]:
         """在纯人声轨上提取带毫秒时间戳的词级听写结果。"""
@@ -1954,7 +2052,7 @@ class CloudWhisperAligner:
         self,
         vocals_audio: str | Path,
         *,
-        language: str = "ja",
+        language: str | None = "ja",
         on_progress: Callable[[float, str], None] | None = None,
     ) -> list[WhisperWord]:
         if not self._config.whisper_api_key.strip():
@@ -1972,16 +2070,18 @@ class CloudWhisperAligner:
         owns_client = self._http_client is None
         client = self._http_client or httpx.Client(timeout=self._config.timeout_seconds)
         try:
+            form_data: dict[str, Any] = {
+                "model": self._config.whisper_model,
+                "response_format": "verbose_json",
+                "timestamp_granularities[]": ["word"],
+            }
+            if language:
+                form_data["language"] = language
             with open(audio_path, "rb") as f:
                 resp = client.post(
                     url,
                     headers=headers,
-                    data={
-                        "model": self._config.whisper_model,
-                        "language": language,
-                        "response_format": "verbose_json",
-                        "timestamp_granularities[]": ["word"],
-                    },
+                    data=form_data,
                     files={"file": (audio_path.name, f, "audio/ogg")},
                 )
             resp.raise_for_status()
@@ -2026,7 +2126,7 @@ class SyncedLyricsOrEstimateAligner:
         self,
         vocals_audio: str | Path,
         *,
-        language: str = "ja",
+        language: str | None = "ja",
         on_progress: Callable[[float, str], None] | None = None,
     ) -> list[WhisperWord]:
         if on_progress:
