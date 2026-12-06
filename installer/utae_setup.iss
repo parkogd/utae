@@ -39,12 +39,13 @@ Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs 
 
 [Icons]
 Name: "{autoprograms}\Utae\Utae"; Filename: "{app}\utae.exe"; Tasks: startmenuicon
+Name: "{autoprograms}\Utae\初始化制歌引擎"; Filename: "{app}\engine\setup_env.bat"; Parameters: "--cn-mirror"; WorkingDir: "{app}\engine"; Tasks: startmenuicon
 Name: "{autoprograms}\Utae\放行局域网防火墙"; Filename: "{app}\allow_firewall.bat"; Parameters: """{app}\utae.exe"""; WorkingDir: "{app}"; Tasks: startmenuicon
 Name: "{autoprograms}\Utae\卸载 Utae"; Filename: "{uninstallexe}"; Tasks: startmenuicon
 Name: "{autodesktop}\Utae"; Filename: "{app}\utae.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\utae.exe"; Description: "立即启动 Utae"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\utae.exe"; Description: "立即启动 Utae"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallDelete]
 ; 仅保留必然属于程序本体的无害 Python 字节码与测试缓存；其余项均在 [Code] 中按用户勾选安全清理

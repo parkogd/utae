@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:path/path.dart' as p;
 
 import '../models/engine_config.dart';
 import '../models/engine_models.dart';
@@ -208,6 +209,113 @@ class _SettingsPageState extends State<SettingsPage> {
     if (!mounted) return;
     _refreshEnv();
     _showSnack('已恢复引擎路径自动探测');
+  }
+
+  String? _resolveSetupEnvScriptPath() {
+    if (!_isDesktop || !Platform.isWindows) return null;
+    final candidates = <String>[];
+    final engineDir = _envStatus?.engineDir;
+    if (engineDir != null && engineDir.trim().isNotEmpty) {
+      candidates.add(p.join(engineDir, 'setup_env.bat'));
+    }
+    final exeDir = p.dirname(Platform.resolvedExecutable);
+    if (exeDir.trim().isNotEmpty) {
+      candidates.add(p.join(exeDir, 'engine', 'setup_env.bat'));
+    }
+    for (final candidate in candidates) {
+      if (File(candidate).existsSync()) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  Future<void> _confirmAndRunSetupEnv(String scriptPath) async {
+    if (!_isDesktop || !Platform.isWindows || _busyEngineTask) return;
+    var useCnMirror = true;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) {
+        final dialogPalette = UtaePalette.of(ctx);
+        return StatefulBuilder(
+          builder: (ctx, setDialogState) => AlertDialog(
+            backgroundColor: dialogPalette.surfaceCard,
+            title: Text(
+              '一键初始化制歌引擎',
+              style: TextStyle(
+                fontWeight: FontWeight.w700,
+                color: dialogPalette.textPrimary,
+              ),
+            ),
+            content: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 440),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '将打开独立终端窗口自动安装独立包管理器 uv、Python 3.11 隔离虚拟环境，并按是否配备 NVIDIA 显卡自动适配 CUDA / CPU 档位（不污染系统 Python）。',
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      height: 1.5,
+                      color: dialogPalette.textSecondary,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  CheckboxListTile(
+                    value: useCnMirror,
+                    contentPadding: EdgeInsets.zero,
+                    controlAffinity: ListTileControlAffinity.leading,
+                    activeColor: dialogPalette.accent,
+                    title: Text(
+                      '使用国内镜像加速（--cn-mirror，推荐国内网络）',
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        color: dialogPalette.textPrimary,
+                      ),
+                    ),
+                    onChanged: (value) {
+                      setDialogState(() => useCnMirror = value ?? true);
+                    },
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(false),
+                child: const Text('取消'),
+              ),
+              FilledButton.icon(
+                onPressed: () => Navigator.of(ctx).pop(true),
+                icon: const Icon(Icons.auto_fix_high_rounded, size: 18),
+                label: const Text('确认启动初始化'),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+
+    if (confirmed != true || !mounted) return;
+    try {
+      await Process.start(
+        'cmd',
+        [
+          '/c',
+          'start',
+          'Utae 制歌引擎初始化',
+          scriptPath,
+          if (useCnMirror) '--cn-mirror',
+        ],
+        workingDirectory: p.dirname(scriptPath),
+      );
+      if (!mounted) return;
+      _showSnack('初始化窗口已启动，等待其提示完成后点击右上角刷新按钮即可就绪！');
+    } catch (e) {
+      if (!mounted) return;
+      _showSnack('启动初始化窗口失败：$e', isError: true);
+    }
   }
 
   void _onLlmProviderChanged(String newProvider) {
@@ -623,7 +731,9 @@ class _SettingsPageState extends State<SettingsPage> {
 
   Widget _buildEnvironmentCard(UtaePalette palette) {
     final env = _envStatus;
+    final envReady = env != null && env.isReady;
     final dataDir = widget.storage.dataDir;
+    final setupEnvPath = _resolveSetupEnvScriptPath();
 
     return Card(
       child: Padding(
@@ -639,10 +749,10 @@ class _SettingsPageState extends State<SettingsPage> {
                 label: (env != null && env.isReady)
                     ? '引擎就绪 · ${env.sourceLabel}'
                     : '引擎未就绪',
-                bg: (env != null && env.isReady)
+                bg: envReady
                     ? palette.successBg
                     : palette.warningBg,
-                fg: (env != null && env.isReady)
+                fg: envReady
                     ? palette.successFg
                     : palette.warningFg,
               ),
@@ -712,6 +822,14 @@ class _SettingsPageState extends State<SettingsPage> {
               spacing: 10,
               runSpacing: 8,
               children: [
+                if (setupEnvPath != null && !envReady)
+                  FilledButton.icon(
+                    onPressed: _busyEngineTask
+                        ? null
+                        : () => _confirmAndRunSetupEnv(setupEnvPath),
+                    icon: const Icon(Icons.auto_fix_high_rounded, size: 18),
+                    label: const Text('一键初始化制歌引擎'),
+                  ),
                 OutlinedButton.icon(
                   onPressed: _busyEngineTask ? null : _pickPythonExecutable,
                   icon: const Icon(Icons.code_rounded, size: 18),
@@ -722,6 +840,14 @@ class _SettingsPageState extends State<SettingsPage> {
                   icon: const Icon(Icons.folder_special_rounded, size: 18),
                   label: const Text('手动指定 engine 目录'),
                 ),
+                if (setupEnvPath != null && envReady)
+                  OutlinedButton.icon(
+                    onPressed: _busyEngineTask
+                        ? null
+                        : () => _confirmAndRunSetupEnv(setupEnvPath),
+                    icon: const Icon(Icons.auto_fix_high_rounded, size: 18),
+                    label: const Text('一键初始化制歌引擎'),
+                  ),
                 if (_runner.hasManualOverride)
                   TextButton.icon(
                     onPressed: _busyEngineTask ? null : _resetAutoDetect,

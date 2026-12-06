@@ -9,39 +9,93 @@ echo ============================================================
 set "ENGINE_DIR=%~dp0"
 if "%ENGINE_DIR:~-1%"=="\" set "ENGINE_DIR=%ENGINE_DIR:~0,-1%"
 
-where uv >nul 2>&1
-if errorlevel 1 (
-    echo [错误] 未检测到 uv，请先安装 uv: https://docs.astral.sh/uv/getting-started/installation/
-    exit /b 1
-)
+REM 强制 copy 模式，防止 Windows 上目录联接/Junction 触发 uv trampoline os error 2
+set "UV_LINK_MODE=copy"
 
-REM 默认安装 cuda + local-nlp（确保本机 RTX 4060 Ti 与纯本地零 API 档均开箱即用）
+REM 将 uv 常见安装路径临时追加到当前会话 PATH（避免刚装完未重启终端找不到）
+set "PATH=%USERPROFILE%\.local\bin;%USERPROFILE%\.cargo\bin;%PATH%"
+
+REM 解析命令行参数
 set "AUDIO_EXTRA=cuda"
+set "EXPLICIT_AUDIO=0"
 set "WITH_NLP=1"
 set "WITH_LLM=0"
 set "WITH_TTS=0"
 set "CN_MIRROR=0"
+set "NO_PAUSE=0"
 
 for %%A in (%*) do (
-    if /I "%%~A"=="cuda" set "AUDIO_EXTRA=cuda"
-    if /I "%%~A"=="--cuda" set "AUDIO_EXTRA=cuda"
-    if /I "%%~A"=="directml" set "AUDIO_EXTRA=directml"
-    if /I "%%~A"=="--directml" set "AUDIO_EXTRA=directml"
-    if /I "%%~A"=="cpu" set "AUDIO_EXTRA=cpu"
-    if /I "%%~A"=="--cpu" set "AUDIO_EXTRA=cpu"
+    if /I "%%~A"=="cuda" (
+        set "AUDIO_EXTRA=cuda"
+        set "EXPLICIT_AUDIO=1"
+    )
+    if /I "%%~A"=="--cuda" (
+        set "AUDIO_EXTRA=cuda"
+        set "EXPLICIT_AUDIO=1"
+    )
+    if /I "%%~A"=="directml" (
+        set "AUDIO_EXTRA=directml"
+        set "EXPLICIT_AUDIO=1"
+    )
+    if /I "%%~A"=="--directml" (
+        set "AUDIO_EXTRA=directml"
+        set "EXPLICIT_AUDIO=1"
+    )
+    if /I "%%~A"=="cpu" (
+        set "AUDIO_EXTRA=cpu"
+        set "EXPLICIT_AUDIO=1"
+    )
+    if /I "%%~A"=="--cpu" (
+        set "AUDIO_EXTRA=cpu"
+        set "EXPLICIT_AUDIO=1"
+    )
     if /I "%%~A"=="lite" (
         set "AUDIO_EXTRA="
         set "WITH_NLP=1"
+        set "EXPLICIT_AUDIO=1"
     )
     if /I "%%~A"=="--lite" (
         set "AUDIO_EXTRA="
         set "WITH_NLP=1"
+        set "EXPLICIT_AUDIO=1"
     )
     if /I "%%~A"=="--with-nlp" set "WITH_NLP=1"
     if /I "%%~A"=="--no-nlp" set "WITH_NLP=0"
     if /I "%%~A"=="--with-llm" set "WITH_LLM=1"
     if /I "%%~A"=="--with-tts" set "WITH_TTS=1"
     if /I "%%~A"=="--cn-mirror" set "CN_MIRROR=1"
+    if /I "%%~A"=="--no-pause" set "NO_PAUSE=1"
+)
+
+REM 自动查找或一键安装 uv
+where uv >nul 2>&1
+if errorlevel 1 (
+    echo [提示] 未检测到 uv，正在自动下载安装独立包管理器 uv（随后将自动拉取独立 Python 3.11，不污染系统 Python）...
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://astral.sh/uv/install.ps1 | iex"
+    set "PATH=%USERPROFILE%\.local\bin;%USERPROFILE%\.cargo\bin;%PATH%"
+    where uv >nul 2>&1
+    if errorlevel 1 (
+        echo.
+        echo [错误] 自动安装 uv 失败，可能由于网络受限或当前处于离线环境。
+        echo        离线/手动安装指引：
+        echo        1. 请在联网设备访问 https://docs.astral.sh/uv/getting-started/installation/ 或 GitHub Releases 下载 uv.exe；
+        echo        2. 将 uv.exe 放入 %USERPROFILE%\.local\bin\ 目录，或加入系统 PATH；
+        echo        3. 重新运行本脚本（国内网络建议追加 --cn-mirror 参数）。
+        set "EXIT_CODE=1"
+        goto :finish
+    )
+)
+
+REM 未显式指定音频档位时，自动探测是否存在 NVIDIA GPU
+if "%EXPLICIT_AUDIO%"=="0" (
+    nvidia-smi >nul 2>&1
+    if errorlevel 1 (
+        set "AUDIO_EXTRA=cpu"
+        echo [硬件] 未检测到 NVIDIA GPU，已自动切换为 CPU 通用档（如需 CUDA 请手动传入 --cuda）
+    ) else (
+        set "AUDIO_EXTRA=cuda"
+        echo [硬件] 检测到 NVIDIA GPU，已自动选择 CUDA 加速档
+    )
 )
 
 set "UV_EXTRAS="
@@ -73,7 +127,8 @@ echo [2/3] 正在使用 uv 初始化 Python 3.11 隔离环境 (扩展组:%UV_EXT
 uv sync --project "%ENGINE_DIR%" %UV_INDEX_ARGS% %UV_EXTRAS%
 if errorlevel 1 (
     echo [错误] uv sync 失败，请检查网络连接、系统代理或尝试追加 --cn-mirror 参数。
-    exit /b 1
+    set "EXIT_CODE=1"
+    goto :finish
 )
 
 echo [3/3] 正在自检已安装环境...
@@ -84,7 +139,8 @@ if /I "%AUDIO_EXTRA%"=="cuda" (
 )
 if errorlevel 1 (
     echo [警告] 环境自检出现异常，请运行 main.py --probe 或 --check-config 查看详细诊断。
-    exit /b 1
+    set "EXIT_CODE=1"
+    goto :finish
 )
 
 if /I "%AUDIO_EXTRA%"=="directml" (
@@ -95,7 +151,8 @@ if /I "%AUDIO_EXTRA%"=="directml" (
         echo        请执行：uv pip uninstall --python "%ENGINE_DIR%\.venv\Scripts\python.exe" onnxruntime
         echo        然后：  uv pip install --python "%ENGINE_DIR%\.venv\Scripts\python.exe" --reinstall onnxruntime-directml
         echo        或改用 local_cpu 档位（setup_env.bat cpu，100%% 稳定兜底）。
-        exit /b 1
+        set "EXIT_CODE=1"
+        goto :finish
     )
     echo [DirectML] 提示：local_directml 需自备「单波形输入 [1,2,samples] -^> 波形输出」的 Demucs ONNX 模型，
     echo            放入 {data_dir}\models\onnx\ ；不满足时请使用 local_cpu。
@@ -109,4 +166,11 @@ if "%WITH_LLM%"=="1" (
 
 echo.
 echo [完成] Utae 制歌引擎隔离环境已就绪！
-exit /b 0
+set "EXIT_CODE=0"
+
+:finish
+if "%NO_PAUSE%"=="0" (
+    echo.
+    pause
+)
+exit /b %EXIT_CODE%
