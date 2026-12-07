@@ -8,6 +8,9 @@ cookies.txt
 **/cookies.txt
 Utae_Data/
 **/Utae_Data/
+/songs/
+/user_data/
+.agents/
 *.utae
 jobs.json
 
