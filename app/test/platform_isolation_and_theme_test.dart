@@ -420,6 +420,8 @@ void main() {
           200,
           scrollable: find.byType(Scrollable).first,
         );
+        await tester.ensureVisible(guideBtn);
+        await tester.pumpAndSettle();
         expect(guideBtn, findsOneWidget);
         await tester.tap(guideBtn);
         await tester.pumpAndSettle();
