@@ -68,6 +68,7 @@ class _PracticePageState extends State<PracticePage> {
   bool _isDockCollapsed = false;
   bool _dismissEstimateBanner = false;
   bool _dismissMismatchBanner = false;
+  bool _dismissAudioWarningBanner = false;
   String? _loadError;
 
   final List<UserNotes> _alignmentUndoStack = [];
@@ -334,9 +335,13 @@ class _PracticePageState extends State<PracticePage> {
     if (index < 0 || index >= _timings.length) return;
     setState(() => _selectedLineIndex = index);
     final t = _timings[index];
-    unawaited(_engine.seek(Duration(milliseconds: t.effectiveStartMs)));
-    if (!_engine.state.isPlaying) {
-      unawaited(_engine.play());
+    unawaited(_seekAndPlayLine(t.effectiveStartMs));
+  }
+
+  Future<void> _seekAndPlayLine(int startMs) async {
+    await _engine.seek(Duration(milliseconds: startMs));
+    if (mounted && !_engine.state.isPlaying) {
+      await _engine.play();
     }
   }
 
@@ -1437,6 +1442,7 @@ class _PracticePageState extends State<PracticePage> {
               audioDurationMs: audioMs,
             );
 
+        final audioOutputWarning = _engine.state.audioOutputWarning;
         final banners = <Widget>[];
         if (loadErr != null) {
           banners.add(
@@ -1446,6 +1452,18 @@ class _PracticePageState extends State<PracticePage> {
               icon: Icons.error_outline_rounded,
               text: loadErr,
               onDismiss: () => setState(() => _loadError = null),
+            ),
+          );
+        }
+        if (audioOutputWarning != null && !_dismissAudioWarningBanner) {
+          banners.add(
+            _noticePill(
+              bg: palette.warningBg,
+              fg: palette.warningFg,
+              icon: Icons.volume_off_rounded,
+              text: audioOutputWarning,
+              onDismiss: () =>
+                  setState(() => _dismissAudioWarningBanner = true),
             ),
           );
         }
@@ -2630,25 +2648,16 @@ class _UtaeAmbientBackdropPainter extends CustomPainter {
 
   const _UtaeAmbientBackdropPainter({required this.isDark});
 
-  /// 深夜模式极柔和星夜微点（确定性归一化坐标与半径、透明度，绝不随机闪烁）。
-  static const List<(double x, double y, double r, double alpha)> _nightStars =
-      <(double, double, double, double)>[
-    (0.08, 0.14, 1.3, 0.30),
-    (0.16, 0.28, 1.0, 0.22),
-    (0.24, 0.10, 1.5, 0.34),
-    (0.35, 0.22, 1.1, 0.20),
-    (0.47, 0.08, 1.4, 0.28),
-    (0.58, 0.19, 1.0, 0.22),
-    (0.69, 0.12, 1.6, 0.32),
-    (0.79, 0.26, 1.2, 0.24),
-    (0.88, 0.15, 1.4, 0.30),
-    (0.93, 0.34, 1.0, 0.20),
-    (0.12, 0.56, 1.1, 0.18),
-    (0.28, 0.74, 1.2, 0.20),
-    (0.74, 0.62, 1.3, 0.22),
-    (0.86, 0.78, 1.1, 0.18),
-    (0.62, 0.44, 1.0, 0.16),
-    (0.42, 0.84, 1.2, 0.18),
+  /// 深夜模式克制星光点缀（7 颗避开中央歌词区的边缘星点，其中 2 颗带极轻柔微型十字星芒，零随机闪烁）。
+  static const List<(double x, double y, double r, double alpha, bool hasCross)>
+      _nightStars = <(double, double, double, double, bool)>[
+    (0.09, 0.12, 1.2, 0.24, false),
+    (0.21, 0.07, 0.95, 0.18, false),
+    (0.89, 0.14, 1.35, 0.26, true),
+    (0.94, 0.34, 1.0, 0.20, false),
+    (0.07, 0.52, 0.9, 0.16, false),
+    (0.11, 0.78, 1.25, 0.24, true),
+    (0.90, 0.80, 1.15, 0.22, false),
   ];
 
   /// 日间左上角自然椭尖树叶簇定义：(归一化 x, 归一化 y, 长度系数, 宽度比, 顺枝偏角弧度)。
@@ -2949,15 +2958,30 @@ class _UtaeAmbientBackdropPainter extends CustomPainter {
       );
       canvas.restore();
 
-      // 确定性低透明度星夜微点
+      // 确定性克制星光点缀（零 MaskFilter.blur）
       final starPaint = Paint()..style = PaintingStyle.fill;
+      final crossPaint = Paint()
+        ..color = const Color(0xFFD8FFF6).withValues(alpha: 0.22)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 0.7
+        ..strokeCap = StrokeCap.round;
       for (final star in _nightStars) {
+        final center = Offset(size.width * star.$1, size.height * star.$2);
         starPaint.color = const Color(0xFFD8FFF6).withValues(alpha: star.$4);
-        canvas.drawCircle(
-          Offset(size.width * star.$1, size.height * star.$2),
-          star.$3,
-          starPaint,
-        );
+        canvas.drawCircle(center, star.$3, starPaint);
+        if (star.$5) {
+          final arm = star.$3 > 1.3 ? 4.2 : 3.8;
+          canvas.drawLine(
+            Offset(center.dx - arm, center.dy),
+            Offset(center.dx + arm, center.dy),
+            crossPaint,
+          );
+          canvas.drawLine(
+            Offset(center.dx, center.dy - arm),
+            Offset(center.dx, center.dy + arm),
+            crossPaint,
+          );
+        }
       }
     }
   }

@@ -50,6 +50,9 @@ class _FakeAudioTrackDriver implements AudioTrackDriver {
   Stream<bool> get playingStream => _playingCtrl.stream;
 
   @override
+  Stream<String> get errorStream => const Stream<String>.empty();
+
+  @override
   Stream<bool> get completedStream => _completedCtrl.stream;
 
   @override

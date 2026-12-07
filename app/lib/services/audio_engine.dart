@@ -37,6 +37,7 @@ abstract class AudioTrackDriver {
   Stream<Duration> get durationStream;
   Stream<bool> get playingStream;
   Stream<bool> get completedStream;
+  Stream<String> get errorStream => const Stream<String>.empty();
 
   Future<void> open(String filePath, {bool play = false});
   Future<void> play();
@@ -62,7 +63,16 @@ class MediaKitTrackDriver implements AudioTrackDriver {
           configuration: PlayerConfiguration(
             pitch: enablePitch,
           ),
-        );
+        ) {
+    final platform = _player.platform;
+    if (platform is NativePlayer) {
+      unawaited(
+        platform
+            .setProperty('audio-fallback-to-null', 'yes')
+            .catchError((_) {}),
+      );
+    }
+  }
 
   @override
   Duration get position => _player.state.position;
@@ -84,6 +94,9 @@ class MediaKitTrackDriver implements AudioTrackDriver {
 
   @override
   Stream<bool> get completedStream => _player.stream.completed;
+
+  @override
+  Stream<String> get errorStream => _player.stream.error;
 
   @override
   Future<void> open(String filePath, {bool play = false}) async {
@@ -156,6 +169,7 @@ class AudioEngineState {
   final bool isTtsPlaying;
   final bool pauseMainOnTts;
   final bool resumeMainAfterTts;
+  final String? audioOutputWarning;
 
   const AudioEngineState({
     this.isReady = false,
@@ -178,6 +192,7 @@ class AudioEngineState {
     this.isTtsPlaying = false,
     this.pauseMainOnTts = true,
     this.resumeMainAfterTts = false,
+    this.audioOutputWarning,
   });
 
   bool get isDualTrack => audioMode != 'single';
@@ -206,6 +221,8 @@ class AudioEngineState {
     bool? isTtsPlaying,
     bool? pauseMainOnTts,
     bool? resumeMainAfterTts,
+    String? audioOutputWarning,
+    bool clearAudioOutputWarning = false,
   }) {
     return AudioEngineState(
       isReady: isReady ?? this.isReady,
@@ -231,6 +248,9 @@ class AudioEngineState {
       isTtsPlaying: isTtsPlaying ?? this.isTtsPlaying,
       pauseMainOnTts: pauseMainOnTts ?? this.pauseMainOnTts,
       resumeMainAfterTts: resumeMainAfterTts ?? this.resumeMainAfterTts,
+      audioOutputWarning: clearAudioOutputWarning
+          ? null
+          : (audioOutputWarning ?? this.audioOutputWarning),
     );
   }
 }
@@ -266,6 +286,8 @@ class AudioEngine extends ChangeNotifier {
   StreamSubscription<bool>? _playingSub;
   StreamSubscription<bool>? _completedSub;
   StreamSubscription<bool>? _ttsCompletedSub;
+  StreamSubscription<String>? _instErrorSub;
+  StreamSubscription<String>? _vocalsErrorSub;
 
   Timer? _driftWatchdogTimer;
   Timer? _loopWatchdogTimer;
@@ -335,6 +357,30 @@ class AudioEngine extends ChangeNotifier {
       if (_disposed || !completed) return;
       unawaited(_restoreAfterTts());
     });
+
+    _instErrorSub = _instDriver.errorStream.listen(_handleDriverError);
+    _vocalsErrorSub = _vocalsDriver.errorStream.listen(_handleDriverError);
+  }
+
+  static const List<String> _audioDeviceErrorPatterns = <String>[
+    'audio device',
+    'no playback device',
+    'wasapi',
+    'ao=',
+    'could not open/initialize audio',
+    'cannot open audio',
+  ];
+
+  void _handleDriverError(String message) {
+    if (_disposed || _state.audioOutputWarning != null) return;
+    final lower = message.toLowerCase();
+    final matched = _audioDeviceErrorPatterns.any(lower.contains);
+    if (!matched) return;
+    _state = _state.copyWith(
+      audioOutputWarning:
+          '未检测到可用音频输出设备，当前为静音推进（请检查耳机/扬声器或虚拟机音频设置）',
+    );
+    notifyListeners();
   }
 
   /// 加载歌曲音轨（严格使用 `open(..., play: false)` 并等待准备就绪）。
@@ -358,7 +404,7 @@ class AudioEngine extends ChangeNotifier {
       preRollMs: _state.preRollMs,
       pauseMainOnTts: _state.pauseMainOnTts,
       resumeMainAfterTts: _state.resumeMainAfterTts,
-    );
+    ).copyWith(clearAudioOutputWarning: true);
     notifyListeners();
 
     if (isSingle) {
@@ -949,6 +995,8 @@ class AudioEngine extends ChangeNotifier {
     unawaited(_playingSub?.cancel());
     unawaited(_completedSub?.cancel());
     unawaited(_ttsCompletedSub?.cancel());
+    unawaited(_instErrorSub?.cancel());
+    unawaited(_vocalsErrorSub?.cancel());
     unawaited(_instDriver.dispose());
     unawaited(_vocalsDriver.dispose());
     unawaited(_ttsDriver.dispose());

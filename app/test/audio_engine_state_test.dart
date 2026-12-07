@@ -26,6 +26,7 @@ class _MockTrackDriver implements AudioTrackDriver {
   final _durCtrl = StreamController<Duration>.broadcast();
   final _playCtrl = StreamController<bool>.broadcast();
   final _compCtrl = StreamController<bool>.broadcast();
+  final _errCtrl = StreamController<String>.broadcast();
 
   @override
   Duration get position => _position;
@@ -42,10 +43,16 @@ class _MockTrackDriver implements AudioTrackDriver {
   Stream<bool> get playingStream => _playCtrl.stream;
   @override
   Stream<bool> get completedStream => _compCtrl.stream;
+  @override
+  Stream<String> get errorStream => _errCtrl.stream;
 
   void emitPosition(Duration p) {
     _position = p;
     _posCtrl.add(p);
+  }
+
+  void emitError(String message) {
+    _errCtrl.add(message);
   }
 
   void emitCompleted() {
@@ -126,6 +133,7 @@ class _MockTrackDriver implements AudioTrackDriver {
     await _durCtrl.close();
     await _playCtrl.close();
     await _compCtrl.close();
+    await _errCtrl.close();
   }
 }
 
@@ -488,6 +496,30 @@ void main() {
       await seekFuture;
       inst.seekGate = null;
       expect(engine.state.position.inMilliseconds, 12000);
+    });
+
+    test('底层音频设备错误流自动触发友好无声卡提示，且重新 loadSong 时清空', () async {
+      await engine.loadSong(
+        audioMode: 'dual',
+        vocalsPath: '/tmp/v.opus',
+        instrumentalPath: '/tmp/i.opus',
+        originalPath: null,
+      );
+      expect(engine.state.audioOutputWarning, isNull);
+
+      inst.emitError('Failed to open/initialize audio device (wasapi)');
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+
+      expect(engine.state.audioOutputWarning, isNotNull);
+      expect(engine.state.audioOutputWarning, contains('未检测到可用音频输出设备'));
+
+      await engine.loadSong(
+        audioMode: 'single',
+        vocalsPath: null,
+        instrumentalPath: null,
+        originalPath: '/tmp/original.opus',
+      );
+      expect(engine.state.audioOutputWarning, isNull);
     });
   });
 }
