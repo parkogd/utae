@@ -69,6 +69,92 @@ function Finish-Setup {
     exit $Code
 }
 
+function Clear-UvPythonJunctions {
+    param([string]$InstallDir)
+    if ([string]::IsNullOrWhiteSpace($InstallDir)) { return }
+    if (-not (Test-Path -LiteralPath $InstallDir)) { return }
+
+    $items = @(Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue)
+    foreach ($item in $items) {
+        if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            try {
+                if ($item.PSIsContainer) {
+                    [System.IO.Directory]::Delete($item.FullName, $false)
+                } else {
+                    [System.IO.File]::Delete($item.FullName)
+                }
+            } catch {}
+        }
+    }
+}
+
+function Find-RealManagedPython311 {
+    param([string]$InstallDir)
+    if ([string]::IsNullOrWhiteSpace($InstallDir)) { return "" }
+    if (-not (Test-Path -LiteralPath $InstallDir -PathType Container)) { return "" }
+
+    $dirs = @(Get-ChildItem -LiteralPath $InstallDir -Directory -Force -ErrorAction SilentlyContinue | Where-Object {
+        (($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) -and ($_.Name -like "cpython-3.11.*")
+    } | Sort-Object -Property Name -Descending)
+
+    foreach ($dir in $dirs) {
+        $pyExe = Join-Path $dir.FullName "python.exe"
+        if (Test-Path -LiteralPath $pyExe -PathType Leaf) {
+            return $pyExe
+        }
+    }
+    return ""
+}
+
+function Resolve-AndCreatePython311Venv {
+    param(
+        [string]$TargetVenvDir,
+        [bool]$UseCnMirror
+    )
+
+    Clear-UvPythonJunctions $env:UV_PYTHON_INSTALL_DIR
+    $realPy = Find-RealManagedPython311 $env:UV_PYTHON_INSTALL_DIR
+
+    if ([string]::IsNullOrWhiteSpace($realPy)) {
+        & uv python install 3.11 | Out-Host
+        if ($LASTEXITCODE -ne 0 -and $UseCnMirror) {
+            Remove-Item Env:UV_PYTHON_INSTALL_MIRROR -ErrorAction SilentlyContinue
+            Write-Host "[阶段 2A 提示] 国内 Python 镜像拉取未成功，已回退官方源重试..."
+            & uv python install 3.11 | Out-Host
+        }
+        Clear-UvPythonJunctions $env:UV_PYTHON_INSTALL_DIR
+        $realPy = Find-RealManagedPython311 $env:UV_PYTHON_INSTALL_DIR
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($realPy)) {
+        & uv venv --python $realPy --allow-existing $TargetVenvDir | Out-Host
+        if ($LASTEXITCODE -eq 0) {
+            return $realPy
+        }
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($env:UV_PYTHON_INSTALL_DIR)) {
+        Write-Host "[阶段 2A 提示] 当前盘联接点受系统安全策略限制，已自动将 25MB Python 基础运行时改放用户目录（虚拟环境与缓存仍留在 $RuntimeRoot）..."
+        Remove-Item Env:UV_PYTHON_INSTALL_DIR -ErrorAction SilentlyContinue
+    }
+
+    & uv venv --python 3.11 --allow-existing $TargetVenvDir | Out-Host
+    if ($LASTEXITCODE -eq 0) {
+        return "3.11"
+    }
+
+    if ($UseCnMirror -and (-not [string]::IsNullOrWhiteSpace($env:UV_PYTHON_INSTALL_MIRROR))) {
+        Remove-Item Env:UV_PYTHON_INSTALL_MIRROR -ErrorAction SilentlyContinue
+        Write-Host "[阶段 2A 提示] 国内 Python 镜像拉取未成功，已回退官方源重试..."
+        & uv venv --python 3.11 --allow-existing $TargetVenvDir | Out-Host
+        if ($LASTEXITCODE -eq 0) {
+            return "3.11"
+        }
+    }
+
+    return ""
+}
+
 # ============================================================
 # 解析命令行参数
 # ============================================================
@@ -403,6 +489,7 @@ Write-Host ""
 Write-Host "[步骤 2/3] 正在下载并配置制歌运行环境（首次约需 3～10 分钟，请勿关闭窗口）..."
 
 $SyncOk = $false
+$ResolvedPyArg = ""
 
 if ($CnMirror) {
     if ([string]::IsNullOrWhiteSpace($env:HF_ENDPOINT)) {
@@ -416,17 +503,9 @@ if ($CnMirror) {
         # 阶段 2A：创建/确认独立 Python 3.11 虚拟环境（.venv）
         Write-Host "[阶段 2A] 正在创建/确认独立 Python 3.11 虚拟环境..."
         $VenvReady = $false
-        & uv venv --python 3.11 --allow-existing $VenvDir
-        if ($LASTEXITCODE -eq 0) {
+        $ResolvedPyArg = Resolve-AndCreatePython311Venv -TargetVenvDir $VenvDir -UseCnMirror $CnMirror
+        if (-not [string]::IsNullOrWhiteSpace($ResolvedPyArg)) {
             $VenvReady = $true
-        } else {
-            # 国内 Python 镜像偶发滞后时，清除镜像变量回退 GitHub 官方源重试
-            Remove-Item Env:UV_PYTHON_INSTALL_MIRROR -ErrorAction SilentlyContinue
-            Write-Host "[阶段 2A 提示] 国内 Python 镜像拉取未成功，已回退官方源重试..."
-            & uv venv --python 3.11 --allow-existing $VenvDir
-            if ($LASTEXITCODE -eq 0) {
-                $VenvReady = $true
-            }
         }
 
         # 阶段 2B：从 uv.lock 极速导出锁定依赖清单（彻底跳过未选用的 llama-cpp-python 等重型源）
@@ -477,7 +556,12 @@ if ($CnMirror) {
             Remove-Item Env:UV_PYTHON_INSTALL_MIRROR -ErrorAction SilentlyContinue
             Write-Host ""
             Write-Host "[镜像通道未通过] 正在自动回退到官方锁定源同步（通道 3/3）..."
-            & uv sync --frozen --project $EngineDir @ExportExtras
+            Clear-UvPythonJunctions $env:UV_PYTHON_INSTALL_DIR
+            $SyncPyArgs = @()
+            if (-not [string]::IsNullOrWhiteSpace($ResolvedPyArg)) {
+                $SyncPyArgs = @("--python", $ResolvedPyArg)
+            }
+            & uv sync --frozen --project $EngineDir @SyncPyArgs @ExportExtras
             if ($LASTEXITCODE -eq 0) {
                 $SyncOk = $true
             }
@@ -490,8 +574,16 @@ if ($CnMirror) {
         } catch {}
     }
 } else {
+    Write-Host "[阶段 2A] 正在创建/确认独立 Python 3.11 虚拟环境..."
+    $ResolvedPyArg = Resolve-AndCreatePython311Venv -TargetVenvDir $VenvDir -UseCnMirror $false
+    Clear-UvPythonJunctions $env:UV_PYTHON_INSTALL_DIR
+    $SyncPyArgs = @()
+    if (-not [string]::IsNullOrWhiteSpace($ResolvedPyArg)) {
+        $SyncPyArgs = @("--python", $ResolvedPyArg)
+    }
+
     Write-Host "[通道 1/2] 正在通过官方锁定源同步组件..."
-    & uv sync --frozen --project $EngineDir @ExportExtras
+    & uv sync --frozen --project $EngineDir @SyncPyArgs @ExportExtras
     if ($LASTEXITCODE -eq 0) {
         $SyncOk = $true
     }
@@ -499,7 +591,8 @@ if ($CnMirror) {
     if (-not $SyncOk) {
         Write-Host ""
         Write-Host "[提示] 锁定模式同步未通过，正在尝试常规模式重新同步（2/2）..."
-        & uv sync --project $EngineDir @ExportExtras
+        Clear-UvPythonJunctions $env:UV_PYTHON_INSTALL_DIR
+        & uv sync --project $EngineDir @SyncPyArgs @ExportExtras
         if ($LASTEXITCODE -eq 0) {
             $SyncOk = $true
         }
