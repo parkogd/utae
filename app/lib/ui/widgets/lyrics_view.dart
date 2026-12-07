@@ -184,7 +184,7 @@ class _LyricsViewState extends State<LyricsView> {
     final abEnd = widget.engineState.abEndLineIndex;
 
     return ListView.builder(
-      padding: const EdgeInsets.fromLTRB(16, 28, 16, 272),
+      padding: const EdgeInsets.fromLTRB(16, 24, 16, 72),
       itemCount: widget.lines.length,
       itemBuilder: (context, index) {
         final line = widget.lines[index];
@@ -224,18 +224,20 @@ class _LyricsViewState extends State<LyricsView> {
 
         return KeyedSubtree(
           key: _lineKeys[index],
-          child: Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 720),
-              child: _buildLineItem(
-                context: context,
-                palette: palette,
-                index: index,
-                line: line,
-                isActive: isActive,
-                isSingleLooping: isSingleLooping,
-                isInAbRange: isInAbRange,
-                abBadgeLabel: abBadgeLabel,
+          child: RepaintBoundary(
+            child: Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 720),
+                child: _buildLineItem(
+                  context: context,
+                  palette: palette,
+                  index: index,
+                  line: line,
+                  isActive: isActive,
+                  isSingleLooping: isSingleLooping,
+                  isInAbRange: isInAbRange,
+                  abBadgeLabel: abBadgeLabel,
+                ),
               ),
             ),
           ),

@@ -334,7 +334,12 @@ void main() {
       expect(vocals.lastPitch, closeTo(1.0, 0.0001));
     });
 
-    test('pauseMainOnTts 为 true 且 resumeMainAfterTts 为默认 true 时，TTS 播完自动恢复主音乐',
+    test('新初始化引擎默认开启点词暂停主音乐与朗读结束后保持暂停', () {
+      expect(engine.state.pauseMainOnTts, isTrue);
+      expect(engine.state.resumeMainAfterTts, isFalse);
+    });
+
+    test('pauseMainOnTts 为 true 且显式开启 resumeMainAfterTts 时，TTS 播完自动恢复主音乐',
         () async {
       final tempDir = Directory.systemTemp.createTempSync('utae_tts_resume_');
       addTearDown(() {
@@ -351,7 +356,9 @@ void main() {
         instrumentalPath: '/tmp/i.opus',
         originalPath: null,
       );
-      engine.setPauseMainOnTts(true);
+      expect(engine.state.pauseMainOnTts, isTrue);
+      expect(engine.state.resumeMainAfterTts, isFalse);
+      engine.setResumeMainAfterTts(true);
       expect(engine.state.resumeMainAfterTts, isTrue);
 
       await engine.play();
@@ -367,7 +374,7 @@ void main() {
       expect(engine.state.isPlaying, isTrue);
     });
 
-    test('pauseMainOnTts 为 true 且 resumeMainAfterTts 为 false 时，TTS 播完保持暂停不自动续播',
+    test('默认状态下（pauseMainOnTts 为 true 且 resumeMainAfterTts 为 false），TTS 播完保持暂停不自动续播',
         () async {
       final tempDir = Directory.systemTemp.createTempSync('utae_tts_stay_');
       addTearDown(() {
@@ -384,8 +391,7 @@ void main() {
         instrumentalPath: '/tmp/i.opus',
         originalPath: null,
       );
-      engine.setPauseMainOnTts(true);
-      engine.setResumeMainAfterTts(false);
+      expect(engine.state.pauseMainOnTts, isTrue);
       expect(engine.state.resumeMainAfterTts, isFalse);
 
       await engine.play();
@@ -401,13 +407,14 @@ void main() {
       expect(engine.state.isPlaying, isFalse);
       expect(inst.playCount, playCountAfterStart);
 
-      // 切换歌曲后仍保留 resumeMainAfterTts 偏好
+      // 切换歌曲后仍保留 pauseMainOnTts / resumeMainAfterTts 偏好
       await engine.loadSong(
         audioMode: 'single',
         vocalsPath: null,
         instrumentalPath: null,
         originalPath: '/tmp/original.opus',
       );
+      expect(engine.state.pauseMainOnTts, isTrue);
       expect(engine.state.resumeMainAfterTts, isFalse);
     });
 

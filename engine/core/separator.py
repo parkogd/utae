@@ -25,7 +25,11 @@ from core.audio_utils import (
     normalize_single_track,
     probe_audio_info,
 )
-from core.model_cache import ensure_demucs_model_cached, get_model_cache_paths
+from core.model_cache import (
+    ensure_demucs_model_cached,
+    ensure_roformer_model_cached,
+    get_model_cache_paths,
+)
 from core.models import AudioMode, CloudAudioConfig, DemucsConfig, EngineConfig
 
 logger = logging.getLogger(__name__)
@@ -251,6 +255,199 @@ class DemucsSeparator:
 
     def unload(self) -> None:
         """卸载模型并彻底释放 GPU 显存。"""
+        if self._model is not None:
+            del self._model
+            self._model = None
+        gc.collect()
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+                torch.cuda.ipc_collect()
+        except Exception:
+            pass
+
+
+class BSRoformerSeparator:
+    """BS-RoFormer 歌姬 / 二次元人声增强本地分离器（支持 CUDA FP16 与 CPU 推理）。
+
+    严守两轨无冗余与严格相位对齐红线：
+    - 伴奏轨严格按 `instrumental = original - vocals` 相减计算，确保两轨相加 100% 还原原曲；
+    - 仅保存同增益归一化的 `vocals.opus` 与 `instrumental.opus`；
+    - 推理结束可通过 `unload()` 立即释放 GPU 显存。
+    """
+
+    def __init__(
+        self,
+        config: DemucsConfig,
+        ffmpeg_path: str = "",
+        *,
+        force_cpu: bool = False,
+        use_cn_mirror: bool = True,
+        data_dir: str | Path | None = None,
+    ) -> None:
+        self._config = config
+        self._ffmpeg_path = ffmpeg_path
+        self._force_cpu = force_cpu
+        self._use_cn_mirror = use_cn_mirror
+        self._data_dir = Path(data_dir) if data_dir is not None else None
+        self._model: Any = None
+        self._device: str = "cpu"
+        self.uses_gpu_vram: bool = (not force_cpu) and config.device.startswith("cuda")
+
+    def _ensure_loaded(
+        self,
+        on_progress: Callable[[float, str], None] | None = None,
+    ) -> None:
+        if self._model is not None:
+            return
+        import torch
+
+        from core.bs_roformer import BS_ROFORMER_RESURRECTION_CONFIG, BSRoformer
+
+        want_cuda = (
+            (not self._force_cpu)
+            and self._config.device.startswith("cuda")
+            and torch.cuda.is_available()
+        )
+        self._device = self._config.device if want_cuda else "cpu"
+        self.uses_gpu_vram = self._device.startswith("cuda")
+        if (not self._force_cpu) and self._config.device.startswith("cuda") and not want_cuda:
+            logger.warning("未检测到可用 CUDA，BS-RoFormer 将回退到 CPU 模式。")
+
+        dl_progress: Callable[[float, str], None] | None = None
+        if on_progress is not None:
+            on_progress(0.01, "正在准备 BS-RoFormer 歌姬人声增强模型...")
+
+            def _map_dl_progress(ratio: float, msg: str) -> None:
+                clamped = max(0.0, min(1.0, ratio))
+                on_progress(0.01 + 0.04 * clamped, msg)
+
+            dl_progress = _map_dl_progress
+
+        ckpt_path = ensure_roformer_model_cached(
+            "bs_roformer",
+            data_dir=self._data_dir,
+            use_cn_mirror=self._use_cn_mirror,
+            on_progress=dl_progress,
+        )
+
+        if on_progress is not None:
+            on_progress(0.05, "正在载入 BS-RoFormer 模型权重到内存...")
+
+        logger.info("正在加载 BS-RoFormer 模型 %s (%s)...", ckpt_path.name, self._device)
+        model = BSRoformer(**BS_ROFORMER_RESURRECTION_CONFIG)
+        raw_state = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        if (
+            isinstance(raw_state, dict)
+            and "state_dict" in raw_state
+            and isinstance(raw_state["state_dict"], dict)
+        ):
+            state_dict = raw_state["state_dict"]
+        else:
+            state_dict = raw_state
+        model.load_state_dict(state_dict, strict=True)
+        model.to(self._device)
+        model.eval()
+        self._model = model
+
+    def separate(
+        self,
+        input_audio: str | Path,
+        output_dir: str | Path,
+        *,
+        bitrate: str = "128k",
+        on_progress: Callable[[float, str], None] | None = None,
+    ) -> SeparationResult:
+        """使用 BS-RoFormer 分离人声，并通过 original - vocals 生成严格相位对齐伴奏轨。"""
+        import torch
+
+        from core.bs_roformer import (
+            BS_ROFORMER_RESURRECTION_CONFIG,
+            separate_waveform_bs_roformer,
+        )
+
+        self._ensure_loaded(on_progress=on_progress)
+        assert self._model is not None
+
+        out_dir = Path(output_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        if on_progress:
+            on_progress(0.06, "正在解码源音频...")
+
+        sr = int(BS_ROFORMER_RESURRECTION_CONFIG["sample_rate"])
+        chunk_size = int(getattr(self._model, "chunk_size", BS_ROFORMER_RESURRECTION_CONFIG["chunk_size"]))
+        num_overlap = int(getattr(self._model, "num_overlap", BS_ROFORMER_RESURRECTION_CONFIG["num_overlap"]))
+
+        audio_np, _ = decode_audio_to_float32(
+            input_audio, sample_rate=sr, channels=2, ffmpeg_path=self._ffmpeg_path
+        )
+
+        if on_progress:
+            on_progress(0.12, f"正在使用 {self._device.upper()} (BS-RoFormer) 分离歌姬人声与伴奏...")
+
+        def _on_chunk_progress(fraction: float) -> None:
+            if on_progress is not None:
+                clamped = max(0.0, min(1.0, fraction))
+                on_progress(
+                    0.12 + 0.63 * clamped,
+                    f"BS-RoFormer 人声分离进度 {int(round(clamped * 100))}%...",
+                )
+
+        vocals_np = separate_waveform_bs_roformer(
+            self._model,
+            audio_np,
+            device=self._device,
+            chunk_size=chunk_size,
+            num_overlap=num_overlap,
+            use_amp=self._device.startswith("cuda"),
+            on_progress=_on_chunk_progress,
+        )
+
+        # 严格相位对齐：伴奏轨由原曲减去人声得到，确保 vocals + instrumental == original
+        inst_np = (audio_np - vocals_np).astype(np.float32, copy=False)
+
+        if self._device.startswith("cuda") and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        if on_progress:
+            on_progress(0.78, "正在执行双轨同增益响度归一化并编码 Opus...")
+
+        vocals_norm, inst_norm, gain_db = normalize_dual_tracks(vocals_np, inst_np, sample_rate=sr)
+
+        vocals_opus = encode_float32_to_opus(
+            vocals_norm,
+            out_dir / "vocals.opus",
+            sample_rate=sr,
+            bitrate=bitrate,
+            ffmpeg_path=self._ffmpeg_path,
+        )
+        instrumental_opus = encode_float32_to_opus(
+            inst_norm,
+            out_dir / "instrumental.opus",
+            sample_rate=sr,
+            bitrate=bitrate,
+            ffmpeg_path=self._ffmpeg_path,
+        )
+
+        info = probe_audio_info(vocals_opus, ffmpeg_path=self._ffmpeg_path)
+        if on_progress:
+            on_progress(1.0, f"BS-RoFormer 人声与伴奏分离完成（统一增益 {gain_db:+.1f} dB）")
+
+        return SeparationResult(
+            vocals_opus=vocals_opus,
+            instrumental_opus=instrumental_opus,
+            vocals_wav_for_whisper=None,
+            duration_ms=info["duration_ms"],
+            audio_mode="dual",
+            original_opus=None,
+            applied_gain_db=gain_db,
+        )
+
+    def unload(self) -> None:
+        """卸载 BS-RoFormer 模型并彻底释放 GPU 显存。"""
         if self._model is not None:
             del self._model
             self._model = None
@@ -779,9 +976,17 @@ def create_separation_backend(
     audio_profile: str | None = None,
     use_cn_mirror: bool = True,
 ) -> SeparationBackend:
-    """根据 audio_profile 创建对应的人声分离后端实例。"""
+    """根据 audio_profile 与 demucs.model_name 创建对应的人声分离后端实例。"""
     profile = audio_profile or config.audio_profile
     if profile == "local_cuda":
+        if config.demucs.model_name == "bs_roformer":
+            return BSRoformerSeparator(
+                config.demucs,
+                ffmpeg_path=config.ffmpeg_path,
+                force_cpu=False,
+                use_cn_mirror=use_cn_mirror,
+                data_dir=data_dir,
+            )
         return DemucsSeparator(
             config.demucs,
             ffmpeg_path=config.ffmpeg_path,
@@ -789,6 +994,14 @@ def create_separation_backend(
             use_cn_mirror=use_cn_mirror,
         )
     if profile == "local_cpu":
+        if config.demucs.model_name == "bs_roformer":
+            return BSRoformerSeparator(
+                config.demucs,
+                ffmpeg_path=config.ffmpeg_path,
+                force_cpu=True,
+                use_cn_mirror=use_cn_mirror,
+                data_dir=data_dir,
+            )
         return DemucsSeparator(
             config.demucs,
             ffmpeg_path=config.ffmpeg_path,

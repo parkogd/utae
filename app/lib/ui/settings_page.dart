@@ -1268,6 +1268,19 @@ class _SettingsPageState extends State<SettingsPage> {
     }
   }
 
+  static String _demucsModelLabel(String model) {
+    switch (model) {
+      case 'htdemucs':
+        return '标准人声（真人 / 流行推荐 · 默认）';
+      case 'bs_roformer':
+        return '歌姬 / 二次元增强（初音未来 / Vocaloid 推荐）';
+      case 'htdemucs_ft':
+        return '精细多轨增强（复杂摇滚 / 重编曲推荐）';
+      default:
+        return model;
+    }
+  }
+
   static String _analysisProfileLabel(String id) {
     switch (id) {
       case 'cloud_llm':
@@ -1831,6 +1844,40 @@ class _SettingsPageState extends State<SettingsPage> {
                 setState(() => _config = _config.copyWith(audioProfile: v));
               },
             ),
+            if (_config.audioProfile == 'local_cuda' ||
+                _config.audioProfile == 'local_cpu') ...[
+              const SizedBox(height: 14),
+              _buildDropdownField(
+                label: '人声分离模式',
+                value: kDemucsModels.contains(_config.demucsModel)
+                    ? _config.demucsModel
+                    : 'htdemucs',
+                items: kDemucsModels
+                    .map(
+                      (model) => DropdownMenuItem<String>(
+                        value: model,
+                        child: Text(
+                          _demucsModelLabel(model),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    )
+                    .toList(),
+                onChanged: (v) {
+                  if (v == null) return;
+                  setState(() => _config = _config.copyWith(demucsModel: v));
+                },
+              ),
+              const SizedBox(height: 6),
+              Text(
+                '日常真人歌曲保持“标准人声”即可；制作初音未来等电子合成歌姬歌曲时，推荐切换到“歌姬 / 二次元增强”（约 195MB，首次使用自动从国内源下载）。',
+                style: TextStyle(
+                  fontSize: 12,
+                  height: 1.45,
+                  color: palette.textSecondary,
+                ),
+              ),
+            ],
             const SizedBox(height: 14),
             _buildDropdownField(
               label: '歌词翻译与注解方式',
@@ -2451,12 +2498,15 @@ class _EnvInstallProgressDialog extends StatefulWidget {
 
 class _EnvInstallProgressDialogState extends State<_EnvInstallProgressDialog> {
   static const int _maxLogLines = 250;
+  static const Duration _logFlushInterval = Duration(milliseconds: 50);
   static final RegExp _ansiPattern = RegExp(r'\x1B\[[0-9;]*[a-zA-Z]');
 
   Process? _process;
   StreamSubscription<String>? _stdoutSub;
   StreamSubscription<String>? _stderrSub;
   final ScrollController _logScrollController = ScrollController();
+  Timer? _logFlushTimer;
+  bool _logDirty = false;
 
   final List<String> _logLines = <String>[];
   String _stdoutPending = '';
@@ -2478,6 +2528,7 @@ class _EnvInstallProgressDialogState extends State<_EnvInstallProgressDialog> {
 
   @override
   void dispose() {
+    _cancelLogFlushTimer();
     _stdoutSub?.cancel();
     _stderrSub?.cancel();
     if (_running) {
@@ -2534,6 +2585,7 @@ class _EnvInstallProgressDialogState extends State<_EnvInstallProgressDialog> {
       await _stdoutSub?.cancel();
       await _stderrSub?.cancel();
       _flushPendingLines();
+      _cancelLogFlushTimer();
 
       if (!mounted) return;
       setState(() {
@@ -2554,7 +2606,9 @@ class _EnvInstallProgressDialogState extends State<_EnvInstallProgressDialog> {
           _errorMessage = '安装程序异常退出（错误码 $exitCode），可复制下方日志排查原因。';
         }
       });
+      _scrollLogToBottom();
     } catch (e) {
+      _cancelLogFlushTimer();
       if (!mounted) return;
       setState(() {
         _running = false;
@@ -2588,27 +2642,38 @@ class _EnvInstallProgressDialogState extends State<_EnvInstallProgressDialog> {
       changed = true;
     }
     if (changed) {
-      setState(() {});
-      _scrollLogToBottom();
+      _scheduleLogFlush();
     }
   }
 
+  void _scheduleLogFlush() {
+    _logDirty = true;
+    if (_logFlushTimer?.isActive ?? false) return;
+    _logFlushTimer = Timer(_logFlushInterval, () {
+      _logFlushTimer = null;
+      if (!mounted || !_logDirty) return;
+      _logDirty = false;
+      setState(() {});
+      _scrollLogToBottom();
+    });
+  }
+
+  void _cancelLogFlushTimer() {
+    _logFlushTimer?.cancel();
+    _logFlushTimer = null;
+    _logDirty = false;
+  }
+
   void _flushPendingLines() {
-    var changed = false;
     for (final pending in [_stdoutPending, _stderrPending]) {
       final cleaned = pending.replaceAll(_ansiPattern, '').trimRight();
       if (cleaned.trim().isNotEmpty) {
         _appendLogLineLocked(cleaned);
         _updateStageFromLine(cleaned);
-        changed = true;
       }
     }
     _stdoutPending = '';
     _stderrPending = '';
-    if (changed && mounted) {
-      setState(() {});
-      _scrollLogToBottom();
-    }
   }
 
   void _appendLogLineLocked(String line) {
@@ -2648,6 +2713,7 @@ class _EnvInstallProgressDialogState extends State<_EnvInstallProgressDialog> {
 
   Future<void> _cancelInstall() async {
     if (!_running || _cancelling) return;
+    _cancelLogFlushTimer();
     setState(() {
       _cancelling = true;
       _cancelled = true;
@@ -2674,12 +2740,14 @@ class _EnvInstallProgressDialogState extends State<_EnvInstallProgressDialog> {
     final Widget statusIcon;
     final String titleText;
     if (_running) {
-      statusIcon = SizedBox(
-        width: 20,
-        height: 20,
-        child: CircularProgressIndicator(
-          strokeWidth: 2.4,
-          color: palette.accent,
+      statusIcon = RepaintBoundary(
+        child: SizedBox(
+          width: 20,
+          height: 20,
+          child: CircularProgressIndicator(
+            strokeWidth: 2.4,
+            color: palette.accent,
+          ),
         ),
       );
       titleText = widget.isRepair ? '正在修复制歌环境' : '正在安装制歌环境';
@@ -2742,18 +2810,20 @@ class _EnvInstallProgressDialogState extends State<_EnvInstallProgressDialog> {
                 ),
               ),
               const SizedBox(height: 10),
-              ClipRRect(
-                borderRadius: BorderRadius.circular(6),
-                child: LinearProgressIndicator(
-                  value: _progress,
-                  minHeight: 7,
-                  backgroundColor: palette.surfaceSubtle,
-                  valueColor: AlwaysStoppedAnimation<Color>(
-                    _succeeded
-                        ? palette.successFg
-                        : (!_running && !_succeeded)
-                            ? palette.dangerFg
-                            : palette.accent,
+              RepaintBoundary(
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(6),
+                  child: LinearProgressIndicator(
+                    value: _progress,
+                    minHeight: 7,
+                    backgroundColor: palette.surfaceSubtle,
+                    valueColor: AlwaysStoppedAnimation<Color>(
+                      _succeeded
+                          ? palette.successFg
+                          : (!_running && !_succeeded)
+                              ? palette.dangerFg
+                              : palette.accent,
+                    ),
                   ),
                 ),
               ),
@@ -2780,30 +2850,46 @@ class _EnvInstallProgressDialogState extends State<_EnvInstallProgressDialog> {
                 ),
               ],
               const SizedBox(height: 12),
-              Container(
-                width: double.infinity,
-                height: 240,
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: palette.surfaceSubtle,
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: palette.borderSubtle),
-                ),
-                child: Scrollbar(
-                  controller: _logScrollController,
-                  thumbVisibility: true,
-                  child: SingleChildScrollView(
-                    controller: _logScrollController,
-                    child: SelectableText(
-                      _logLines.isEmpty
-                          ? '正在连接安装程序，请稍候...'
-                          : _logLines.join('\n'),
-                      style: TextStyle(
-                        fontSize: 12,
-                        height: 1.45,
-                        fontFamily: 'Consolas',
-                        fontFamilyFallback: const ['monospace'],
-                        color: palette.textPrimary,
+              RepaintBoundary(
+                child: Container(
+                  width: double.infinity,
+                  height: 240,
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: palette.borderSubtle),
+                  ),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(9),
+                    child: Material(
+                      color: palette.surfaceSubtle,
+                      child: SelectionArea(
+                        child: Scrollbar(
+                          controller: _logScrollController,
+                          thumbVisibility: true,
+                          child: ListView.builder(
+                            controller: _logScrollController,
+                            padding: const EdgeInsets.all(10),
+                            physics: const ClampingScrollPhysics(),
+                            itemCount:
+                                _logLines.isEmpty ? 1 : _logLines.length,
+                            itemBuilder: (context, index) {
+                              final lineText = _logLines.isEmpty
+                                  ? '正在启动安装程序，请稍候...'
+                                  : _logLines[index];
+                              return Text(
+                                lineText,
+                                softWrap: true,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  height: 1.45,
+                                  fontFamily: 'Consolas',
+                                  fontFamilyFallback: const ['monospace'],
+                                  color: palette.textPrimary,
+                                ),
+                              );
+                            },
+                          ),
+                        ),
                       ),
                     ),
                   ),

@@ -93,7 +93,12 @@ class EngineTaskDialog extends StatefulWidget {
 }
 
 class _EngineTaskDialogState extends State<EngineTaskDialog> {
+  static const Duration _logFlushInterval = Duration(milliseconds: 50);
+
   StreamSubscription<EngineProgressEvent>? _sub;
+  final ScrollController _scrollController = ScrollController();
+  Timer? _logFlushTimer;
+  bool _logDirty = false;
   bool _running = true;
   bool _succeeded = false;
   bool _cancelled = false;
@@ -121,11 +126,40 @@ class _EngineTaskDialogState extends State<EngineTaskDialog> {
 
   @override
   void dispose() {
+    _cancelLogFlushTimer();
     _sub?.cancel();
     if (_running) {
       widget.runner.cancelActiveProcess();
     }
+    _scrollController.dispose();
     super.dispose();
+  }
+
+  void _scrollLogToBottom() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scrollController.hasClients) return;
+      _scrollController.jumpTo(
+        _scrollController.position.maxScrollExtent,
+      );
+    });
+  }
+
+  void _scheduleLogFlush() {
+    _logDirty = true;
+    if (_logFlushTimer?.isActive ?? false) return;
+    _logFlushTimer = Timer(_logFlushInterval, () {
+      _logFlushTimer = null;
+      if (!mounted || !_logDirty) return;
+      _logDirty = false;
+      setState(() {});
+      _scrollLogToBottom();
+    });
+  }
+
+  void _cancelLogFlushTimer() {
+    _logFlushTimer?.cancel();
+    _logFlushTimer = null;
+    _logDirty = false;
   }
 
   void _appendLog(String text) {
@@ -143,34 +177,41 @@ class _EngineTaskDialogState extends State<EngineTaskDialog> {
     _sub = stream.listen(
       (evt) {
         if (!mounted) return;
-        setState(() {
-          _stage = evt.stage;
-          _progress = evt.progress.clamp(0.0, 1.0);
-          if (evt.message.trim().isNotEmpty) {
-            _message = evt.message.trim();
-            _appendLog('[${engineStageLabelZh(evt.stage)}] $_message');
-          }
-          final evtSongId = evt.songId?.trim();
-          if (evtSongId != null && evtSongId.isNotEmpty) {
-            _songId = evtSongId;
-          }
-          if (evt.notesMayBeStale == true) {
-            _notesMayBeStale = true;
-          }
-          if (evt.isCompleted) {
-            _succeeded = true;
-            _progress = 1.0;
-          } else if (evt.isFailed) {
-            _succeeded = false;
-            final evtErr = evt.error?.trim();
-            _errorMessage = (evtErr != null && evtErr.isNotEmpty)
-                ? evtErr
-                : evt.message;
-          }
-        });
+        _stage = evt.stage;
+        _progress = evt.progress.clamp(0.0, 1.0);
+        if (evt.message.trim().isNotEmpty) {
+          _message = evt.message.trim();
+          _appendLog('[${engineStageLabelZh(evt.stage)}] $_message');
+        }
+        final evtSongId = evt.songId?.trim();
+        if (evtSongId != null && evtSongId.isNotEmpty) {
+          _songId = evtSongId;
+        }
+        if (evt.notesMayBeStale == true) {
+          _notesMayBeStale = true;
+        }
+        if (evt.isCompleted) {
+          _succeeded = true;
+          _progress = 1.0;
+          _cancelLogFlushTimer();
+          setState(() {});
+          _scrollLogToBottom();
+        } else if (evt.isFailed) {
+          _succeeded = false;
+          final evtErr = evt.error?.trim();
+          _errorMessage = (evtErr != null && evtErr.isNotEmpty)
+              ? evtErr
+              : evt.message;
+          _cancelLogFlushTimer();
+          setState(() {});
+          _scrollLogToBottom();
+        } else {
+          _scheduleLogFlush();
+        }
       },
       onError: (Object err) {
         if (!mounted) return;
+        _cancelLogFlushTimer();
         setState(() {
           _running = false;
           _succeeded = false;
@@ -178,15 +219,18 @@ class _EngineTaskDialogState extends State<EngineTaskDialog> {
           _message = '任务执行失败';
           _appendLog('错误：$err');
         });
+        _scrollLogToBottom();
       },
       onDone: () {
         if (!mounted) return;
+        _cancelLogFlushTimer();
         setState(() {
           _running = false;
           if (!_cancelled && _errorMessage == null && _stage == 'completed') {
             _succeeded = true;
           }
         });
+        _scrollLogToBottom();
       },
       cancelOnError: false,
     );
@@ -194,12 +238,14 @@ class _EngineTaskDialogState extends State<EngineTaskDialog> {
 
   Future<void> _cancelTask() async {
     if (!_running) return;
+    _cancelLogFlushTimer();
     setState(() {
       _cancelled = true;
       _running = false;
       _message = '正在取消任务...';
       _appendLog('用户已取消任务');
     });
+    _scrollLogToBottom();
     await _sub?.cancel();
     _sub = null;
     await widget.runner.cancelActiveProcess();
@@ -267,17 +313,19 @@ class _EngineTaskDialogState extends State<EngineTaskDialog> {
       child: AlertDialog(
         title: Row(
           children: [
-            Icon(
-              _running
-                  ? Icons.autorenew_rounded
-                  : _succeeded
-                      ? Icons.check_circle_rounded
-                      : Icons.error_outline_rounded,
-              color: _running
-                  ? palette.accent
-                  : _succeeded
-                      ? palette.successFg
-                      : palette.dangerFg,
+            RepaintBoundary(
+              child: Icon(
+                _running
+                    ? Icons.autorenew_rounded
+                    : _succeeded
+                        ? Icons.check_circle_rounded
+                        : Icons.error_outline_rounded,
+                color: _running
+                    ? palette.accent
+                    : _succeeded
+                        ? palette.successFg
+                        : palette.dangerFg,
+              ),
             ),
             const SizedBox(width: 10),
             Expanded(
@@ -327,11 +375,13 @@ class _EngineTaskDialogState extends State<EngineTaskDialog> {
                   ],
                 ),
                 const SizedBox(height: 8),
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(6),
-                  child: LinearProgressIndicator(
-                    minHeight: 8,
-                    value: _running && _progress <= 0 ? null : _progress,
+                RepaintBoundary(
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(6),
+                    child: LinearProgressIndicator(
+                      minHeight: 8,
+                      value: _running && _progress <= 0 ? null : _progress,
+                    ),
                   ),
                 ),
                 const SizedBox(height: 10),
@@ -398,23 +448,46 @@ class _EngineTaskDialogState extends State<EngineTaskDialog> {
                     ),
                   ),
                   children: [
-                    Container(
-                      width: double.infinity,
-                      constraints: const BoxConstraints(maxHeight: 160),
-                      padding: const EdgeInsets.all(10),
-                      decoration: BoxDecoration(
-                        color: palette.surfaceSubtle,
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: palette.borderSubtle),
-                      ),
-                      child: SingleChildScrollView(
-                        child: SelectableText(
-                          _logs.join('\n'),
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            fontFamily: 'monospace',
-                            color: palette.textPrimary,
-                            height: 1.45,
+                    RepaintBoundary(
+                      child: Container(
+                        width: double.infinity,
+                        height: 160,
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: palette.borderSubtle),
+                        ),
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(7),
+                          child: Material(
+                            color: palette.surfaceSubtle,
+                            child: SelectionArea(
+                              child: Scrollbar(
+                                controller: _scrollController,
+                                thumbVisibility: true,
+                                child: ListView.builder(
+                                  controller: _scrollController,
+                                  padding: const EdgeInsets.all(10),
+                                  physics: const ClampingScrollPhysics(),
+                                  itemCount: _logs.isEmpty ? 1 : _logs.length,
+                                  itemBuilder: (context, index) {
+                                    final lineText = _logs.isEmpty
+                                        ? '暂无进度日志'
+                                        : _logs[index];
+                                    return Text(
+                                      lineText,
+                                      softWrap: true,
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        fontFamily: 'Consolas',
+                                        fontFamilyFallback: const ['monospace'],
+                                        color: palette.textPrimary,
+                                        height: 1.45,
+                                      ),
+                                    );
+                                  },
+                                ),
+                              ),
+                            ),
                           ),
                         ),
                       ),

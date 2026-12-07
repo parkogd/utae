@@ -35,6 +35,12 @@ DEMUCS_MODEL_CHECKPOINTS: dict[str, list[tuple[str, str]]] = {
         ("f7e0c4bc-ba3fe64a.th", "ba3fe64a"),
     ],
 }
+MODELSCOPE_ROFORMER_BASE_URL = (
+    "https://modelscope.cn/models/GuChenSu/MSST-GUI-backup/resolve/master/%E5%88%86%E7%A6%BB/pretrain"
+)
+ROFORMER_MODEL_CHECKPOINTS: dict[str, tuple[str, str]] = {
+    "bs_roformer": ("BS-Roformer-Resurrection.ckpt", "9dbfe5cb"),
+}
 MODELSCOPE_WHISPER_REPOS: dict[str, str] = {
     "large-v3-turbo": "pengzhendong/faster-whisper-large-v3-turbo",
     "deepdml/faster-whisper-large-v3-turbo-ct2": "pengzhendong/faster-whisper-large-v3-turbo",
@@ -59,6 +65,7 @@ class ModelCachePaths:
     gguf_dir: Path
     tts_dir: Path
     dict_dir: Path
+    roformer_dir: Path
 
 
 def get_model_cache_paths(data_dir: str | Path) -> ModelCachePaths:
@@ -74,6 +81,7 @@ def get_model_cache_paths(data_dir: str | Path) -> ModelCachePaths:
         gguf_dir=root / "gguf",
         tts_dir=root / "tts",
         dict_dir=root / "dict",
+        roformer_dir=root / "roformer",
     )
 
 
@@ -96,6 +104,7 @@ def configure_model_cache(
             paths.gguf_dir,
             paths.tts_dir,
             paths.dict_dir,
+            paths.roformer_dir,
         ):
             p.mkdir(parents=True, exist_ok=True)
 
@@ -367,6 +376,65 @@ def ensure_demucs_model_cached(
     except Exception as exc:
         logger.warning("从国内镜像下载 Demucs 模型 %s 失败，将回退默认源: %s", model_name, exc)
         return False
+
+
+def ensure_roformer_model_cached(
+    model_name: str = "bs_roformer",
+    *,
+    data_dir: str | Path | None = None,
+    use_cn_mirror: bool = True,
+    on_progress: Callable[[float, str], None] | None = None,
+) -> Path:
+    """确保 BS-RoFormer 歌姬人声增强模型权重已缓存至 {models_dir}/roformer/ 并返回本地路径。"""
+    checkpoint = ROFORMER_MODEL_CHECKPOINTS.get(model_name)
+    if checkpoint is None:
+        raise ValueError(
+            f"不支持的 RoFormer 模型名称: {model_name}（可用: {sorted(ROFORMER_MODEL_CHECKPOINTS)}）"
+        )
+
+    filename, sha_prefix = checkpoint
+    if data_dir is not None and str(data_dir).strip():
+        roformer_dir = get_model_cache_paths(data_dir).roformer_dir
+    elif os.environ.get("UTAE_MODELS_DIR", "").strip():
+        roformer_dir = Path(os.environ["UTAE_MODELS_DIR"].strip()) / "roformer"
+    else:
+        torch_home = Path(os.environ.get("TORCH_HOME") or (Path.home() / ".cache" / "torch"))
+        roformer_dir = torch_home.parent / "roformer"
+
+    target_path = roformer_dir / filename
+    if target_path.is_file() and target_path.stat().st_size > _MIN_MODEL_FILE_BYTES:
+        return target_path
+
+    roformer_dir.mkdir(parents=True, exist_ok=True)
+    url = f"{MODELSCOPE_ROFORMER_BASE_URL}/{filename}"
+
+    def _on_bytes(done: int, total: int) -> None:
+        if on_progress is None:
+            return
+        ratio = min(1.0, done / total) if total > 0 else 0.0
+        pct = int(round(ratio * 100))
+        done_mb = done / (1024 * 1024)
+        total_mb = (total if total > 0 else done) / (1024 * 1024)
+        source_label = "国内镜像" if use_cn_mirror else "魔搭源"
+        on_progress(
+            ratio,
+            f"正在从{source_label}下载 BS-RoFormer 歌姬人声模型... {pct}% ({done_mb:.1f}/{total_mb:.1f} MB)",
+        )
+
+    try:
+        _download_file_stream(
+            url,
+            target_path,
+            expected_sha256_prefix=sha_prefix,
+            on_bytes=_on_bytes,
+        )
+    except Exception as exc:
+        raise RuntimeError(
+            f"下载 BS-RoFormer 人声分离模型 ({filename}) 失败: {exc}。"
+            f"请检查网络连接，或手动将 {filename} 放置到 {roformer_dir} 目录。"
+        ) from exc
+
+    return target_path
 
 
 def ensure_whisper_model_cached(

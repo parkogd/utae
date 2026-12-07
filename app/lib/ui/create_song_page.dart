@@ -55,6 +55,7 @@ class _CreateSongPageState extends State<CreateSongPage> {
   bool _inspecting = false;
   bool _skipTts = false;
   bool _allowWhisperFallback = false;
+  String? _demucsModelOverride;
 
   // Step 2: 多源搜歌词与策略
   final _lyricsQueryController = TextEditingController();
@@ -588,6 +589,7 @@ class _CreateSongPageState extends State<CreateSongPage> {
       coverPath: _coverPath,
       skipTts: _skipTts,
       allowWhisperFallback: _allowWhisperFallback,
+      demucsModel: _demucsModelOverride,
     );
 
     _taskSub = stream.listen(
@@ -1108,6 +1110,55 @@ class _CreateSongPageState extends State<CreateSongPage> {
                   ],
                 ),
               ],
+            ),
+            const SizedBox(height: 12),
+            InputDecorator(
+              decoration: const InputDecoration(
+                labelText: '人声分离模式',
+                border: OutlineInputBorder(),
+                isDense: true,
+                contentPadding:
+                    EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+              ),
+              child: DropdownButtonHideUnderline(
+                child: DropdownButton<String?>(
+                  value: _demucsModelOverride,
+                  isExpanded: true,
+                  items: const <DropdownMenuItem<String?>>[
+                    DropdownMenuItem<String?>(
+                      value: null,
+                      child: Text(
+                        '跟随全局设置',
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    DropdownMenuItem<String?>(
+                      value: 'htdemucs',
+                      child: Text(
+                        '标准人声（真人 / 流行推荐）',
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    DropdownMenuItem<String?>(
+                      value: 'bs_roformer',
+                      child: Text(
+                        '歌姬 / 二次元增强（初音 / Vocaloid 推荐）',
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    DropdownMenuItem<String?>(
+                      value: 'htdemucs_ft',
+                      child: Text(
+                        '精细多轨增强（复杂编曲推荐）',
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ],
+                  onChanged: _creating
+                      ? null
+                      : (v) => setState(() => _demucsModelOverride = v),
+                ),
+              ),
             ),
           ],
         ),

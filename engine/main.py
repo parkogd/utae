@@ -99,7 +99,7 @@ logger = logging.getLogger(__name__)
 
 
 def _build_separator(config: EngineConfig, data_dir: Path, audio_profile: str) -> SeparationBackend:
-    if audio_profile == "local_cuda":
+    if audio_profile == "local_cuda" and config.demucs.model_name != "bs_roformer":
         # 走模块级 DemucsSeparator 保持既有 monkeypatch 测试 100% 兼容
         return DemucsSeparator(
             config.demucs,
@@ -446,14 +446,15 @@ async def run_batch_jobs(
     """
     configure_model_cache(data_dir, use_cn_mirror=config.use_cn_mirror)
 
-    sep_cache: dict[str, SeparationBackend] = {}
+    sep_cache: dict[tuple[str, str], SeparationBackend] = {}
     align_cache: dict[str, AlignmentBackend] = {}
     analyzer_cache: dict[str, AnalysisBackend] = {}
 
     # 预先按默认配置构造，确保与既有单测（即使首曲缺词也会校验 unload）行为一致
+    default_sep_key = (config.audio_profile, config.demucs.model_name)
     default_sep = _build_separator(config, data_dir, config.audio_profile)
     default_align = _build_aligner(config, config.audio_profile, data_dir=data_dir)
-    sep_cache[config.audio_profile] = default_sep
+    sep_cache[default_sep_key] = default_sep
     align_cache[config.audio_profile] = default_align
 
     failures = 0
@@ -463,9 +464,22 @@ async def run_batch_jobs(
         for job in jobs:
             eff_audio = job.audio_profile or config.audio_profile
             eff_analysis = job.analysis_profile or config.analysis_profile
+            eff_demucs_model = job.demucs_model or config.demucs.model_name
+            sep_key = (eff_audio, eff_demucs_model)
 
-            if eff_audio not in sep_cache:
-                sep_cache[eff_audio] = _build_separator(config, data_dir, eff_audio)
+            if sep_key not in sep_cache:
+                sep_config = (
+                    config.model_copy(
+                        update={
+                            "demucs": config.demucs.model_copy(
+                                update={"model_name": eff_demucs_model}
+                            )
+                        }
+                    )
+                    if eff_demucs_model != config.demucs.model_name
+                    else config
+                )
+                sep_cache[sep_key] = _build_separator(sep_config, data_dir, eff_audio)
             if eff_audio not in align_cache:
                 align_cache[eff_audio] = _build_aligner(config, eff_audio, data_dir=data_dir)
 
@@ -479,7 +493,7 @@ async def run_batch_jobs(
             strict_serial = (
                 eff_analysis == "local_llm"
                 and config.local_llm.mode == "gguf"
-                and sep_cache[eff_audio].uses_gpu_vram
+                and sep_cache[sep_key].uses_gpu_vram
             )
 
             try:
@@ -487,7 +501,7 @@ async def run_batch_jobs(
                     job,
                     data_dir=data_dir,
                     config=config,
-                    separator=sep_cache[eff_audio],
+                    separator=sep_cache[sep_key],
                     aligner=align_cache[eff_audio],
                     analyzer=analyzer,
                     reporter=reporter,
@@ -496,7 +510,7 @@ async def run_batch_jobs(
                 )
             except LyricsMissingError as exc:
                 if strict_serial:
-                    _release_vram(sep_cache[eff_audio], align_cache[eff_audio], analyzer)
+                    _release_vram(sep_cache[sep_key], align_cache[eff_audio], analyzer)
                 missing_count += 1
                 logger.warning("任务 %s 未命中有效日语歌词，已拦截: %s", job.job_id, exc)
                 reporter.emit(
@@ -508,7 +522,7 @@ async def run_batch_jobs(
             except Exception as exc:
                 if strict_serial:
                     # 严格串行下异常分支也必须及时释放显存，避免下一首加载大模型时 OOM
-                    _release_vram(sep_cache[eff_audio], align_cache[eff_audio], analyzer)
+                    _release_vram(sep_cache[sep_key], align_cache[eff_audio], analyzer)
                 failures += 1
                 logger.exception("任务 %s 执行失败: %s", job.job_id, exc)
                 reporter.emit(
@@ -591,6 +605,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         choices=["edge_tts", "local_onnx", "auto"],
         default="",
         help="覆盖 config.json 中的 tts.provider",
+    )
+    parser.add_argument(
+        "--demucs-model",
+        choices=["htdemucs", "htdemucs_ft", "bs_roformer"],
+        default=None,
+        help="覆盖 config.json 中的 demucs.model_name（bs_roformer 为歌姬/二次元人声增强模型）",
     )
     parser.add_argument("--offline", action="store_true", help="纯离线模式（auto TTS 自动切 local_onnx）")
 
@@ -744,6 +764,8 @@ def _main_impl(argv: list[str] | None, out: TextIO) -> int:
         config.analysis_profile = args.analysis_profile  # type: ignore[assignment]
     if args.tts_provider:
         config.tts.provider = args.tts_provider  # type: ignore[assignment]
+    if args.demucs_model:
+        config.demucs.model_name = args.demucs_model
     if args.skip_tts:
         config.tts.enabled = False
     if args.allow_whisper_fallback:

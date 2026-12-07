@@ -359,7 +359,13 @@ class WhisperConfig(BaseModel):
 
 
 class DemucsConfig(BaseModel):
-    """Demucs / ONNX DirectML 人声分离配置。"""
+    """Demucs / BS-RoFormer / ONNX DirectML 人声分离配置。
+
+    model_name 可选值：
+    - "htdemucs"（默认）：标准人声 / 流行推荐
+    - "htdemucs_ft"：精细四轨
+    - "bs_roformer"：歌姬 / 二次元人声增强（如初音未来 / Vocaloid）
+    """
 
     model_name: str = "htdemucs"
     device: str = "cuda"
@@ -422,6 +428,7 @@ class JobSpec(BaseModel):
     audio_profile: AudioProfile | None = None
     analysis_profile: AnalysisProfile | None = None
     tts_provider: TTSProvider | None = None
+    demucs_model: str | None = None
 
 
 class LyricsCandidate(BaseModel):

@@ -875,6 +875,7 @@ class EngineRunner {
     int? neteaseId,
     bool skipTts = false,
     bool allowWhisperFallback = false,
+    String? demucsModel,
     Duration? timeout,
   }) {
     final cleanUrl = url?.trim() ?? '';
@@ -911,6 +912,9 @@ class EngineRunner {
     }
     if (allowWhisperFallback) {
       args.add('--allow-whisper-fallback');
+    }
+    if (demucsModel != null && demucsModel.trim().isNotEmpty) {
+      args.addAll(['--demucs-model', demucsModel.trim()]);
     }
 
     return runStream(args, timeout: timeout);

@@ -808,9 +808,20 @@ void main() {
 
       expect(engine.state.isReady, isTrue);
       expect(engine.state.isPlaying, isFalse);
+      expect(engine.state.pauseMainOnTts, isTrue);
+      expect(engine.state.resumeMainAfterTts, isFalse);
+
+      final lyricsCardFinder =
+          find.byKey(const Key('practice_lyrics_glass_card'));
+      expect(lyricsCardFinder, findsOneWidget);
 
       final playBtnFinder = find.byKey(const Key('practice_play_pause_button'));
       expect(playBtnFinder, findsOneWidget);
+
+      // 歌词主卡片底边应位于主播放键上方，物理分离不叠压底栏 BackdropFilter
+      final lyricsCardRect = tester.getRect(lyricsCardFinder);
+      final playBtnRect = tester.getRect(playBtnFinder);
+      expect(lyricsCardRect.bottom, lessThanOrEqualTo(playBtnRect.top + 2));
 
       final btnCenter = tester.getCenter(playBtnFinder);
       final upperHalfPoint = btnCenter + const Offset(0, -16);

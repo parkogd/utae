@@ -176,8 +176,8 @@ class AudioEngineState {
     this.abStartLineIndex,
     this.abEndLineIndex,
     this.isTtsPlaying = false,
-    this.pauseMainOnTts = false,
-    this.resumeMainAfterTts = true,
+    this.pauseMainOnTts = true,
+    this.resumeMainAfterTts = false,
   });
 
   bool get isDualTrack => audioMode != 'single';

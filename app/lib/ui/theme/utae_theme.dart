@@ -80,9 +80,9 @@ class UtaePalette extends ThemeExtension<UtaePalette> {
     this.activeLineGlass = const Color(0x9EFFFFFF),
   });
 
-  /// 浅色默认主题（日间 · 夏夜薄荷清风通透毛玻璃）。
+  /// 浅色默认主题（日间 · 薄荷树影清风通透毛玻璃）。
   static const UtaePalette light = UtaePalette(
-    canvasBg: Color(0xFFECF8F5),
+    canvasBg: Color(0xFFEAF7F4),
     surfaceCard: Color(0xFFFFFFFF),
     surfaceSubtle: Color(0xFFEAF3F1),
     borderSubtle: Color(0xFFD5E5E1),
@@ -103,8 +103,8 @@ class UtaePalette extends ThemeExtension<UtaePalette> {
     infoBg: Color(0xFFE0F2FE),
     infoFg: Color(0xFF0369A1),
     shadowColor: Color(0x160D3B36),
-    glassSurface: Color(0xADFFFFFF),
-    glassBorder: Color(0xEBFFFFFF),
+    glassSurface: Color(0xB8FFFFFF),
+    glassBorder: Color(0xE0FFFFFF),
     activeLineGlass: Color(0x9EFFFFFF),
   );
 

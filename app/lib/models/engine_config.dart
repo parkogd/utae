@@ -89,6 +89,12 @@ const List<String> kTtsProviders = [
   'local_onnx',
 ];
 
+const List<String> kDemucsModels = <String>[
+  'htdemucs',
+  'bs_roformer',
+  'htdemucs_ft',
+];
+
 String _maskSecret(String secret) {
   final trimmed = secret.trim();
   if (trimmed.isEmpty) return '<empty>';
@@ -296,6 +302,7 @@ class TtsConfigModel {
 class EngineConfigModel {
   final String audioProfile;
   final String analysisProfile;
+  final String demucsModel;
   final bool useCnMirror;
   final String ffmpegPath;
   final DeepSeekConfigModel deepseek;
@@ -305,6 +312,7 @@ class EngineConfigModel {
   const EngineConfigModel({
     this.audioProfile = 'local_cuda',
     this.analysisProfile = 'cloud_llm',
+    this.demucsModel = 'htdemucs',
     this.useCnMirror = true,
     this.ffmpegPath = '',
     this.deepseek = const DeepSeekConfigModel(),
@@ -317,11 +325,16 @@ class EngineConfigModel {
   factory EngineConfigModel.fromJson(Map<String, dynamic> json) {
     final rawAudio = _asString(json['audio_profile'], 'local_cuda').trim();
     final rawAnalysis = _asString(json['analysis_profile'], 'cloud_llm').trim();
+    final demucsMap = _asMap(json['demucs']);
+    final rawDemucsModel =
+        _asString(demucsMap['model_name'], 'htdemucs').trim();
     return EngineConfigModel(
       audioProfile:
           kAudioProfiles.contains(rawAudio) ? rawAudio : 'local_cuda',
       analysisProfile:
           kAnalysisProfiles.contains(rawAnalysis) ? rawAnalysis : 'cloud_llm',
+      demucsModel:
+          kDemucsModels.contains(rawDemucsModel) ? rawDemucsModel : 'htdemucs',
       useCnMirror: _asBool(json['use_cn_mirror'], true),
       ffmpegPath: _asString(json['ffmpeg_path'], ''),
       deepseek: DeepSeekConfigModel.fromJson(_asMap(json['deepseek'])),
@@ -333,6 +346,7 @@ class EngineConfigModel {
   EngineConfigModel copyWith({
     String? audioProfile,
     String? analysisProfile,
+    String? demucsModel,
     bool? useCnMirror,
     String? ffmpegPath,
     DeepSeekConfigModel? deepseek,
@@ -342,6 +356,7 @@ class EngineConfigModel {
     return EngineConfigModel(
       audioProfile: audioProfile ?? this.audioProfile,
       analysisProfile: analysisProfile ?? this.analysisProfile,
+      demucsModel: demucsModel ?? this.demucsModel,
       useCnMirror: useCnMirror ?? this.useCnMirror,
       ffmpegPath: ffmpegPath ?? this.ffmpegPath,
       deepseek: deepseek ?? this.deepseek,
@@ -355,6 +370,9 @@ class EngineConfigModel {
     final merged = Map<String, dynamic>.from(existing);
     merged['audio_profile'] = audioProfile;
     merged['analysis_profile'] = analysisProfile;
+    final demucsMap = Map<String, dynamic>.from(_asMap(existing['demucs']));
+    demucsMap['model_name'] = demucsModel;
+    merged['demucs'] = demucsMap;
     merged['use_cn_mirror'] = useCnMirror;
     if (ffmpegPath.isNotEmpty || merged.containsKey('ffmpeg_path')) {
       merged['ffmpeg_path'] = ffmpegPath;
@@ -370,5 +388,5 @@ class EngineConfigModel {
 
   @override
   String toString() =>
-      'EngineConfigModel(audioProfile: $audioProfile, analysisProfile: $analysisProfile, useCnMirror: $useCnMirror, deepseek: $deepseek, localLlm: $localLlm, tts: ${tts.provider})';
+      'EngineConfigModel(audioProfile: $audioProfile, analysisProfile: $analysisProfile, demucsModel: $demucsModel, useCnMirror: $useCnMirror, deepseek: $deepseek, localLlm: $localLlm, tts: ${tts.provider})';
 }

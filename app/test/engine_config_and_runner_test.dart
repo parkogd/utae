@@ -127,6 +127,32 @@ void main() {
       await modelFile.writeAsBytes(List<int>.filled(2048, 1));
       expect(await storage.calculateModelsDirSizeBytes(), 2048);
     });
+
+    test('demucs 为 const 不可变 Map 时 fromJson 与 toMergedJson 无损写入 model_name 且不改原对象', () {
+      const existingDemucs = <String, dynamic>{
+        'device': 'cuda',
+        'onnx_model_path': 'E:/Utae_Data/models/mdx.onnx',
+        'model_name': 'htdemucs',
+      };
+      const existingJson = <String, dynamic>{
+        'audio_profile': 'local_cuda',
+        'demucs': existingDemucs,
+      };
+
+      final parsed = EngineConfigModel.fromJson(existingJson);
+      expect(parsed.demucsModel, 'htdemucs');
+
+      final updated = parsed.copyWith(demucsModel: 'bs_roformer');
+      final merged = updated.toMergedJson(existingJson);
+
+      expect(existingDemucs['model_name'], 'htdemucs');
+      expect(existingJson['demucs'], same(existingDemucs));
+
+      final mergedDemucs = merged['demucs'] as Map<String, dynamic>;
+      expect(mergedDemucs['device'], 'cuda');
+      expect(mergedDemucs['onnx_model_path'], 'E:/Utae_Data/models/mdx.onnx');
+      expect(mergedDemucs['model_name'], 'bs_roformer');
+    });
   });
 
   group('EngineRunner 三级路径探测优先级与空壳 .venv 拦截测试', () {
@@ -826,6 +852,48 @@ Warning: "dangling quote in noise
       expect(
         streamCalls.first.args,
         containsAllInOrder(['--realign', 'song_001']),
+      );
+    });
+
+    test('createSongStream 传入 demucsModel 时正确拼接 --demucs-model 参数', () async {
+      final manualPy = p.join('E:', 'py', 'python.exe');
+      final manualDir = p.join('E:', 'engine');
+      final validFiles = <String>{
+        p.normalize(manualPy),
+        p.normalize(p.join(manualDir, 'main.py')),
+      };
+      final streamCalls = <({List<String> args, Duration? timeout})>[];
+
+      final runner = EngineRunner(
+        storage: storage,
+        isDesktopOverride: true,
+        initialManualPythonPath: manualPy,
+        initialManualEngineDir: manualDir,
+        fileExists: (path) => validFiles.contains(p.normalize(path)),
+        streamExecutor: (exe, args, {workingDirectory, environment, timeout}) async* {
+          streamCalls.add((args: List<String>.from(args), timeout: timeout));
+          yield const EngineProgressEvent(
+            jobId: '1',
+            stage: 'completed',
+            progress: 1.0,
+            message: '制歌完成',
+            songId: 'song_20261207_001',
+          );
+        },
+      );
+
+      final events = await runner
+          .createSongStream(
+            url: 'https://www.bilibili.com/video/BV1miku',
+            demucsModel: 'bs_roformer',
+          )
+          .toList();
+      expect(events.length, 1);
+      expect(events.last.isCompleted, isTrue);
+      expect(streamCalls.length, 1);
+      expect(
+        streamCalls.first.args,
+        containsAllInOrder(['--demucs-model', 'bs_roformer']),
       );
     });
   });

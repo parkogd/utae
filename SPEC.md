@@ -29,7 +29,8 @@ utae/
 │   │   ├── downloader.py         # B站音频抓取 (yt-dlp + Cookie支持) / 本地音频导入
 │   │   ├── lyrics_fetcher.py     # 多源歌词瀑布流检索（手动/网易云/LRCLIB/UtaTen/Uta-Net/B站自带信息）与振假名提示提取
 │   │   ├── audio_utils.py        # FFmpeg 编解码与双轨同增益/单轨响度归一化
-│   │   ├── separator.py          # 可插拔人声分离后端（CUDA / DirectML ONNX / CPU / Cloud / Skip）
+│   │   ├── bs_roformer.py        # BS-RoFormer 歌姬/二次元人声增强纯 PyTorch 推理实现
+│   │   ├── separator.py          # 可插拔人声分离后端（CUDA / DirectML ONNX / CPU / BS-RoFormer / Cloud / Skip）
 │   │   ├── aligner.py            # 可插拔对齐后端（LocalWhisper / CloudWhisper / SyncedOrEstimate）
 │   │   ├── llm_analyzer.py       # 多厂商 OpenAI 兼容云端 LLM 解析（DeepSeek/GLM/Qwen/Kimi 等）
 │   │   ├── local_llm_analyzer.py # 本地大模型解析（Ollama/llama.cpp 服务或本地 GGUF 串行加载）
@@ -72,7 +73,7 @@ utae/
 Utae_Data/
 ├── config.json                   # 多后端档位、多厂商 LLM、国内镜像、B站 Cookie、TTS 等配置
 ├── library_index.json            # 曲库总索引
-├── models/                       # 【外置模型与词典缓存】torch/ huggingface/ onnx/ gguf/ tts/ dict/
+├── models/                       # 【外置模型与词典缓存】torch/ huggingface/ roformer/ onnx/ gguf/ tts/ dict/
 ├── songs/                        # 【只读媒体包】单向同步：Win -> Android
 │   └── {song_id}/
 │       ├── vocals.opus           # 双轨模式：纯人声 (~128kbps，与伴奏同增益归一化)
@@ -207,7 +208,7 @@ Utae_Data/
   - `--upgrade-analysis <song_id>`：将轻量 NLP 歌曲无损升级为 AI 深度翻译/词典（复用音轨与时间轴，绝不触碰 `user_data/notes/`）。
   - `--realign <song_id>`：无损极速重新对轴。复用已有 `songs/{song_id}/` 中的音轨（双轨优先 `vocals.opus`，单轨使用 `original.opus`）、封面、歌词分词、翻译词典与 TTS 资产，跳过下载/人声分离/LLM/TTS，仅重新执行 Whisper 语音对齐并原位原子更新 `song_data.json` 与 `library_index.json`（绝不触碰 `user_data/notes/`，完成事件附带 `"notes_may_be_stale": true`）；`lite_single` 档位或 Whisper 无识别词时报错中断，不覆盖旧轴。
 - **三维度正交后端与显存串行调度**：
-  - 音频后端 `audio_profile`：`local_cuda` | `local_directml` | `local_cpu` | `cloud_full` | `lite_single`。其中 `local_cpu` 是 100% 稳定兜底；`local_directml` 不会静默回退 CPU，且需用户自备「单波形输入 `[1, 2, samples]` → 波形输出」的 Demucs ONNX 模型（放入 `{data_dir}/models/onnx/`，含频谱双输入或需 STFT 预处理的模型不被支持，加载时会校验输入契约并给出明确报错）。`cloud_full` 的 Replicate 分离通过 Files API 上传音频（不再内联 base64）。
+  - 音频后端 `audio_profile`：`local_cuda` | `local_directml` | `local_cpu` | `cloud_full` | `lite_single`。其中 `local_cpu` 是 100% 稳定兜底；`local_cuda` / `local_cpu` 支持通过 `config.json` 的 `demucs.model_name` 或 CLI `--demucs-model` 在 `htdemucs`（默认，标准人声/流行推荐）、`htdemucs_ft`（精细四轨）与 `bs_roformer`（歌姬/二次元人声增强，权重缓存至 `{data_dir}/models/roformer/`，按 `original - vocals` 严格相位对齐）间切换；`local_directml` 不会静默回退 CPU，且需用户自备「单波形输入 `[1, 2, samples]` → 波形输出」的 Demucs ONNX 模型（放入 `{data_dir}/models/onnx/`，含频谱双输入或需 STFT 预处理的模型不被支持，加载时会校验输入契约并给出明确报错）。`cloud_full` 的 Replicate 分离通过 Files API 上传音频（不再内联 base64）。
   - 文本解析后端 `analysis_profile`：`cloud_llm`（多厂商 OpenAI 兼容预设；`DEEPSEEK_*` 环境变量仅当最终 provider 为 `deepseek` 时生效，各厂商默认 `max_tokens` 见预设，可用 `deepseek.max_tokens` / `UTAE_LLM_MAX_TOKENS` 覆盖；未知 `UTAE_LLM_PROVIDER` 直接报错）| `local_llm`（**首选零编译方案：本机 Ollama**，`mode="openai_server"`；进阶：内置 GGUF 需 `--with-llm` 从 abetlen 预编译 CUDA 轮子源安装 llama-cpp-python，`--check-config` 会检查其 GPU offload 支持）| `local_nlp`（纯本地零 API 日语分词 + 离线词典）
   - 发音后端 `tts.provider`：`edge_tts` | `local_onnx`（`sherpa-onnx` 纯离线）| `auto`（优先 `edge_tts`，断网或离线模式自动切 `local_onnx`）
   - 当涉及多个本地显存模型（如 `local_cuda` + `local_llm(gguf)`）时，严格执行「分离 → 卸载释放显存 → 对齐 → 卸载释放显存 → 本地大模型 → 卸载释放显存」串行调度，确保 8GB 显存不 OOM。
@@ -243,7 +244,7 @@ Utae_Data/
      - **优先级 5 (`bilibili_meta`)**：B 站视频自带信息兜底（优先日语/双语 CC 字幕，其次视频简介中的多行日语歌词段落，自动过滤时间戳与无关广告）。
    - 全部源均未命中时，默认触发 `lyrics_missing` 拦截；仅在显式开启 `--allow-whisper-fallback` 时标记 `whisper_fallback` 并继续。
 3. **人声伴奏分离与强制对齐**：
-   - 使用 `Demucs` (`htdemucs`, CUDA) 输出纯人声与纯伴奏，用 `ffmpeg` 转码为严格同采样率同长度的 `vocals.opus` 与 `instrumental.opus`。
+   - 默认使用 `Demucs` (`htdemucs`, CUDA) 输出纯人声与纯伴奏；针对初音未来 / Vocaloid 等歌姬或二次元高频合成人声，可通过 `demucs.model_name="bs_roformer"` 或 `--demucs-model bs_roformer` 切换为 `BS-RoFormer`（伴奏按 `original - vocals` 严格相位相减）。统一用 `ffmpeg` 转码为严格同采样率同长度的 `vocals.opus` 与 `instrumental.opus`。
    - 使用 `faster-whisper` (CUDA) 在纯人声轨上获取实际唱词听写与词级时间轴，自动消除 B 站 MV 片头偏移并完成逐句/逐词对齐。
 4. **DeepSeek 深度解析**：
    - 将“官方歌词 + Whisper 实际唱音听写 + 官方振假名提示（如有）+ 参考译文（如有）”发送给 DeepSeek API。
