@@ -327,25 +327,14 @@ class _LyricsViewState extends State<LyricsView> {
     final isSelectingAbEnd = widget.pendingAbStartIndex != null;
     final isStarred = widget.userNotes.starredLines.contains(line.id);
     final memo = widget.userNotes.lineMemos[line.id]?.trim() ?? '';
+    final cardRadius = BorderRadius.circular(
+      isActive ? 18 : (isSingleLooping ? 16 : 14),
+    );
     final cardDecoration = isActive
         ? BoxDecoration(
-            gradient: isDark
-                ? LinearGradient(
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                    colors: [
-                      palette.activeLineGlass,
-                      palette.accentSoft.withValues(alpha: 0.55),
-                    ],
-                  )
-                : LinearGradient(
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                    colors: [
-                      Colors.white.withValues(alpha: 0.72),
-                      palette.accentSoft.withValues(alpha: 0.52),
-                    ],
-                  ),
+            color: isDark
+                ? palette.activeLineGlass
+                : Colors.white.withValues(alpha: 0.76),
             borderRadius: BorderRadius.circular(18),
             border: Border.all(
               color: isSingleLooping
@@ -355,9 +344,12 @@ class _LyricsViewState extends State<LyricsView> {
             ),
             boxShadow: [
               BoxShadow(
-                color: palette.shadowColor,
-                blurRadius: 18,
-                offset: const Offset(0, 6),
+                color: isDark
+                    ? const Color(0x2E000000)
+                    : const Color(0x140D3B36),
+                blurRadius: 16,
+                offset: Offset.zero,
+                blurStyle: BlurStyle.outer,
               ),
             ],
           )
@@ -390,10 +382,10 @@ class _LyricsViewState extends State<LyricsView> {
       decoration: cardDecoration,
       child: Material(
         color: Colors.transparent,
+        borderRadius: cardRadius,
+        clipBehavior: Clip.antiAlias,
         child: InkWell(
-          borderRadius: BorderRadius.circular(
-            isActive ? 18 : (isSingleLooping ? 16 : 14),
-          ),
+          borderRadius: cardRadius,
           onTap: () {
             if (isSelectingAbEnd) {
               widget.onSetAbPoint(index);
@@ -894,8 +886,9 @@ class _LyricsViewState extends State<LyricsView> {
             boxShadow: [
               BoxShadow(
                 color: palette.accent.withValues(alpha: isDark ? 0.28 : 0.24),
-                blurRadius: isDark ? 14 : 12,
-                offset: isDark ? Offset.zero : const Offset(0, 2),
+                blurRadius: 12,
+                offset: Offset.zero,
+                blurStyle: BlurStyle.outer,
               ),
             ],
           )
@@ -910,21 +903,24 @@ class _LyricsViewState extends State<LyricsView> {
             ),
           );
 
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
+    return Container(
+      key: isCurrentlySinging
+          ? Key('karaoke_active_token_${lineIndex}_$tokenIndex')
+          : null,
+      decoration: chipDecoration,
+      child: Material(
+        color: Colors.transparent,
         borderRadius: BorderRadius.circular(10),
-        onTap: () {
-          widget.onTokenTapWithIndex?.call(lineIndex, tokenIndex, token);
-          widget.onTokenTap(lineIndex, token);
-        },
-        child: Container(
-          key: isCurrentlySinging
-              ? Key('karaoke_active_token_${lineIndex}_$tokenIndex')
-              : null,
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
-          decoration: chipDecoration,
-          child: Column(
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(10),
+          onTap: () {
+            widget.onTokenTapWithIndex?.call(lineIndex, tokenIndex, token);
+            widget.onTokenTap(lineIndex, token);
+          },
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+            child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.center,
             children: [
@@ -1015,6 +1011,7 @@ class _LyricsViewState extends State<LyricsView> {
                 ),
               ],
             ],
+            ),
           ),
         ),
       ),

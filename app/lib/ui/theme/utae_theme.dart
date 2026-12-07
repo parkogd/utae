@@ -133,7 +133,7 @@ class UtaePalette extends ThemeExtension<UtaePalette> {
     shadowColor: Color(0x38000000),
     glassSurface: Color(0x9E122133),
     glassBorder: Color(0x3D80F0DF),
-    activeLineGlass: Color(0x8C152B3B),
+    activeLineGlass: Color(0xB8142838),
   );
 
   /// 安全获取当前上下文的语义调色板，绝不抛空指针异常。

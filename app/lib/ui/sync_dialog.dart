@@ -63,6 +63,7 @@ class _SyncDialogState extends State<SyncDialog> {
   bool _startingServer = false;
   bool _firewallBusy = false;
   String? _serverError;
+  final ScrollController _desktopLogScrollController = ScrollController();
 
   // 仅移动端客户端同步状态
   final TextEditingController _hostController = TextEditingController();
@@ -103,6 +104,7 @@ class _SyncDialogState extends State<SyncDialog> {
   void dispose() {
     _hostController.dispose();
     _tokenController.dispose();
+    _desktopLogScrollController.dispose();
     final server = _server;
     _server = null;
     if (server != null) {
@@ -878,9 +880,11 @@ class _SyncDialogState extends State<SyncDialog> {
                           ? SizedBox(
                               width: 13,
                               height: 13,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2,
-                                color: palette.infoFg,
+                              child: RepaintBoundary(
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: palette.infoFg,
+                                ),
                               ),
                             )
                           : const Icon(Icons.shield_outlined, size: 15),
@@ -934,34 +938,58 @@ class _SyncDialogState extends State<SyncDialog> {
                   ValueListenableBuilder<List<String>>(
                     valueListenable: server.logs,
                     builder: (context, entries, _) {
-                      return Container(
-                        width: double.infinity,
-                        constraints: const BoxConstraints(maxHeight: 150),
-                        padding: const EdgeInsets.all(10),
-                        decoration: BoxDecoration(
-                          color: palette.surfaceSubtle,
-                          borderRadius: BorderRadius.circular(10),
-                          border: Border.all(color: palette.borderSubtle),
-                        ),
-                        child: entries.isEmpty
-                            ? Text(
-                                '等待手机端连接…',
-                                style: TextStyle(
-                                  fontSize: 11.5,
-                                  color: palette.textMuted,
-                                ),
-                              )
-                            : SingleChildScrollView(
-                                child: SelectableText(
-                                  entries.join('\n'),
-                                  style: TextStyle(
-                                    fontSize: 11.5,
-                                    fontFamily: 'monospace',
-                                    color: palette.textSecondary,
-                                    height: 1.45,
+                      return RepaintBoundary(
+                        child: Container(
+                          width: double.infinity,
+                          height: 150,
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: palette.borderSubtle),
+                          ),
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(9),
+                            child: Material(
+                              color: palette.surfaceSubtle,
+                              child: SelectionArea(
+                                child: Scrollbar(
+                                  controller: _desktopLogScrollController,
+                                  thumbVisibility: true,
+                                  child: ListView.builder(
+                                    controller: _desktopLogScrollController,
+                                    padding: const EdgeInsets.all(10),
+                                    physics: const ClampingScrollPhysics(),
+                                    itemCount:
+                                        entries.isEmpty ? 1 : entries.length,
+                                    itemBuilder: (context, index) {
+                                      if (entries.isEmpty) {
+                                        return Text(
+                                          '等待手机端连接…',
+                                          style: TextStyle(
+                                            fontSize: 11.5,
+                                            color: palette.textMuted,
+                                          ),
+                                        );
+                                      }
+                                      return Text(
+                                        entries[index],
+                                        softWrap: true,
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          fontFamily: 'Consolas',
+                                          fontFamilyFallback: const [
+                                            'monospace',
+                                          ],
+                                          color: palette.textSecondary,
+                                          height: 1.45,
+                                        ),
+                                      );
+                                    },
                                   ),
                                 ),
                               ),
+                            ),
+                          ),
+                        ),
                       );
                     },
                   ),
@@ -992,9 +1020,11 @@ class _SyncDialogState extends State<SyncDialog> {
             SizedBox(
               width: 12,
               height: 12,
-              child: CircularProgressIndicator(
-                strokeWidth: 2,
-                color: palette.infoFg,
+              child: RepaintBoundary(
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  color: palette.infoFg,
+                ),
               ),
             ),
             const SizedBox(width: 6),
@@ -1297,7 +1327,9 @@ class _SyncDialogState extends State<SyncDialog> {
                     ? const SizedBox(
                         width: 14,
                         height: 14,
-                        child: CircularProgressIndicator(strokeWidth: 2),
+                        child: RepaintBoundary(
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
                       )
                     : const Icon(Icons.network_check_rounded, size: 16),
                 label: Text(_pinging ? '探测中…' : '测试连接（Ping）'),
@@ -1313,9 +1345,11 @@ class _SyncDialogState extends State<SyncDialog> {
                     ? const SizedBox(
                         width: 14,
                         height: 14,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: Colors.white,
+                        child: RepaintBoundary(
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Colors.white,
+                          ),
                         ),
                       )
                     : const Icon(Icons.sync_rounded, size: 16),
@@ -1327,13 +1361,17 @@ class _SyncDialogState extends State<SyncDialog> {
           ),
           if (_syncing && progress != null) ...[
             const SizedBox(height: 12),
-            LinearProgressIndicator(
-              value: (progress.phase == 'downloading' &&
-                      progress.totalSongs > 0)
-                  ? (progress.completedSongs / progress.totalSongs)
-                      .clamp(0.0, 1.0)
-                  : null,
-              borderRadius: BorderRadius.circular(999),
+            RepaintBoundary(
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(4),
+                child: LinearProgressIndicator(
+                  value: (progress.phase == 'downloading' &&
+                          progress.totalSongs > 0)
+                      ? (progress.completedSongs / progress.totalSongs)
+                          .clamp(0.0, 1.0)
+                      : null,
+                ),
+              ),
             ),
             const SizedBox(height: 6),
             Text(

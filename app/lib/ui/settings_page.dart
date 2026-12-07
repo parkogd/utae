@@ -1430,7 +1430,9 @@ class _SettingsPageState extends State<SettingsPage> {
         ],
       ),
       body: _loading
-          ? const Center(child: CircularProgressIndicator())
+          ? const Center(
+              child: RepaintBoundary(child: CircularProgressIndicator()),
+            )
           : Align(
               alignment: Alignment.topCenter,
               child: ConstrainedBox(
@@ -2059,8 +2061,11 @@ class _SettingsPageState extends State<SettingsPage> {
                               ? const SizedBox(
                                   width: 16,
                                   height: 16,
-                                  child:
-                                      CircularProgressIndicator(strokeWidth: 2),
+                                  child: RepaintBoundary(
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  ),
                                 )
                               : const Icon(Icons.radar_rounded, size: 18),
                           label: Text(
@@ -2129,7 +2134,9 @@ class _SettingsPageState extends State<SettingsPage> {
                     ? const SizedBox(
                         width: 16,
                         height: 16,
-                        child: CircularProgressIndicator(strokeWidth: 2),
+                        child: RepaintBoundary(
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
                       )
                     : const Icon(Icons.save_rounded, size: 18),
                 label: Text(_savingConfig ? '正在保存...' : '保存设置'),
@@ -2170,7 +2177,9 @@ class _SettingsPageState extends State<SettingsPage> {
                       ? const SizedBox(
                           width: 16,
                           height: 16,
-                          child: CircularProgressIndicator(strokeWidth: 2),
+                          child: RepaintBoundary(
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          ),
                         )
                       : const Icon(Icons.memory_rounded, size: 18),
                   label: Text(_runningProbe ? '正在检测...' : '检测电脑配置'),
@@ -2182,7 +2191,9 @@ class _SettingsPageState extends State<SettingsPage> {
                       ? const SizedBox(
                           width: 16,
                           height: 16,
-                          child: CircularProgressIndicator(strokeWidth: 2),
+                          child: RepaintBoundary(
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          ),
                         )
                       : const Icon(Icons.fact_check_rounded, size: 18),
                   label: Text(_runningCheck ? '正在检查...' : '检查当前设置'),
@@ -2463,7 +2474,9 @@ class _SettingsPageState extends State<SettingsPage> {
                       ? const SizedBox(
                           width: 16,
                           height: 16,
-                          child: CircularProgressIndicator(strokeWidth: 2),
+                          child: RepaintBoundary(
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          ),
                         )
                       : const Icon(Icons.delete_sweep_rounded, size: 18),
                   label: Text(

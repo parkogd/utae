@@ -1258,7 +1258,8 @@ class _PracticePageState extends State<PracticePage> {
                   BoxShadow(
                     color: palette.shadowColor,
                     blurRadius: 16,
-                    offset: const Offset(0, 4),
+                    offset: Offset.zero,
+                    blurStyle: BlurStyle.outer,
                   ),
                 ],
               ),
@@ -1530,7 +1531,8 @@ class _PracticePageState extends State<PracticePage> {
                             BoxShadow(
                               color: palette.shadowColor,
                               blurRadius: 20,
-                              offset: const Offset(0, 6),
+                              offset: Offset.zero,
+                              blurStyle: BlurStyle.outer,
                             ),
                           ],
                         ),
@@ -1615,15 +1617,16 @@ class _PracticePageState extends State<PracticePage> {
                                   ],
                                 )
                               : null,
-                          boxShadow: [
-                            BoxShadow(
-                              color:
-                                  (st.isReady ? palette.accent : Colors.black)
-                                      .withValues(alpha: isDark ? 0.45 : 0.34),
-                              blurRadius: 14,
-                              offset: const Offset(0, 4),
-                            ),
-                          ],
+                          boxShadow: st.isReady
+                              ? [
+                                  BoxShadow(
+                                    color: palette.accent.withValues(
+                                        alpha: isDark ? 0.45 : 0.34),
+                                    blurRadius: 14,
+                                    offset: const Offset(0, 4),
+                                  ),
+                                ]
+                              : const <BoxShadow>[],
                         ),
                         child: Material(
                           color: Colors.transparent,
@@ -2717,6 +2720,7 @@ class _UtaeAmbientBackdropPainter extends CustomPainter {
     if (!isDark) {
       // 日间模式：多层柔和薄荷蓝绿渐变（0 MaskFilter.blur，过渡丝滑无断层）
       final basePaint = Paint()
+        ..isDither = true
         ..shader = const LinearGradient(
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
@@ -2731,6 +2735,7 @@ class _UtaeAmbientBackdropPainter extends CustomPainter {
 
       // 右上柔和晴空薄荷蓝光晕
       final skyTopRight = Paint()
+        ..isDither = true
         ..shader = const RadialGradient(
           center: Alignment(0.86, -0.78),
           radius: 1.08,
@@ -2745,6 +2750,7 @@ class _UtaeAmbientBackdropPainter extends CustomPainter {
 
       // 左上柔和薄荷晨雾光晕
       final mintTopLeft = Paint()
+        ..isDither = true
         ..shader = const RadialGradient(
           center: Alignment(-0.82, -0.74),
           radius: 0.98,
@@ -2759,6 +2765,7 @@ class _UtaeAmbientBackdropPainter extends CustomPainter {
 
       // 中下暖白阳光柔光晕
       final warmGlow = Paint()
+        ..isDither = true
         ..shader = RadialGradient(
           center: const Alignment(0.18, 0.64),
           radius: 0.92,
@@ -2823,6 +2830,7 @@ class _UtaeAmbientBackdropPainter extends CustomPainter {
         sunSpot1Center,
         sunSpot1Radius,
         Paint()
+          ..isDither = true
           ..shader = RadialGradient(
             colors: <Color>[
               Colors.white.withValues(alpha: 0.22),
@@ -2841,6 +2849,7 @@ class _UtaeAmbientBackdropPainter extends CustomPainter {
         sunSpot2Center,
         sunSpot2Radius,
         Paint()
+          ..isDither = true
           ..shader = RadialGradient(
             colors: <Color>[
               Colors.white.withValues(alpha: 0.20),
@@ -2860,28 +2869,34 @@ class _UtaeAmbientBackdropPainter extends CustomPainter {
       );
 
       final auroraTop = Paint()
+        ..isDither = true
         ..shader = RadialGradient(
           center: const Alignment(-0.72, -0.68),
           radius: 1.05,
           colors: <Color>[
             const Color(0xFF144248).withValues(alpha: 0.62),
-            const Color(0xFF0F3442).withValues(alpha: 0.28),
+            const Color(0xFF123D46).withValues(alpha: 0.44),
+            const Color(0xFF0F3442).withValues(alpha: 0.24),
+            const Color(0xFF0F3442).withValues(alpha: 0.08),
             const Color(0xFF0F3442).withValues(alpha: 0.0),
           ],
-          stops: const <double>[0.0, 0.52, 1.0],
+          stops: const <double>[0.0, 0.26, 0.54, 0.80, 1.0],
         ).createShader(rect);
       canvas.drawRect(rect, auroraTop);
 
       final auroraBottom = Paint()
+        ..isDither = true
         ..shader = RadialGradient(
           center: const Alignment(0.78, 0.72),
           radius: 1.0,
           colors: <Color>[
             const Color(0xFF0F3442).withValues(alpha: 0.58),
-            const Color(0xFF144248).withValues(alpha: 0.24),
+            const Color(0xFF113944).withValues(alpha: 0.40),
+            const Color(0xFF144248).withValues(alpha: 0.22),
+            const Color(0xFF144248).withValues(alpha: 0.07),
             const Color(0xFF144248).withValues(alpha: 0.0),
           ],
-          stops: const <double>[0.0, 0.50, 1.0],
+          stops: const <double>[0.0, 0.26, 0.52, 0.78, 1.0],
         ).createShader(rect);
       canvas.drawRect(rect, auroraBottom);
 
@@ -2889,7 +2904,7 @@ class _UtaeAmbientBackdropPainter extends CustomPainter {
       canvas.save();
       canvas.translate(size.width * 0.48, size.height * 0.26);
       canvas.rotate(-0.24);
-      canvas.scale(1.0, 0.22);
+      canvas.scale(1.0, 0.34);
       final ribbonRadius = maxSide * 0.48;
       final ribbonCircle = Rect.fromCircle(
         center: Offset.zero,
@@ -2899,13 +2914,16 @@ class _UtaeAmbientBackdropPainter extends CustomPainter {
         Offset.zero,
         ribbonRadius,
         Paint()
+          ..isDither = true
           ..shader = RadialGradient(
             colors: <Color>[
-              const Color(0xFF1A585E).withValues(alpha: 0.36),
-              const Color(0xFF144248).withValues(alpha: 0.16),
+              const Color(0xFF1A585E).withValues(alpha: 0.15),
+              const Color(0xFF174F56).withValues(alpha: 0.11),
+              const Color(0xFF144248).withValues(alpha: 0.06),
+              const Color(0xFF144248).withValues(alpha: 0.02),
               const Color(0xFF144248).withValues(alpha: 0.0),
             ],
-            stops: const <double>[0.0, 0.54, 1.0],
+            stops: const <double>[0.0, 0.25, 0.52, 0.78, 1.0],
           ).createShader(ribbonCircle),
       );
       canvas.restore();

@@ -79,6 +79,7 @@ class _CreateSongPageState extends State<CreateSongPage> {
   bool _lyricsDurationMismatchWarning = false;
   bool _showLogs = false;
   final List<String> _logs = <String>[];
+  final ScrollController _logScrollController = ScrollController();
 
   /// 仅追踪 Utae 自己在系统临时目录中生成的临时 `.lrc` 文件；绝不指向用户本地原文件。
   String? _tempLyricsFilePath;
@@ -106,6 +107,7 @@ class _CreateSongPageState extends State<CreateSongPage> {
     _artistController.dispose();
     _lyricsQueryController.dispose();
     _manualLyricsController.dispose();
+    _logScrollController.dispose();
     super.dispose();
   }
 
@@ -789,7 +791,9 @@ class _CreateSongPageState extends State<CreateSongPage> {
           ],
         ),
         body: _checkingEnv
-            ? const Center(child: CircularProgressIndicator())
+            ? const Center(
+                child: RepaintBoundary(child: CircularProgressIndicator()),
+              )
             : Align(
                 alignment: Alignment.topCenter,
                 child: ConstrainedBox(
@@ -957,7 +961,9 @@ class _CreateSongPageState extends State<CreateSongPage> {
                         ? const SizedBox(
                             width: 16,
                             height: 16,
-                            child: CircularProgressIndicator(strokeWidth: 2),
+                            child: RepaintBoundary(
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            ),
                           )
                         : const Icon(Icons.auto_fix_high_rounded, size: 18),
                     label: const Text('自动识别标题与时长'),
@@ -1008,7 +1014,9 @@ class _CreateSongPageState extends State<CreateSongPage> {
                         ? const SizedBox(
                             width: 16,
                             height: 16,
-                            child: CircularProgressIndicator(strokeWidth: 2),
+                            child: RepaintBoundary(
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            ),
                           )
                         : const Icon(Icons.auto_fix_high_rounded, size: 18),
                     label: const Text('识别时长'),
@@ -1250,7 +1258,9 @@ class _CreateSongPageState extends State<CreateSongPage> {
                         ? const SizedBox(
                             width: 16,
                             height: 16,
-                            child: CircularProgressIndicator(strokeWidth: 2),
+                            child: RepaintBoundary(
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            ),
                           )
                         : const Icon(Icons.search_rounded, size: 18),
                     label: const Text('搜索多源歌词'),
@@ -1512,11 +1522,13 @@ class _CreateSongPageState extends State<CreateSongPage> {
                 ],
               ),
               const SizedBox(height: 8),
-              ClipRRect(
-                borderRadius: BorderRadius.circular(6),
-                child: LinearProgressIndicator(
-                  minHeight: 8,
-                  value: _creating && _progress <= 0 ? null : _progress,
+              RepaintBoundary(
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(4),
+                  child: LinearProgressIndicator(
+                    minHeight: 8,
+                    value: _creating && _progress <= 0 ? null : _progress,
+                  ),
                 ),
               ),
               const SizedBox(height: 8),
@@ -1718,24 +1730,48 @@ class _CreateSongPageState extends State<CreateSongPage> {
                 ),
               ),
               if (_showLogs)
-                Container(
-                  width: double.infinity,
-                  margin: const EdgeInsets.only(top: 6),
-                  constraints: const BoxConstraints(maxHeight: 200),
-                  padding: const EdgeInsets.all(10),
-                  decoration: BoxDecoration(
-                    color: palette.surfaceSubtle,
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(color: palette.borderSubtle),
-                  ),
-                  child: SingleChildScrollView(
-                    child: SelectableText(
-                      _logs.join('\n'),
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        fontFamily: 'monospace',
-                        color: palette.textPrimary,
-                        height: 1.45,
+                RepaintBoundary(
+                  child: Container(
+                    width: double.infinity,
+                    height: 200,
+                    margin: const EdgeInsets.only(top: 6),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: palette.borderSubtle),
+                    ),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(7),
+                      child: Material(
+                        color: palette.surfaceSubtle,
+                        child: SelectionArea(
+                          child: Scrollbar(
+                            controller: _logScrollController,
+                            thumbVisibility: true,
+                            child: ListView.builder(
+                              controller: _logScrollController,
+                              padding: const EdgeInsets.all(10),
+                              physics: const ClampingScrollPhysics(),
+                              itemCount: _logs.isEmpty ? 1 : _logs.length,
+                              itemBuilder: (context, index) {
+                                final lineText =
+                                    _logs.isEmpty ? '暂无日志' : _logs[index];
+                                return Text(
+                                  lineText,
+                                  softWrap: true,
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    fontFamily: 'Consolas',
+                                    fontFamilyFallback: const ['monospace'],
+                                    color: _logs.isEmpty
+                                        ? palette.textMuted
+                                        : palette.textPrimary,
+                                    height: 1.45,
+                                  ),
+                                );
+                              },
+                            ),
+                          ),
+                        ),
                       ),
                     ),
                   ),

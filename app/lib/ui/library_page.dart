@@ -481,7 +481,9 @@ class _LibraryPageState extends State<LibraryPage> {
                 child: SizedBox(
                   width: 18,
                   height: 18,
-                  child: CircularProgressIndicator(strokeWidth: 2),
+                  child: RepaintBoundary(
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
                 ),
               ),
             )
@@ -582,7 +584,9 @@ class _LibraryPageState extends State<LibraryPage> {
 
   Widget _buildBody(bool hasDir, UtaePalette palette) {
     if (_loading) {
-      return const Center(child: CircularProgressIndicator());
+      return const Center(
+        child: RepaintBoundary(child: CircularProgressIndicator()),
+      );
     }
 
     if (!hasDir) {

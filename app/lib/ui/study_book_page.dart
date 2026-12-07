@@ -401,7 +401,11 @@ class _StudyBookPageState extends State<StudyBookPage> {
             ),
             Expanded(
               child: _loading
-                  ? const Center(child: CircularProgressIndicator())
+                  ? const Center(
+                      child: RepaintBoundary(
+                        child: CircularProgressIndicator(),
+                      ),
+                    )
                   : _errorMessage != null
                       ? _buildErrorView(palette)
                       : TabBarView(
