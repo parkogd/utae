@@ -1064,8 +1064,10 @@ class _PracticePageState extends State<PracticePage> {
           body: Stack(
             children: [
               Positioned.fill(
-                child: IgnorePointer(
-                  child: _UtaeAmbientBackdrop(isDark: isDark),
+                child: RepaintBoundary(
+                  child: IgnorePointer(
+                    child: _UtaeAmbientBackdrop(isDark: isDark),
+                  ),
                 ),
               ),
               SafeArea(
@@ -1078,94 +1080,67 @@ class _PracticePageState extends State<PracticePage> {
                       child: Stack(
                         children: [
                           Positioned.fill(
-                            child: ListenableBuilder(
-                              listenable: _engine,
-                              builder: (context, _) {
-                                final st = _engine.state;
-                                final int activeIdx;
-                                final lockedIdx = st.loopLineIndex;
-                                if (st.loopMode == LoopMode.singleLine &&
-                                    lockedIdx != null &&
-                                    lockedIdx >= 0 &&
-                                    lockedIdx < _timings.length) {
-                                  activeIdx = lockedIdx;
-                                } else {
-                                  activeIdx =
-                                      AlignmentCalculator.findActiveLineIndex(
-                                    _timings,
-                                    st.position.inMilliseconds,
-                                  );
-                                }
-                                return LyricsView(
-                                  lines: _song.lines,
-                                  timings: _timings,
-                                  userNotes: _notes,
-                                  layerConfig: _layerConfig,
-                                  activeLineIndex: activeIdx,
-                                  selectedLineIndex: _selectedLineIndex,
-                                  engineState: st,
-                                  pendingAbStartIndex: _pendingAbStartIndex,
-                                  onLineTap: _onLineTap,
-                                  onToggleSingleLoop: _onToggleSingleLoop,
-                                  onSetAbPoint: _onSetAbPoint,
-                                  onOpenLineDetail: _onOpenLineDetail,
-                                  onTokenTap: (_, __) {},
-                                  onTokenTapWithIndex:
-                                      (lineIdx, tokenIdx, token) => _onTokenTap(
-                                    lineIdx,
-                                    token,
-                                    tokenIndex: tokenIdx,
-                                  ),
-                                  onToggleStarLine: _toggleStarLine,
-                                  onPlayLineTts: _onPlayLineSlowTts,
-                                  onAlignToLine: (idx) =>
-                                      _alignLineToPlayhead(idx, cascade: true),
-                                );
+                            child: ShaderMask(
+                              blendMode: BlendMode.dstIn,
+                              shaderCallback: (Rect bounds) {
+                                return const LinearGradient(
+                                  begin: Alignment.topCenter,
+                                  end: Alignment.bottomCenter,
+                                  colors: <Color>[
+                                    Color(0x00FFFFFF),
+                                    Color(0xFFFFFFFF),
+                                    Color(0xFFFFFFFF),
+                                    Color(0x00FFFFFF),
+                                  ],
+                                  stops: <double>[0.0, 0.05, 0.90, 1.0],
+                                ).createShader(bounds);
                               },
-                            ),
-                          ),
-                          // 顶部与底部轻柔半透明边缘过渡罩（避免在氛围渐变画布上产生生硬单色块条纹）
-                          Positioned(
-                            top: 0,
-                            left: 0,
-                            right: 0,
-                            height: 24,
-                            child: IgnorePointer(
-                              child: DecoratedBox(
-                                decoration: BoxDecoration(
-                                  gradient: LinearGradient(
-                                    begin: Alignment.topCenter,
-                                    end: Alignment.bottomCenter,
-                                    colors: [
-                                      palette.canvasBg.withValues(
-                                        alpha: isDark ? 0.52 : 0.42,
-                                      ),
-                                      palette.canvasBg.withValues(alpha: 0),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                          Positioned(
-                            bottom: 0,
-                            left: 0,
-                            right: 0,
-                            height: 36,
-                            child: IgnorePointer(
-                              child: DecoratedBox(
-                                decoration: BoxDecoration(
-                                  gradient: LinearGradient(
-                                    begin: Alignment.bottomCenter,
-                                    end: Alignment.topCenter,
-                                    colors: [
-                                      palette.canvasBg.withValues(
-                                        alpha: isDark ? 0.56 : 0.45,
-                                      ),
-                                      palette.canvasBg.withValues(alpha: 0),
-                                    ],
-                                  ),
-                                ),
+                              child: ListenableBuilder(
+                                listenable: _engine,
+                                builder: (context, _) {
+                                  final st = _engine.state;
+                                  final int activeIdx;
+                                  final lockedIdx = st.loopLineIndex;
+                                  if (st.loopMode == LoopMode.singleLine &&
+                                      lockedIdx != null &&
+                                      lockedIdx >= 0 &&
+                                      lockedIdx < _timings.length) {
+                                    activeIdx = lockedIdx;
+                                  } else {
+                                    activeIdx =
+                                        AlignmentCalculator.findActiveLineIndex(
+                                      _timings,
+                                      st.position.inMilliseconds,
+                                    );
+                                  }
+                                  return LyricsView(
+                                    lines: _song.lines,
+                                    timings: _timings,
+                                    userNotes: _notes,
+                                    layerConfig: _layerConfig,
+                                    activeLineIndex: activeIdx,
+                                    selectedLineIndex: _selectedLineIndex,
+                                    engineState: st,
+                                    pendingAbStartIndex: _pendingAbStartIndex,
+                                    onLineTap: _onLineTap,
+                                    onToggleSingleLoop: _onToggleSingleLoop,
+                                    onSetAbPoint: _onSetAbPoint,
+                                    onOpenLineDetail: _onOpenLineDetail,
+                                    onTokenTap: (_, __) {},
+                                    onTokenTapWithIndex:
+                                        (lineIdx, tokenIdx, token) =>
+                                            _onTokenTap(
+                                      lineIdx,
+                                      token,
+                                      tokenIndex: tokenIdx,
+                                    ),
+                                    onToggleStarLine: _toggleStarLine,
+                                    onPlayLineTts: _onPlayLineSlowTts,
+                                    onAlignToLine: (idx) =>
+                                        _alignLineToPlayhead(idx,
+                                            cascade: true),
+                                  );
+                                },
                               ),
                             ),
                           ),
@@ -1278,7 +1253,7 @@ class _PracticePageState extends State<PracticePage> {
     );
   }
 
-  /// 区域 1：顶部平面雾面磨砂悬浮栏（居中限宽 920px）。
+  /// 区域 1：顶部晶莹毛玻璃悬浮栏（居中限宽 920px）。
   Widget _buildTopFloatingBar(UtaePalette palette) {
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 10, 16, 6),
@@ -1291,15 +1266,15 @@ class _PracticePageState extends State<PracticePage> {
               boxShadow: [
                 BoxShadow(
                   color: palette.shadowColor,
-                  blurRadius: 10,
-                  offset: const Offset(0, 3),
+                  blurRadius: 16,
+                  offset: const Offset(0, 4),
                 ),
               ],
             ),
             child: ClipRRect(
               borderRadius: BorderRadius.circular(16),
               child: BackdropFilter(
-                filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+                filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
                 child: Container(
                   padding:
                       const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
@@ -1514,7 +1489,7 @@ class _PracticePageState extends State<PracticePage> {
     );
   }
 
-  /// 区域 3：底部平面雾面磨砂悬浮圆角播放坞（骑边主播放键 + 可折叠 + 人声/伴奏分开竖直编排）。
+  /// 区域 3：底部晶莹毛玻璃悬浮圆角播放坞（骑边主播放键 + 可折叠 + 人声/伴奏分开竖直编排）。
   Widget _buildFloatingDock(UtaePalette palette) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     return Padding(
@@ -1542,15 +1517,15 @@ class _PracticePageState extends State<PracticePage> {
                       boxShadow: [
                         BoxShadow(
                           color: palette.shadowColor,
-                          blurRadius: 14,
-                          offset: const Offset(0, 5),
+                          blurRadius: 20,
+                          offset: const Offset(0, 6),
                         ),
                       ],
                     ),
                     child: ClipRRect(
                       borderRadius: BorderRadius.circular(20),
                       child: BackdropFilter(
-                        filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+                        filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
                         child: Container(
                           width: double.infinity,
                           padding: EdgeInsets.fromLTRB(
@@ -1607,15 +1582,24 @@ class _PracticePageState extends State<PracticePage> {
                       decoration: BoxDecoration(
                         shape: BoxShape.circle,
                         color: st.isReady
-                            ? palette.accent
+                            ? null
                             : palette.textMuted.withValues(alpha: 0.45),
+                        gradient: st.isReady
+                            ? const LinearGradient(
+                                begin: Alignment.topLeft,
+                                end: Alignment.bottomRight,
+                                colors: [
+                                  Color(0xFF4CE5CC),
+                                  Color(0xFF15A092),
+                                ],
+                              )
+                            : null,
                         boxShadow: [
                           BoxShadow(
-                            color: Colors.black.withValues(
-                              alpha: isDark ? 0.28 : 0.14,
-                            ),
-                            blurRadius: 6,
-                            offset: const Offset(0, 2),
+                            color: (st.isReady ? palette.accent : Colors.black)
+                                .withValues(alpha: isDark ? 0.45 : 0.34),
+                            blurRadius: 14,
+                            offset: const Offset(0, 4),
                           ),
                         ],
                       ),
@@ -1914,11 +1898,25 @@ class _PracticePageState extends State<PracticePage> {
         padding: const EdgeInsets.symmetric(horizontal: 8.5, vertical: 3.5),
         decoration: BoxDecoration(
           color: selected
-              ? palette.accent
-              : palette.surfaceSubtle.withValues(alpha: isDark ? 0.72 : 0.85),
+              ? null
+              : isDark
+                  ? palette.surfaceSubtle.withValues(alpha: 0.65)
+                  : Colors.white.withValues(alpha: 0.65),
+          gradient: selected
+              ? const LinearGradient(
+                  colors: [
+                    Color(0xFF2CC5AE),
+                    Color(0xFF18A09E),
+                  ],
+                )
+              : null,
           borderRadius: BorderRadius.circular(999),
           border: Border.all(
-            color: selected ? Colors.transparent : palette.borderSubtle,
+            color: selected
+                ? Colors.transparent
+                : isDark
+                    ? palette.glassBorder
+                    : Colors.white.withValues(alpha: 0.85),
           ),
         ),
         child: Text(
@@ -2549,7 +2547,7 @@ class _PracticePageState extends State<PracticePage> {
   }
 }
 
-/// 轻量纯 Flutter 氛围渐变画布（v2 平面雾面双主题背景，零大图片资产、60fps 无卡顿）。
+/// 轻量纯 Flutter 氛围渐变画布（v1 夏夜薄荷清风 / 极光薄荷微星，单次 Canvas 绘制、零层合缝）。
 class _UtaeAmbientBackdrop extends StatelessWidget {
   final bool isDark;
 
@@ -2557,11 +2555,9 @@ class _UtaeAmbientBackdrop extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return RepaintBoundary(
-      child: CustomPaint(
-        painter: _UtaeAmbientBackdropPainter(isDark: isDark),
-        size: Size.infinite,
-      ),
+    return CustomPaint(
+      painter: _UtaeAmbientBackdropPainter(isDark: isDark),
+      size: Size.infinite,
     );
   }
 }
@@ -2571,6 +2567,27 @@ class _UtaeAmbientBackdropPainter extends CustomPainter {
 
   const _UtaeAmbientBackdropPainter({required this.isDark});
 
+  /// 深夜模式极柔和星夜微点（确定性归一化坐标与半径、透明度，绝不随机闪烁）。
+  static const List<(double x, double y, double r, double alpha)> _nightStars =
+      <(double, double, double, double)>[
+    (0.08, 0.14, 1.3, 0.30),
+    (0.16, 0.28, 1.0, 0.22),
+    (0.24, 0.10, 1.5, 0.34),
+    (0.35, 0.22, 1.1, 0.20),
+    (0.47, 0.08, 1.4, 0.28),
+    (0.58, 0.19, 1.0, 0.22),
+    (0.69, 0.12, 1.6, 0.32),
+    (0.79, 0.26, 1.2, 0.24),
+    (0.88, 0.15, 1.4, 0.30),
+    (0.93, 0.34, 1.0, 0.20),
+    (0.12, 0.56, 1.1, 0.18),
+    (0.28, 0.74, 1.2, 0.20),
+    (0.74, 0.62, 1.3, 0.22),
+    (0.86, 0.78, 1.1, 0.18),
+    (0.62, 0.44, 1.0, 0.16),
+    (0.42, 0.84, 1.2, 0.18),
+  ];
+
   @override
   void paint(Canvas canvas, Size size) {
     if (size.isEmpty) return;
@@ -2578,105 +2595,151 @@ class _UtaeAmbientBackdropPainter extends CustomPainter {
     final maxSide = size.width > size.height ? size.width : size.height;
 
     if (!isDark) {
-      // 日间模式：暖日光淡白底色 + 薄荷绿/淡天青大半径柔和径向渐变
-      canvas.drawRect(
-        rect,
-        Paint()..color = const Color(0xFFF6FAF2),
-      );
-
-      final mintGlow = Paint()
-        ..shader = const RadialGradient(
-          center: Alignment(-0.82, -0.78),
-          radius: 1.15,
-          colors: [
-            Color(0xFFDFF3ED),
-            Color(0x88DFF3ED),
-            Color(0x00DFF3ED),
+      // 日间模式：清透薄荷绿 (#D4F2E8) → 暖日光淡黄绿 (#F4FBE9) → 淡天青 (#D7EEF9) 自然弥散渐变
+      final basePaint = Paint()
+        ..shader = const LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: <Color>[
+            Color(0xFFD4F2E8),
+            Color(0xFFF4FBE9),
+            Color(0xFFD7EEF9),
           ],
-          stops: [0.0, 0.52, 1.0],
+          stops: <double>[0.0, 0.50, 1.0],
         ).createShader(rect);
-      canvas.drawRect(rect, mintGlow);
+      canvas.drawRect(rect, basePaint);
 
-      final skyGlow = Paint()
+      final mintMist = Paint()
         ..shader = const RadialGradient(
-          center: Alignment(0.88, 0.72),
-          radius: 1.1,
-          colors: [
-            Color(0xFFE2F2FA),
-            Color(0x80E2F2FA),
-            Color(0x00E2F2FA),
+          center: Alignment(-0.78, -0.72),
+          radius: 1.05,
+          colors: <Color>[
+            Color(0xB8D4F2E8),
+            Color(0x4AD4F2E8),
+            Color(0x00D4F2E8),
           ],
-          stops: [0.0, 0.5, 1.0],
+          stops: <double>[0.0, 0.52, 1.0],
         ).createShader(rect);
-      canvas.drawRect(rect, skyGlow);
+      canvas.drawRect(rect, mintMist);
 
-      // 左上方极淡虚化薄荷叶影柔光装饰（alpha 0.08~0.11，克制不抢文字对比度）
+      final skyMist = Paint()
+        ..shader = const RadialGradient(
+          center: Alignment(0.84, 0.76),
+          radius: 1.0,
+          colors: <Color>[
+            Color(0xB3D7EEF9),
+            Color(0x45D7EEF9),
+            Color(0x00D7EEF9),
+          ],
+          stops: <double>[0.0, 0.52, 1.0],
+        ).createShader(rect);
+      canvas.drawRect(rect, skyMist);
+
+      // 左上角柔和虚化树影光斑（MaskFilter.blur 柔和融合无硬边）
+      const leafBlur = MaskFilter.blur(BlurStyle.normal, 26);
       canvas.save();
-      canvas.translate(size.width * 0.14, size.height * 0.12);
-      canvas.rotate(-0.42);
+      canvas.translate(size.width * 0.12, size.height * 0.11);
+      canvas.rotate(-0.44);
       final leafRect1 = Rect.fromCenter(
         center: Offset.zero,
-        width: maxSide * 0.44,
-        height: maxSide * 0.19,
+        width: maxSide * 0.36,
+        height: maxSide * 0.14,
       );
-      final leafPaint1 = Paint()
-        ..shader = RadialGradient(
-          colors: [
-            const Color(0xFF1CA69A).withValues(alpha: 0.11),
-            const Color(0xFF1CA69A).withValues(alpha: 0.04),
-            const Color(0xFF1CA69A).withValues(alpha: 0.0),
-          ],
-          stops: const [0.0, 0.58, 1.0],
-        ).createShader(leafRect1);
-      canvas.drawOval(leafRect1, leafPaint1);
+      canvas.drawOval(
+        leafRect1,
+        Paint()
+          ..color = const Color(0xFF1BB59E).withValues(alpha: 0.12)
+          ..maskFilter = leafBlur,
+      );
 
-      canvas.translate(maxSide * 0.08, maxSide * 0.07);
-      canvas.rotate(0.36);
+      canvas.translate(maxSide * 0.07, maxSide * 0.06);
+      canvas.rotate(0.38);
       final leafRect2 = Rect.fromCenter(
         center: Offset.zero,
-        width: maxSide * 0.34,
-        height: maxSide * 0.15,
+        width: maxSide * 0.28,
+        height: maxSide * 0.11,
       );
-      final leafPaint2 = Paint()
-        ..shader = RadialGradient(
-          colors: [
-            const Color(0xFF2CB6A8).withValues(alpha: 0.08),
-            const Color(0xFF2CB6A8).withValues(alpha: 0.0),
-          ],
-          stops: const [0.0, 1.0],
-        ).createShader(leafRect2);
-      canvas.drawOval(leafRect2, leafPaint2);
+      canvas.drawOval(
+        leafRect2,
+        Paint()
+          ..color = const Color(0xFF38C9B4).withValues(alpha: 0.10)
+          ..maskFilter = leafBlur,
+      );
+
+      canvas.translate(-maxSide * 0.05, maxSide * 0.06);
+      canvas.rotate(0.28);
+      final leafRect3 = Rect.fromCenter(
+        center: Offset.zero,
+        width: maxSide * 0.22,
+        height: maxSide * 0.09,
+      );
+      canvas.drawOval(
+        leafRect3,
+        Paint()
+          ..color = const Color(0xFFEAF9D2).withValues(alpha: 0.36)
+          ..maskFilter = leafBlur,
+      );
       canvas.restore();
     } else {
-      // 深夜模式：静谧深海夜蓝底色 + 2 处极淡克制暗薄荷柔光晕
+      // 深夜模式：深海夜蓝 (#0B1424) → 柔和暗薄荷极光光带 (#144248 / #0F3442) + 确定性星夜微点
       canvas.drawRect(
         rect,
-        Paint()..color = const Color(0xFF0D1623),
+        Paint()..color = const Color(0xFF0B1424),
       );
 
-      final darkMintTopLeft = Paint()
+      final auroraTop = Paint()
         ..shader = RadialGradient(
-          center: const Alignment(-0.78, -0.72),
+          center: const Alignment(-0.72, -0.68),
           radius: 1.05,
-          colors: [
-            const Color(0xFF163A3E).withValues(alpha: 0.28),
-            const Color(0xFF163A3E).withValues(alpha: 0.0),
+          colors: <Color>[
+            const Color(0xFF144248).withValues(alpha: 0.62),
+            const Color(0xFF0F3442).withValues(alpha: 0.28),
+            const Color(0xFF0F3442).withValues(alpha: 0.0),
           ],
-          stops: const [0.0, 1.0],
+          stops: const <double>[0.0, 0.52, 1.0],
         ).createShader(rect);
-      canvas.drawRect(rect, darkMintTopLeft);
+      canvas.drawRect(rect, auroraTop);
 
-      final darkMintBottomRight = Paint()
+      final auroraBottom = Paint()
         ..shader = RadialGradient(
-          center: const Alignment(0.82, 0.78),
+          center: const Alignment(0.78, 0.72),
           radius: 1.0,
-          colors: [
-            const Color(0xFF163A3E).withValues(alpha: 0.26),
-            const Color(0xFF163A3E).withValues(alpha: 0.0),
+          colors: <Color>[
+            const Color(0xFF0F3442).withValues(alpha: 0.58),
+            const Color(0xFF144248).withValues(alpha: 0.24),
+            const Color(0xFF144248).withValues(alpha: 0.0),
           ],
-          stops: const [0.0, 1.0],
+          stops: const <double>[0.0, 0.50, 1.0],
         ).createShader(rect);
-      canvas.drawRect(rect, darkMintBottomRight);
+      canvas.drawRect(rect, auroraBottom);
+
+      // 斜向柔和暗薄荷极光光带
+      canvas.save();
+      canvas.translate(size.width * 0.48, size.height * 0.26);
+      canvas.rotate(-0.24);
+      final ribbonRect = Rect.fromCenter(
+        center: Offset.zero,
+        width: maxSide * 0.92,
+        height: maxSide * 0.16,
+      );
+      canvas.drawOval(
+        ribbonRect,
+        Paint()
+          ..color = const Color(0xFF144248).withValues(alpha: 0.34)
+          ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 36),
+      );
+      canvas.restore();
+
+      // 确定性低透明度星夜微点
+      final starPaint = Paint()..style = PaintingStyle.fill;
+      for (final star in _nightStars) {
+        starPaint.color = const Color(0xFFD8FFF6).withValues(alpha: star.$4);
+        canvas.drawCircle(
+          Offset(size.width * star.$1, size.height * star.$2),
+          star.$3,
+          starPaint,
+        );
+      }
     }
   }
 

@@ -336,6 +336,60 @@ void main() {
       expect(loopActionText.style?.fontWeight, FontWeight.w700);
       expect(loopActionText.style?.color, UtaePalette.light.accent);
     });
+
+    testWidgets('卡拉 OK 当前词块在句首第一毫秒即点亮、词中逐字扫色且切词无字重抖动',
+        (tester) async {
+      final notes = UserNotes.empty('test_song');
+      final timings = AlignmentCalculator.compute(sampleLines, notes);
+
+      Widget buildAt(int positionMs, ThemeMode mode) {
+        return MaterialApp(
+          theme: UtaeTheme.lightTheme(),
+          darkTheme: UtaeTheme.darkTheme(),
+          themeMode: mode,
+          home: Scaffold(
+            body: LyricsView(
+              lines: sampleLines,
+              timings: timings,
+              userNotes: notes,
+              layerConfig: LyricsLayerConfig.beginner,
+              activeLineIndex: 0,
+              selectedLineIndex: 0,
+              engineState: AudioEngineState(
+                isReady: true,
+                position: Duration(milliseconds: positionMs),
+                duration: const Duration(milliseconds: 10000),
+              ),
+              pendingAbStartIndex: null,
+              onLineTap: (_) {},
+              onToggleSingleLoop: (_) {},
+              onSetAbPoint: (_) {},
+              onOpenLineDetail: (_) {},
+              onTokenTap: (_, __) {},
+            ),
+          ),
+        );
+      }
+
+      // 句首第一毫秒（1000ms == startMs）即点亮首词胶囊
+      await tester.pumpWidget(buildAt(1000, ThemeMode.light));
+      expect(find.byKey(const Key('karaoke_active_token_0_0')), findsOneWidget);
+      expect(find.byKey(const Key('karaoke_active_token_0_1')), findsNothing);
+
+      // 词中（1500ms）启用 ShaderMask 逐字扫色，且振假名/罗马音字重保持固定
+      await tester.pumpWidget(buildAt(1500, ThemeMode.dark));
+      expect(find.byKey(const Key('karaoke_active_token_0_0')), findsOneWidget);
+      expect(find.byType(ShaderMask), findsOneWidget);
+      final furigana = tester.widget<Text>(find.text('よぞら'));
+      final romaji = tester.widget<Text>(find.text('yozora'));
+      expect(furigana.style?.fontWeight, FontWeight.w500);
+      expect(romaji.style?.fontWeight, FontWeight.w400);
+
+      // 进入下一词（2300ms）胶囊精准切换到第二个词块
+      await tester.pumpWidget(buildAt(2300, ThemeMode.light));
+      expect(find.byKey(const Key('karaoke_active_token_0_0')), findsNothing);
+      expect(find.byKey(const Key('karaoke_active_token_0_1')), findsOneWidget);
+    });
   });
 
   group('VocabCardSheet 小屏防溢出与朗读回调', () {

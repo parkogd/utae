@@ -56,7 +56,7 @@ class LyricsLayerConfig {
   }
 }
 
-/// 中央单栏居中歌词流：四层舒展逐词排版、当前句平面雾面卡片与内嵌微操作条。
+/// 中央单栏居中歌词流：四层舒展逐词排版、当前句晶莹毛玻璃卡片、卡拉 OK 发光词块与内嵌微操作条。
 class LyricsView extends StatefulWidget {
   final List<LineItem> lines;
   final List<EffectiveLineTiming> timings;
@@ -254,24 +254,41 @@ class _LyricsViewState extends State<LyricsView> {
     required bool isInAbRange,
     required String? abBadgeLabel,
   }) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     final isSelectingAbEnd = widget.pendingAbStartIndex != null;
     final isStarred = widget.userNotes.starredLines.contains(line.id);
     final memo = widget.userNotes.lineMemos[line.id]?.trim() ?? '';
     final cardDecoration = isActive
         ? BoxDecoration(
-            color: palette.activeLineGlass,
+            gradient: isDark
+                ? LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [
+                      palette.activeLineGlass,
+                      palette.accentSoft.withValues(alpha: 0.55),
+                    ],
+                  )
+                : LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [
+                      Colors.white.withValues(alpha: 0.72),
+                      palette.accentSoft.withValues(alpha: 0.52),
+                    ],
+                  ),
             borderRadius: BorderRadius.circular(18),
             border: Border.all(
               color: isSingleLooping
-                  ? palette.accent.withValues(alpha: 0.65)
+                  ? palette.accent.withValues(alpha: 0.75)
                   : palette.glassBorder,
-              width: isSingleLooping ? 1.4 : 1.0,
+              width: isSingleLooping ? 1.5 : (isDark ? 1.0 : 1.2),
             ),
             boxShadow: [
               BoxShadow(
                 color: palette.shadowColor,
-                blurRadius: 10,
-                offset: const Offset(0, 3),
+                blurRadius: 18,
+                offset: const Offset(0, 6),
               ),
             ],
           )
@@ -418,6 +435,7 @@ class _LyricsViewState extends State<LyricsView> {
                       const SizedBox(height: 14),
                       _buildActiveActionBar(
                         palette: palette,
+                        isDark: isDark,
                         index: index,
                         line: line,
                         isSingleLooping: isSingleLooping,
@@ -507,9 +525,10 @@ class _LyricsViewState extends State<LyricsView> {
     );
   }
 
-  /// 当前句底部居中内嵌的极简微操作条（无厚重按钮框）。
+  /// 当前句底部居中内嵌微操作条（日间轻透玻璃胶囊 / 深夜极简透明胶囊）。
   Widget _buildActiveActionBar({
     required UtaePalette palette,
+    required bool isDark,
     required int index,
     required LineItem line,
     required bool isSingleLooping,
@@ -528,6 +547,7 @@ class _LyricsViewState extends State<LyricsView> {
       children: [
         _microAction(
           palette: palette,
+          isDark: isDark,
           icon: Icons.repeat_one_rounded,
           label: '单句循环',
           highlighted: isSingleLooping,
@@ -536,12 +556,14 @@ class _LyricsViewState extends State<LyricsView> {
         if (showSlowRead)
           _microAction(
             palette: palette,
+            isDark: isDark,
             icon: Icons.volume_up_rounded,
             label: '慢速朗读',
             onTap: () => onPlayLineTts(index),
           ),
         _microAction(
           palette: palette,
+          isDark: isDark,
           icon: Icons.menu_book_rounded,
           label: '单句精读',
           onTap: () => widget.onOpenLineDetail(index),
@@ -549,6 +571,7 @@ class _LyricsViewState extends State<LyricsView> {
         if (onToggleStarLine != null)
           _microAction(
             palette: palette,
+            isDark: isDark,
             icon: isStarred ? Icons.star_rounded : Icons.star_outline_rounded,
             label: isStarred ? '已标星' : '标星难句',
             highlighted: isStarred,
@@ -558,6 +581,7 @@ class _LyricsViewState extends State<LyricsView> {
         if (onAlignToLine != null)
           _microAction(
             palette: palette,
+            isDark: isDark,
             icon: Icons.my_location_rounded,
             label: '对齐到此句',
             onTap: () => onAlignToLine(index),
@@ -568,6 +592,7 @@ class _LyricsViewState extends State<LyricsView> {
 
   Widget _microAction({
     required UtaePalette palette,
+    required bool isDark,
     required IconData icon,
     required String label,
     required VoidCallback onTap,
@@ -580,12 +605,12 @@ class _LyricsViewState extends State<LyricsView> {
         ? (highlightColor != null
             ? highlightColor.withValues(alpha: 0.14)
             : palette.accentSoft)
-        : Colors.transparent;
+        : (isDark ? Colors.transparent : Colors.white.withValues(alpha: 0.62));
     final borderColor = highlighted
         ? (highlightColor != null
             ? highlightColor.withValues(alpha: 0.45)
             : palette.accentBorder.withValues(alpha: 0.85))
-        : Colors.transparent;
+        : (isDark ? Colors.transparent : palette.glassBorder);
 
     return Material(
       color: Colors.transparent,
@@ -735,9 +760,32 @@ class _LyricsViewState extends State<LyricsView> {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final atejiColor =
         isDark ? const Color(0xFFFB7185) : const Color(0xFFE11D48);
-    final surfaceColor = isActiveLine
-        ? palette.rubyActive
-        : palette.textPrimary.withValues(alpha: 0.85);
+    final positionMs = widget.engineState.position.inMilliseconds;
+    final EffectiveLineTiming? lineTiming =
+        (lineIndex >= 0 && lineIndex < widget.timings.length)
+            ? widget.timings[lineIndex]
+            : null;
+    final EffectiveTokenTiming? tokenTiming = (lineTiming != null &&
+            tokenIndex >= 0 &&
+            tokenIndex < lineTiming.tokenTimings.length)
+        ? lineTiming.tokenTimings[tokenIndex]
+        : null;
+
+    var isCurrentlySinging = false;
+    var karaokeProgress = 0.0;
+    if (isActiveLine && tokenTiming != null) {
+      final start = tokenTiming.effectiveStartMs;
+      final end = tokenTiming.effectiveEndMs;
+      if (positionMs >= start && positionMs < end) {
+        isCurrentlySinging = true;
+        final span = end - start;
+        karaokeProgress =
+            span > 0 ? ((positionMs - start) / span).clamp(0.0, 1.0) : 1.0;
+      } else if (positionMs >= end && end > start) {
+        karaokeProgress = 1.0;
+      }
+    }
+
     final furiganaColor = hasReadingOverride
         ? palette.accent
         : (token.isAteji ? atejiColor : palette.rubyText);
@@ -745,22 +793,67 @@ class _LyricsViewState extends State<LyricsView> {
         ? palette.rubyText.withValues(alpha: 0.85)
         : palette.textSecondary;
 
+    // 固定边框宽度（非高亮用透明占位边框）与固定 padding，避免居中排版时微跳。
+    final double chipBorderWidth = isDark ? 1.0 : 1.1;
+    final BoxDecoration chipDecoration = isCurrentlySinging
+        ? BoxDecoration(
+            gradient: isDark
+                ? LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [
+                      palette.accent.withValues(alpha: 0.28),
+                      palette.accent.withValues(alpha: 0.16),
+                    ],
+                  )
+                : LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [
+                      Colors.white.withValues(alpha: 0.78),
+                      palette.accentSoft.withValues(alpha: 0.92),
+                    ],
+                  ),
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(
+              color: isDark
+                  ? palette.accent.withValues(alpha: 0.55)
+                  : palette.accentBorder.withValues(alpha: 0.85),
+              width: chipBorderWidth,
+            ),
+            boxShadow: [
+              BoxShadow(
+                color: palette.accent.withValues(alpha: isDark ? 0.28 : 0.24),
+                blurRadius: isDark ? 14 : 12,
+                offset: isDark ? Offset.zero : const Offset(0, 2),
+              ),
+            ],
+          )
+        : BoxDecoration(
+            color: token.isAteji
+                ? atejiColor.withValues(alpha: 0.08)
+                : Colors.transparent,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(
+              color: Colors.transparent,
+              width: chipBorderWidth,
+            ),
+          );
+
     return Material(
       color: Colors.transparent,
       child: InkWell(
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(10),
         onTap: () {
           widget.onTokenTapWithIndex?.call(lineIndex, tokenIndex, token);
           widget.onTokenTap(lineIndex, token);
         },
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 3),
-          decoration: BoxDecoration(
-            color: token.isAteji
-                ? atejiColor.withValues(alpha: 0.08)
-                : Colors.transparent,
-            borderRadius: BorderRadius.circular(8),
-          ),
+          key: isCurrentlySinging
+              ? Key('karaoke_active_token_${lineIndex}_$tokenIndex')
+              : null,
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+          decoration: chipDecoration,
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.center,
@@ -819,21 +912,14 @@ class _LyricsViewState extends State<LyricsView> {
                 const SizedBox(height: 3.5),
               ],
               if (widget.layerConfig.showOriginal)
-                Text(
-                  token.surface,
-                  style: TextStyle(
-                    fontFamily: 'NotoSansJP',
-                    fontFamilyFallback: kUtaeFontFallback,
-                    fontSize: surfaceFontSize,
-                    height: 1.25,
-                    letterSpacing: isActiveLine ? 1.0 : 0.7,
-                    color: surfaceColor,
-                    fontWeight:
-                        isActiveLine ? FontWeight.w600 : FontWeight.w500,
-                    fontVariations: [
-                      FontVariation('wght', isActiveLine ? 600 : 500),
-                    ],
-                  ),
+                _buildKaraokeText(
+                  text: token.surface,
+                  palette: palette,
+                  isDark: isDark,
+                  isActiveLine: isActiveLine,
+                  hasTokenTiming: tokenTiming != null,
+                  karaokeProgress: karaokeProgress,
+                  surfaceFontSize: surfaceFontSize,
                 ),
               if (reserveRomajiSlot) ...[
                 const SizedBox(height: 2.5),
@@ -861,6 +947,81 @@ class _LyricsViewState extends State<LyricsView> {
             ],
           ),
         ),
+      ),
+    );
+  }
+
+  /// 平滑逐字卡拉 OK 扫色文本（已唱部分高亮，未唱部分柔和过渡，字重固定防抖动）。
+  Widget _buildKaraokeText({
+    required String text,
+    required UtaePalette palette,
+    required bool isDark,
+    required bool isActiveLine,
+    required bool hasTokenTiming,
+    required double karaokeProgress,
+    required double surfaceFontSize,
+  }) {
+    final sungColor = isDark ? const Color(0xFF5EF2DA) : palette.rubyActive;
+    final unsungColor = isDark
+        ? palette.textPrimary.withValues(alpha: 0.72)
+        : palette.textPrimary.withValues(alpha: 0.78);
+    final baseStyle = TextStyle(
+      fontFamily: 'NotoSansJP',
+      fontFamilyFallback: kUtaeFontFallback,
+      fontSize: surfaceFontSize,
+      height: 1.25,
+      letterSpacing: isActiveLine ? 1.0 : 0.7,
+      fontWeight: isActiveLine ? FontWeight.w600 : FontWeight.w500,
+      fontVariations: [
+        FontVariation('wght', isActiveLine ? 600 : 500),
+      ],
+    );
+
+    if (!isActiveLine) {
+      return Text(
+        text,
+        style: baseStyle.copyWith(
+          color: palette.textPrimary.withValues(alpha: 0.85),
+        ),
+      );
+    }
+
+    if (!hasTokenTiming) {
+      return Text(
+        text,
+        style: baseStyle.copyWith(color: sungColor),
+      );
+    }
+
+    if (karaokeProgress >= 1.0) {
+      return Text(
+        text,
+        style: baseStyle.copyWith(color: sungColor),
+      );
+    }
+
+    if (karaokeProgress <= 0.0) {
+      return Text(
+        text,
+        style: baseStyle.copyWith(color: unsungColor),
+      );
+    }
+
+    final p = karaokeProgress.clamp(0.0, 1.0);
+    final featherEnd = (p + 0.08).clamp(0.0, 1.0);
+    return ShaderMask(
+      blendMode: BlendMode.srcIn,
+      shaderCallback: (bounds) {
+        return LinearGradient(
+          begin: Alignment.centerLeft,
+          end: Alignment.centerRight,
+          colors: [sungColor, sungColor, unsungColor, unsungColor],
+          stops: [0.0, p, featherEnd, 1.0],
+        ).createShader(bounds);
+      },
+      child: Text(
+        text,
+        style: baseStyle.copyWith(color: Colors.white),
       ),
     );
   }

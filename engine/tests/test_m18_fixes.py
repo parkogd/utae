@@ -1278,3 +1278,72 @@ def test_plain_text_early_vocals_not_squashed_to_chorus() -> None:
     assert drafts[4].end_ms <= 80_500
     assert all((drafts[i].end_ms - drafts[i].start_ms) >= 5_000 for i in range(5))
     assert abs(drafts[5].start_ms - 80_000) <= 1_000
+
+
+def test_english_extrapolation_does_not_chop_previous_line_in_half() -> None:
+    """纯英文紧邻歌词第 2 句开头漏听时，应按拉丁字母拍速与外推上限估算，不得一刀砍断第 1 句。"""
+    from core.aligner import WhisperWord, align_lines
+    from core.lyrics_fetcher import RawLyricLine
+
+    lyric_lines = [
+        RawLyricLine(text="Never gonna give you up tonight my friend", start_ms=10_000, end_ms=14_500),
+        RawLyricLine(text="Always gonna stay right here with you forever", start_ms=14_500, end_ms=19_000),
+    ]
+    # 模拟第 1 句前半段命中，第 2 句开头 4 个英文词漏听、仅后半段命中
+    whisper_words = [
+        WhisperWord(text="Never", start_ms=10_000, end_ms=10_500),
+        WhisperWord(text="gonna", start_ms=10_500, end_ms=11_000),
+        WhisperWord(text="give", start_ms=11_000, end_ms=11_450),
+        WhisperWord(text="you", start_ms=11_450, end_ms=11_850),
+        WhisperWord(text="up", start_ms=11_850, end_ms=12_300),
+        WhisperWord(text="here", start_ms=16_800, end_ms=17_250),
+        WhisperWord(text="with", start_ms=17_250, end_ms=17_650),
+        WhisperWord(text="you", start_ms=17_650, end_ms=18_050),
+        WhisperWord(text="forever", start_ms=18_050, end_ms=19_000),
+    ]
+
+    drafts, _offset = align_lines(lyric_lines, whisper_words, duration_ms=25_000)
+
+    assert len(drafts) == 2
+    assert drafts[0].end_ms >= 13_200
+    assert drafts[1].start_ms >= 13_200
+    assert drafts[0].end_ms <= drafts[1].start_ms
+
+
+def test_english_lrc_prev_line_tail_not_stolen_by_next_line() -> None:
+    """带 LRC 先验的英文连续歌词中，第 2 句提前抢到第 1 句尾部高频词时不得拦腰砍半第 1 句。"""
+    from core.aligner import WhisperWord, align_lines
+    from core.lyrics_fetcher import RawLyricLine
+
+    lyric_lines = [
+        RawLyricLine(text="Dancing through the midnight rain tonight", start_ms=10_000, end_ms=14_500),
+        RawLyricLine(text="You bring the morning light back home", start_ms=14_500, end_ms=19_000),
+        RawLyricLine(text="Holding every dream inside my heart", start_ms=19_000, end_ms=23_500),
+    ]
+    # 第 1 句后半段漏听，但在 11.9s 出现高频词 "you" 被第 2 句开头抢占导致重叠前探
+    whisper_words = [
+        WhisperWord(text="Dancing", start_ms=10_000, end_ms=10_700),
+        WhisperWord(text="through", start_ms=10_700, end_ms=11_250),
+        WhisperWord(text="the", start_ms=11_250, end_ms=11_600),
+        WhisperWord(text="you", start_ms=11_900, end_ms=12_200),
+        WhisperWord(text="bring", start_ms=15_000, end_ms=15_650),
+        WhisperWord(text="the", start_ms=15_650, end_ms=16_000),
+        WhisperWord(text="morning", start_ms=16_000, end_ms=16_900),
+        WhisperWord(text="light", start_ms=16_900, end_ms=17_600),
+        WhisperWord(text="back", start_ms=17_600, end_ms=18_250),
+        WhisperWord(text="home", start_ms=18_250, end_ms=19_000),
+        WhisperWord(text="Holding", start_ms=19_000, end_ms=19_800),
+        WhisperWord(text="every", start_ms=19_800, end_ms=20_500),
+        WhisperWord(text="dream", start_ms=20_500, end_ms=21_300),
+        WhisperWord(text="inside", start_ms=21_300, end_ms=22_100),
+        WhisperWord(text="my", start_ms=22_100, end_ms=22_650),
+        WhisperWord(text="heart", start_ms=22_650, end_ms=23_500),
+    ]
+
+    drafts, _offset = align_lines(lyric_lines, whisper_words, duration_ms=30_000)
+
+    assert len(drafts) == 3
+    assert (drafts[0].end_ms - drafts[0].start_ms) >= 2_800
+    assert drafts[1].start_ms >= 14_500 - 1_500
+    assert drafts[0].end_ms <= drafts[1].start_ms
+

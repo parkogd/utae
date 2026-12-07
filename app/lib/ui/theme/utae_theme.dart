@@ -25,7 +25,7 @@ const List<String> kUtaeFontFallback = <String>[
   'sans-serif',
 ];
 
-/// Utae 双主题语义调色板（v2 平面雾面磨砂：日间薄荷清风 + 深夜护眼薄荷）。
+/// Utae 双主题语义调色板（v1 夏夜薄荷清风 / 极光薄荷微星 · 通透毛玻璃双主题）。
 @immutable
 class UtaePalette extends ThemeExtension<UtaePalette> {
   final Color canvasBg;
@@ -75,25 +75,25 @@ class UtaePalette extends ThemeExtension<UtaePalette> {
     required this.infoBg,
     required this.infoFg,
     required this.shadowColor,
-    this.glassSurface = const Color(0xC8FFFFFF),
-    this.glassBorder = const Color(0xD9FFFFFF),
-    this.activeLineGlass = const Color(0xB8F4FCFA),
+    this.glassSurface = const Color(0xADFFFFFF),
+    this.glassBorder = const Color(0xEBFFFFFF),
+    this.activeLineGlass = const Color(0x9EFFFFFF),
   });
 
-  /// 浅色默认主题（日间 · 平面雾面薄荷清风）。
+  /// 浅色默认主题（日间 · 夏夜薄荷清风通透毛玻璃）。
   static const UtaePalette light = UtaePalette(
-    canvasBg: Color(0xFFEEF7F4),
+    canvasBg: Color(0xFFECF8F5),
     surfaceCard: Color(0xFFFFFFFF),
     surfaceSubtle: Color(0xFFEAF3F1),
     borderSubtle: Color(0xFFD5E5E1),
-    accent: Color(0xFF1CA69A),
-    accentSoft: Color(0xFFE0F3F0),
-    accentBorder: Color(0xFF8CD5CC),
+    accent: Color(0xFF1BB59E),
+    accentSoft: Color(0xFFD9F5EF),
+    accentBorder: Color(0xFF7AD8C9),
     textPrimary: Color(0xFF1E293B),
     textSecondary: Color(0xFF64748B),
     textMuted: Color(0xFF94A3B8),
-    rubyText: Color(0xFF158A80),
-    rubyActive: Color(0xFF15998E),
+    rubyText: Color(0xFF118E7E),
+    rubyActive: Color(0xFF17A894),
     warningBg: Color(0xFFFEF3C7),
     warningFg: Color(0xFFB45309),
     successBg: Color(0xFFDCFCE7),
@@ -102,26 +102,26 @@ class UtaePalette extends ThemeExtension<UtaePalette> {
     dangerFg: Color(0xFFB91C1C),
     infoBg: Color(0xFFE0F2FE),
     infoFg: Color(0xFF0369A1),
-    shadowColor: Color(0x0E0F2926),
-    glassSurface: Color(0xC8FFFFFF),
-    glassBorder: Color(0xD9FFFFFF),
-    activeLineGlass: Color(0xB8F4FCFA),
+    shadowColor: Color(0x160D3B36),
+    glassSurface: Color(0xADFFFFFF),
+    glassBorder: Color(0xEBFFFFFF),
+    activeLineGlass: Color(0x9EFFFFFF),
   );
 
-  /// 深色主题（深夜 · 平面雾面护眼薄荷）。
+  /// 深色主题（深夜 · 极光薄荷微星通透毛玻璃）。
   static const UtaePalette dark = UtaePalette(
-    canvasBg: Color(0xFF0D1623),
-    surfaceCard: Color(0xFF142030),
+    canvasBg: Color(0xFF0B1424),
+    surfaceCard: Color(0xFF142234),
     surfaceSubtle: Color(0xFF1C2B3D),
     borderSubtle: Color(0xFF283A4E),
-    accent: Color(0xFF1FA89C),
-    accentSoft: Color(0xFF142B36),
-    accentBorder: Color(0xFF2E6B6B),
+    accent: Color(0xFF34DFC5),
+    accentSoft: Color(0xFF12373C),
+    accentBorder: Color(0xFF4CE5CC),
     textPrimary: Color(0xFFECF4F3),
     textSecondary: Color(0xFF93A8B8),
     textMuted: Color(0xFF607487),
-    rubyText: Color(0xFF56C9BE),
-    rubyActive: Color(0xFF4FD1C5),
+    rubyText: Color(0xFF5EEAD4),
+    rubyActive: Color(0xFF4EE6C8),
     warningBg: Color(0xFF422006),
     warningFg: Color(0xFFFBBF24),
     successBg: Color(0xFF052E16),
@@ -130,10 +130,10 @@ class UtaePalette extends ThemeExtension<UtaePalette> {
     dangerFg: Color(0xFFF87171),
     infoBg: Color(0xFF0C2D48),
     infoFg: Color(0xFF38BDF8),
-    shadowColor: Color(0x28000000),
-    glassSurface: Color(0xCC142030),
-    glassBorder: Color(0x2E7FD8CF),
-    activeLineGlass: Color(0xB8162B38),
+    shadowColor: Color(0x38000000),
+    glassSurface: Color(0x9E122133),
+    glassBorder: Color(0x3D80F0DF),
+    activeLineGlass: Color(0x8C152B3B),
   );
 
   /// 安全获取当前上下文的语义调色板，绝不抛空指针异常。

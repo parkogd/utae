@@ -430,6 +430,19 @@ def _clamp_yrc_words_to_line(draft: AlignedLineDraft, *, shift_ms: int = 0) -> N
     draft.yrc_words = clamped
 
 
+def _is_latin_dominant(text: str) -> bool:
+    """判断文本是否以拉丁英文字母为主（ASCII 字母 >= 4 且占非空白字符 >= 60%）。"""
+    non_space = 0
+    latin = 0
+    for ch in text:
+        if ch.isspace():
+            continue
+        non_space += 1
+        if ("a" <= ch <= "z") or ("A" <= ch <= "Z"):
+            latin += 1
+    return non_space > 0 and latin >= 4 and (latin / non_space) >= 0.6
+
+
 def _match_line_in_local_window(
     line_text: str,
     win_words: list[WhisperWord],
@@ -469,25 +482,49 @@ def _match_line_in_local_window(
         lead_unmatched = blocks[0].a
         tail_unmatched = len(line_norm) - (blocks[-1].a + blocks[-1].size)
         matched_span_chars = (blocks[-1].a + blocks[-1].size) - blocks[0].a
-        if matched_span_chars > 0 and raw_end > raw_start:
-            char_ms = max(90.0, min(380.0, (raw_end - raw_start) / max(1, matched_span_chars)))
-        else:
-            char_ms = 180.0
+        is_latin = _is_latin_dominant(line_norm)
+        if is_latin:
+            if matched_span_chars > 0 and raw_end > raw_start:
+                char_ms = max(35.0, min(120.0, (raw_end - raw_start) / max(1, matched_span_chars)))
+            else:
+                char_ms = 65.0
+            max_lead_extrapolate_ms = min(2200, int(len(line_norm) * 75))
+            if lead_unmatched == 0:
+                est_start = raw_start
+            else:
+                lead_delta = min(max_lead_extrapolate_ms, int(round(lead_unmatched * char_ms)))
+                est_start = max(0, raw_start - lead_delta)
 
-        if lead_unmatched == 0:
-            est_start = raw_start
+            if tail_unmatched == 0:
+                est_end = raw_end
+            else:
+                tail_delta = min(max_lead_extrapolate_ms, int(round(tail_unmatched * char_ms)))
+                est_end = raw_end + tail_delta
+                # 若窗口末词紧随在 raw_end 之后且接近外推终点，用窗口末词边界避免过度外推
+                if win_last_end > raw_end and est_end > win_last_end and (est_end - win_last_end) <= 600:
+                    est_end = win_last_end
+                if duration_ms > 0:
+                    est_end = min(duration_ms, est_end)
         else:
-            est_start = max(0, raw_start - int(round(lead_unmatched * char_ms)))
+            if matched_span_chars > 0 and raw_end > raw_start:
+                char_ms = max(90.0, min(380.0, (raw_end - raw_start) / max(1, matched_span_chars)))
+            else:
+                char_ms = 180.0
 
-        if tail_unmatched == 0:
-            est_end = raw_end
-        else:
-            est_end = raw_end + int(round(tail_unmatched * char_ms))
-            # 若窗口末词紧随在 raw_end 之后且接近外推终点，用窗口末词边界避免过度外推
-            if win_last_end > raw_end and est_end > win_last_end and (est_end - win_last_end) <= 600:
-                est_end = win_last_end
-            if duration_ms > 0:
-                est_end = min(duration_ms, est_end)
+            if lead_unmatched == 0:
+                est_start = raw_start
+            else:
+                est_start = max(0, raw_start - int(round(lead_unmatched * char_ms)))
+
+            if tail_unmatched == 0:
+                est_end = raw_end
+            else:
+                est_end = raw_end + int(round(tail_unmatched * char_ms))
+                # 若窗口末词紧随在 raw_end 之后且接近外推终点，用窗口末词边界避免过度外推
+                if win_last_end > raw_end and est_end > win_last_end and (est_end - win_last_end) <= 600:
+                    est_end = win_last_end
+                if duration_ms > 0:
+                    est_end = min(duration_ms, est_end)
 
         est_end = max(est_start, est_end)
         if best is None or coverage > best[0] or (
@@ -539,15 +576,28 @@ def _extrapolate_line_span(
     matched_span_chars: int,
     *,
     safe_max: int,
+    line_norm: str = "",
 ) -> tuple[int, int]:
-    """根据首尾未匹配字符数温和外推单句起止时间。"""
-    if matched_span_chars > 0 and raw_end > raw_start:
-        char_ms = max(90.0, min(380.0, (raw_end - raw_start) / max(1, matched_span_chars)))
+    """根据首尾未匹配字符数温和外推单句起止时间（区分拉丁英文与 CJK/日语拍速）。"""
+    if line_norm and _is_latin_dominant(line_norm):
+        if matched_span_chars > 0 and raw_end > raw_start:
+            char_ms = max(35.0, min(120.0, (raw_end - raw_start) / max(1, matched_span_chars)))
+        else:
+            char_ms = 65.0
+        max_lead_extrapolate_ms = min(2200, int(len(line_norm) * 75))
+        lead_delta = min(max_lead_extrapolate_ms, int(round(lead_unmatched * char_ms)))
+        tail_delta = min(max_lead_extrapolate_ms, int(round(tail_unmatched * char_ms)))
+        est_start = raw_start if lead_unmatched <= 0 else max(0, raw_start - lead_delta)
+        est_end = raw_end if tail_unmatched <= 0 else raw_end + tail_delta
     else:
-        char_ms = 180.0
+        if matched_span_chars > 0 and raw_end > raw_start:
+            char_ms = max(90.0, min(380.0, (raw_end - raw_start) / max(1, matched_span_chars)))
+        else:
+            char_ms = 180.0
 
-    est_start = raw_start if lead_unmatched <= 0 else max(0, raw_start - int(round(lead_unmatched * char_ms)))
-    est_end = raw_end if tail_unmatched <= 0 else raw_end + int(round(tail_unmatched * char_ms))
+        est_start = raw_start if lead_unmatched <= 0 else max(0, raw_start - int(round(lead_unmatched * char_ms)))
+        est_end = raw_end if tail_unmatched <= 0 else raw_end + int(round(tail_unmatched * char_ms))
+
     if safe_max > 0:
         est_start = max(0, min(safe_max, est_start))
         est_end = max(est_start, min(safe_max, est_end))
@@ -561,6 +611,7 @@ def _resolve_adjacent_line_overlaps(
     intervals: list[tuple[int, int]],
     weights: list[float],
     safe_max: int,
+    prior_intervals: list[tuple[int, int]] | None = None,
 ) -> list[tuple[int, int]]:
     """步骤 3：确保相邻句严格单调不重叠，且绝不粗暴将前句压扁成 300ms 残废句。"""
     n = len(intervals)
@@ -574,6 +625,23 @@ def _resolve_adjacent_line_overlaps(
         prev_s, prev_e = result[i - 1]
         cur_s, cur_e = result[i]
         if cur_s < prev_e:
+            if prior_intervals is not None and i < len(prior_intervals):
+                prior_prev_dur = prior_intervals[i - 1][1] - prior_intervals[i - 1][0]
+                if (
+                    prior_prev_dur >= 2000
+                    and (cur_s - prev_s) < prior_prev_dur * 0.58
+                    and cur_s < prior_intervals[i][0] - 1200
+                ):
+                    split_ms = min(prev_e, max(cur_s, prior_intervals[i][0] - 600))
+                    if cur_e - 400 >= prev_s:
+                        split_ms = min(split_ms, cur_e - 400)
+                    split_ms = max(prev_s, split_ms)
+                    if safe_max > 0:
+                        split_ms = min(safe_max, split_ms)
+                    result[i - 1] = (prev_s, split_ms)
+                    result[i] = (split_ms, max(split_ms, cur_e))
+                    continue
+
             min_prev_dur = max(400, int(weights[i - 1] * 85))
             if cur_s - prev_s >= min_prev_dur:
                 result[i - 1] = (prev_s, cur_s)
@@ -809,6 +877,7 @@ def _align_lines_monotonically_with_whisper(
                     tail_unmatched,
                     matched_span_chars,
                     safe_max=safe_max,
+                    line_norm=line_norms[idx],
                 )
                 # 兼容带先验长间奏死亮尾收口：原行时长 >= 6000ms 时保留 +350ms 尾音余量
                 if prior_intervals is not None and idx < len(prior_intervals):
@@ -918,6 +987,7 @@ def _align_lines_monotonically_with_whisper(
                     tail_unmatched,
                     matched_span_chars,
                     safe_max=safe_max,
+                    line_norm=line_norm,
                 )
                 est_start = max(cur_time_ms, min(right_time_ms, est_start))
                 est_end = max(est_start, min(right_time_ms, est_end))
@@ -1041,7 +1111,12 @@ def _align_lines_monotonically_with_whisper(
             seg_cursor += dur
 
     # 步骤 3：全局单调收口 + 合理最小拍数保护
-    return _resolve_adjacent_line_overlaps(intervals, weights, safe_max)
+    return _resolve_adjacent_line_overlaps(
+        intervals,
+        weights,
+        safe_max,
+        prior_intervals=prior_intervals,
+    )
 
 
 def _refine_timed_drafts_with_whisper(
@@ -1545,7 +1620,30 @@ def align_lines(
                 if catastrophic_drift:
                     _refine_timed_drafts_with_whisper(drafts, whisper_words, duration_ms)
                 else:
-                    for draft, (new_s, new_e) in zip(drafts, mono_intervals):
+                    # 单句半句截断防护：防止后句异常前探把前句拦腰砍成半句
+                    guarded_intervals = list(mono_intervals)
+                    for idx in range(1, len(guarded_intervals)):
+                        if drafts[idx - 1].yrc_words or drafts[idx].yrc_words:
+                            continue
+                        prior_prev_s, prior_prev_e = prior_intervals[idx - 1]
+                        prior_cur_s, _prior_cur_e = prior_intervals[idx]
+                        prior_prev_dur = prior_prev_e - prior_prev_s
+                        prev_s, prev_e = guarded_intervals[idx - 1]
+                        cur_s, cur_e = guarded_intervals[idx]
+                        if (
+                            prior_prev_dur >= 2400
+                            and (prev_e - prev_s) < prior_prev_dur * 0.55
+                            and cur_s < prior_cur_s - 1500
+                            and cur_e > prev_s + 800
+                        ):
+                            cand_a = min(cur_e - 400, prev_s + int(prior_prev_dur * 0.92))
+                            cand_b = min(cur_e - 400, prior_cur_s)
+                            split_ms = max(prev_e, min(cand_a, cand_b))
+                            split_ms = max(prev_s + 400, min(cur_e - 400, split_ms))
+                            guarded_intervals[idx - 1] = (prev_s, split_ms)
+                            guarded_intervals[idx] = (split_ms, max(split_ms, cur_e))
+
+                    for draft, (new_s, new_e) in zip(drafts, guarded_intervals):
                         if draft.yrc_words:
                             # 保护精确 YRC 逐字轴：仅在温和偏差内同步平移，避免误破坏原逐字轴
                             if abs(new_s - draft.start_ms) <= 2400 and abs(new_e - draft.end_ms) <= 3000:
