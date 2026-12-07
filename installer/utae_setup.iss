@@ -349,11 +349,10 @@ begin
   Result := ReadSharedPrefString('flutter.utae_external_data_dir', 'utae_external_data_dir');
 end;
 
-function IsProtectedSystemOrUserTree(const Dir: String): Boolean;
+function IsProtectedSystemTree(const Dir: String): Boolean;
 var
   ProtectedTrees: array[0..7] of String;
-  ProtectedRoots: array[0..4] of String;
-  NormDir, NormRoot: String;
+  NormDir: String;
   I: Integer;
 begin
   Result := False;
@@ -382,23 +381,39 @@ begin
       Exit;
     end;
   end;
+end;
 
-  // 仅禁止根目录本身，放行桌面/文档下的专属子目录（如 桌面\Utae_Data）
-  ProtectedRoots[0] := ExpandConstant('{userdesktop}');
-  ProtectedRoots[1] := ExpandConstant('{userdocs}');
-  ProtectedRoots[2] := ExpandConstant('{commondesktop}');
-  ProtectedRoots[3] := ExpandConstant('{commondocs}');
-  ProtectedRoots[4] := ExpandConstant('{%USERPROFILE|}');
+function IsUserSharedRootDir(const Dir: String): Boolean;
+var
+  SharedRoots: array[0..4] of String;
+  NormDir, NormRoot: String;
+  I: Integer;
+begin
+  Result := False;
+  NormDir := NormalizeLocalPath(Dir);
+  if NormDir = '' then
+    Exit;
+
+  SharedRoots[0] := ExpandConstant('{userdesktop}');
+  SharedRoots[1] := ExpandConstant('{userdocs}');
+  SharedRoots[2] := ExpandConstant('{commondesktop}');
+  SharedRoots[3] := ExpandConstant('{commondocs}');
+  SharedRoots[4] := ExpandConstant('{%USERPROFILE|}');
 
   for I := 0 to 4 do
   begin
-    NormRoot := NormalizeLocalPath(ProtectedRoots[I]);
+    NormRoot := NormalizeLocalPath(SharedRoots[I]);
     if (NormRoot <> '') and (CompareText(NormDir, NormRoot) = 0) then
     begin
       Result := True;
       Exit;
     end;
   end;
+end;
+
+function IsProtectedSystemOrUserTree(const Dir: String): Boolean;
+begin
+  Result := IsProtectedSystemTree(Dir) or IsUserSharedRootDir(Dir);
 end;
 
 function IsCriticalSystemDir(const Dir: String): Boolean;
@@ -489,8 +504,8 @@ begin
   if (not DirExists(Dir)) or IsReparsePoint(Dir) then
     Exit;
 
-  // 锁 3：禁止系统目录、AppData、安装目录以及桌面/文档/USERPROFILE 根目录本身
-  if IsProtectedSystemOrUserTree(Dir) then
+  // 锁 3：仅禁止整棵系统目录、AppData、Program Files 及安装目录树（放行 Documents/Desktop/USERPROFILE 容器本身，由锁 5 分级强校验）
+  if IsProtectedSystemTree(Dir) then
     Exit;
 
   // 锁 4：同时拦截 .git 目录与 .git 文件（子模块/worktree）
@@ -499,14 +514,51 @@ begin
 
   BaseDir := AddBackslash(Dir);
 
-  // 锁 5：必须包含至少一项 Utae 数据特征（含 M4.6+ 外置 runtime 目录）
-  if FileExists(BaseDir + 'library_index.json') or
-     FileExists(BaseDir + 'config.json') or
-     DirExists(BaseDir + 'songs') or
-     DirExists(BaseDir + 'user_data') or
-     DirExists(BaseDir + 'models') or
-     DirExists(BaseDir + 'runtime') then
-    Result := True;
+  // 锁 5：按是否为用户共享根目录实行分级强校验，绝对防止误删无关文件夹
+  if IsUserSharedRootDir(Dir) then
+  begin
+    if FileExists(BaseDir + 'library_index.json') or
+       FileExists(BaseDir + 'config.json') or
+       (DirExists(BaseDir + 'songs') and DirExists(BaseDir + 'user_data')) or
+       FileExists(BaseDir + 'runtime\.venv\pyvenv.cfg') then
+      Result := True;
+  end
+  else
+  begin
+    if FileExists(BaseDir + 'library_index.json') or
+       FileExists(BaseDir + 'config.json') or
+       DirExists(BaseDir + 'songs') or
+       DirExists(BaseDir + 'user_data') or
+       DirExists(BaseDir + 'models') or
+       DirExists(BaseDir + 'runtime') then
+      Result := True;
+  end;
+end;
+
+function IsSafeUtaeRuntimeSubDir(const Dir: String; StrictCheck: Boolean): Boolean;
+var
+  NormDir, BaseDir: String;
+begin
+  Result := False;
+  NormDir := NormalizeLocalPath(Dir);
+
+  if not IsAbsoluteLocalDir(NormDir) then
+    Exit;
+  if (not DirExists(NormDir)) or IsReparsePoint(NormDir) then
+    Exit;
+  if ContainsGitMarker(NormDir) then
+    Exit;
+
+  if StrictCheck then
+  begin
+    BaseDir := AddBackslash(NormDir);
+    if not (FileExists(BaseDir + '.venv\pyvenv.cfg') or
+            DirExists(BaseDir + 'uv_cache') or
+            DirExists(BaseDir + 'python')) then
+      Exit;
+  end;
+
+  Result := True;
 end;
 
 function IsSafeVenvDir(const RawDir: String): Boolean;
@@ -555,8 +607,14 @@ begin
   CachedUvPythonDir := '';
   CachedOllamaModelsEnv := '';
 
-  // 1. 外置数据目录
+  // 1. 外置数据目录（若未记录自定义路径，则兜底检查 {userdocs}\Utae_Data）
   CachedUtaeDataDir := DetectSavedUtaeDataDir();
+  if CachedUtaeDataDir = '' then
+  begin
+    Candidate := NormalizeLocalPath(ExpandConstant('{userdocs}\Utae_Data'));
+    if IsSafeUtaeDataDir(Candidate) then
+      CachedUtaeDataDir := Candidate;
+  end;
   HasSafeDataDir := (CachedUtaeDataDir <> '') and IsSafeUtaeDataDir(CachedUtaeDataDir);
   if HasSafeDataDir then
     BaseDataDir := AddBackslash(CachedUtaeDataDir)
@@ -567,7 +625,7 @@ begin
   if HasSafeDataDir then
   begin
     Candidate := NormalizeLocalPath(BaseDataDir + 'runtime');
-    if DirExists(Candidate) and (not IsReparsePoint(Candidate)) then
+    if IsSafeUtaeRuntimeSubDir(Candidate, IsUserSharedRootDir(CachedUtaeDataDir)) then
       CachedDataRuntimeDir := Candidate;
   end;
 
@@ -1061,7 +1119,8 @@ begin
     begin
       if DataDirSafe and
          (CachedDataRuntimeDir <> '') and
-         (CompareText(CachedDataRuntimeDir, NormalizeLocalPath(BaseDataDir + 'runtime')) = 0) then
+         (CompareText(CachedDataRuntimeDir, NormalizeLocalPath(BaseDataDir + 'runtime')) = 0) and
+         IsSafeUtaeRuntimeSubDir(CachedDataRuntimeDir, IsUserSharedRootDir(CachedUtaeDataDir)) then
         SafeDeleteDir(CachedDataRuntimeDir);
 
       if (CachedExternalVenvDir <> '') and IsSafeVenvDir(CachedExternalVenvDir) then
@@ -1099,8 +1158,9 @@ begin
       if OptCleanUserData then
         SafeDeleteDir(BaseDataDir + 'user_data');
 
-      // 仅当文件夹名确为 Utae_Data 且已完全为空时才移除空壳，绝不误删用户额外放入的文件
+      // 仅当文件夹名确为 Utae_Data、绝非用户共享根目录且已完全为空时才移除空壳，绝不误删用户额外放入的文件
       if (CompareText(ExtractFileName(CachedUtaeDataDir), 'Utae_Data') = 0) and
+         (not IsUserSharedRootDir(CachedUtaeDataDir)) and
          DirExists(CachedUtaeDataDir) and
          (not IsReparsePoint(CachedUtaeDataDir)) then
         RemoveDir(CachedUtaeDataDir);
