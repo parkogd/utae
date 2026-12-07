@@ -2,11 +2,22 @@
 
 from __future__ import annotations
 
+import copy
+from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Iterator
 
 import pytest
 
-from core.downloader import acquire_from_local_file, build_yt_dlp_options
+import core.downloader as downloader_mod
+from core.downloader import (
+    _extract_info_with_proxy_fallback,
+    _rewrite_bilibili_play_info_urls,
+    acquire_from_local_file,
+    build_yt_dlp_options,
+    select_best_bilibili_url,
+)
 from core.models import BilibiliConfig
 
 
@@ -57,3 +68,124 @@ def test_build_yt_dlp_options_redirects_cachedir_to_external_cache(
     monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
     opts_without_env = build_yt_dlp_options(tmp_path / "dl", BilibiliConfig())
     assert opts_without_env["cachedir"] is False
+
+
+def test_select_best_bilibili_url_avoids_pcdn_and_non_standard_port() -> None:
+    pcdn_url = "https://xy123.edge.mountaintoys.cn:4483/upgcxcode/audio.m4s"
+    upos_url = "https://upos-sz-estgoss.bilivideo.com/upgcxcode/audio.m4s"
+    mirror_url = "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/audio.m4s"
+
+    item = {
+        "baseUrl": pcdn_url,
+        "backupUrl": [upos_url, mirror_url],
+    }
+
+    best = select_best_bilibili_url(item)
+    assert best == mirror_url
+
+    fallback = select_best_bilibili_url(
+        item,
+        blocked_hosts={"upos-sz-mirrorcos.bilivideo.com"},
+    )
+    assert fallback == upos_url
+
+
+def test_rewrite_bilibili_play_info_replaces_pcdn_without_mutating_input() -> None:
+    pcdn_audio = "https://node1.edge.mountaintoys.cn:4483/upgcxcode/30280.m4s"
+    mirror_audio = "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/30280.m4s"
+    pcdn_flac = "https://xy99.mcdn.bilivideo.cn:4480/upgcxcode/flac.m4s"
+    upos_flac = "https://upos-sz-estgoss.bilivideo.com/upgcxcode/flac.m4s"
+    pcdn_video = "https://v1.szbdyd.com:2480/upgcxcode/video.m4s"
+    mirror_video = "https://upos-sz-mirrorali.bilivideo.com/upgcxcode/video.m4s"
+
+    play_info = {
+        "dash": {
+            "audio": [
+                {
+                    "id": 30280,
+                    "baseUrl": pcdn_audio,
+                    "base_url": pcdn_audio,
+                    "backupUrl": [mirror_audio],
+                }
+            ],
+            "flac": {
+                "display": True,
+                "audio": {
+                    "id": 30251,
+                    "baseUrl": pcdn_flac,
+                    "backup_url": [upos_flac],
+                },
+            },
+            "video": [
+                {
+                    "id": 80,
+                    "baseUrl": pcdn_video,
+                    "backupUrl": [mirror_video],
+                }
+            ],
+        }
+    }
+    snapshot = copy.deepcopy(play_info)
+
+    rewritten = _rewrite_bilibili_play_info_urls(play_info)
+
+    assert rewritten["dash"]["audio"][0]["baseUrl"] == mirror_audio
+    assert rewritten["dash"]["audio"][0]["base_url"] == mirror_audio
+    assert rewritten["dash"]["flac"]["audio"]["baseUrl"] == upos_flac
+    assert rewritten["dash"]["flac"]["audio"]["base_url"] == upos_flac
+    assert rewritten["dash"]["video"][0]["baseUrl"] == mirror_video
+    assert rewritten["dash"]["video"][0]["base_url"] == mirror_video
+
+    # 确保原始入参未被原地修改
+    assert play_info == snapshot
+
+
+def test_extract_info_retries_with_blocked_host_on_cdn_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_blocked_snapshots: list[set[str]] = []
+    attempts = 0
+
+    @contextmanager
+    def _fake_avoidance(blocked_hosts: set[str] | None = None) -> Iterator[None]:
+        seen_blocked_snapshots.append(set(blocked_hosts or ()))
+        yield
+
+    monkeypatch.setattr(downloader_mod, "_bilibili_pcdn_avoidance", _fake_avoidance)
+
+    class _FakeYoutubeDL:
+        def __init__(self, opts: dict[str, Any]) -> None:
+            self.opts = opts
+
+        def __enter__(self) -> _FakeYoutubeDL:
+            return self
+
+        def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+            return False
+
+        def extract_info(self, url: str, download: bool = True) -> dict[str, Any]:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError(
+                    "HTTPSConnectionPool(host='xy123.edge.mountaintoys.cn', port=4483): "
+                    "Connection to xy123.edge.mountaintoys.cn timed out. (connect timeout=20)"
+                )
+            return {"title": "retry-ok", "url": url, "download": download}
+
+    fake_yt_dlp = SimpleNamespace(YoutubeDL=_FakeYoutubeDL)
+
+    result = _extract_info_with_proxy_fallback(
+        fake_yt_dlp,
+        "https://www.bilibili.com/video/BV1test",
+        {},
+        download=True,
+    )
+
+    assert attempts == 2
+    assert result == {
+        "title": "retry-ok",
+        "url": "https://www.bilibili.com/video/BV1test",
+        "download": True,
+    }
+    assert seen_blocked_snapshots == [set(), {"xy123.edge.mountaintoys.cn"}]

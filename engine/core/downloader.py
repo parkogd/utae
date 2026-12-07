@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
+from urllib.parse import urlparse
 
 from PIL import Image
 
@@ -59,6 +62,200 @@ def _resolve_yt_dlp_cachedir() -> str | bool:
     return False
 
 
+_BILIBILI_PCDN_HOST_MARKERS = (
+    "mcdn.bilivideo.cn",
+    ".mcdn.",
+    "szbdyd.com",
+    "mountaintoys.cn",
+    ".edge.",
+    "pcdn",
+    "biliapi",
+)
+
+_FAILED_HOST_PATTERNS = (
+    re.compile(r"host=['\"]([^'\"\s:]+)", re.IGNORECASE),
+    re.compile(r"connection\s+to\s+([^\s:,'\"/]+)", re.IGNORECASE),
+    re.compile(r"https?://([^\s:/'\"]+)", re.IGNORECASE),
+)
+
+
+def _is_bilibili_pcdn_url(url: str) -> bool:
+    """判断 B 站媒体流 URL 是否命中 PCDN 家宽节点或非标准端口劣化节点。"""
+    if not url:
+        return False
+    parsed = urlparse(url)
+    hostname = (parsed.hostname or "").lower()
+    try:
+        port = parsed.port
+    except ValueError:
+        return True
+    if port not in (None, 80, 443):
+        return True
+    return any(marker in hostname for marker in _BILIBILI_PCDN_HOST_MARKERS)
+
+
+def _score_bilibili_stream_url(url: str) -> int:
+    """为 B 站媒体流候选 URL 打分，优先标准 443/80 端口官方 CDN，压低 PCDN 节点。"""
+    if not isinstance(url, str) or not url.strip():
+        return -1000
+    parsed = urlparse(url.strip())
+    scheme = (parsed.scheme or "").lower()
+    hostname = (parsed.hostname or "").lower()
+    if scheme not in ("http", "https") or not hostname:
+        return -1000
+    if _is_bilibili_pcdn_url(url):
+        return -100
+    if hostname.endswith(".bilivideo.com") or hostname.endswith(".bilivideo.cn"):
+        if "mirror" in hostname:
+            return 120
+        if "upos-" in hostname:
+            return 100
+        return 80
+    return 20
+
+
+def select_best_bilibili_url(
+    item: dict[str, Any],
+    *,
+    blocked_hosts: set[str] | None = None,
+) -> str | None:
+    """从单条 B 站 DASH 流信息中优选最稳定的媒体流 URL（避开 PCDN 与黑名单节点）。"""
+    if not isinstance(item, dict):
+        return None
+
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def _add_candidate(value: Any) -> None:
+        if isinstance(value, str):
+            cleaned = value.strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                candidates.append(cleaned)
+
+    for key in ("baseUrl", "base_url", "url"):
+        _add_candidate(item.get(key))
+
+    for key in ("backupUrl", "backup_url"):
+        raw_backup = item.get(key)
+        if isinstance(raw_backup, str):
+            _add_candidate(raw_backup)
+        elif isinstance(raw_backup, list):
+            for entry in raw_backup:
+                _add_candidate(entry)
+
+    if not candidates:
+        return None
+
+    normalized_blocked = {h.strip().lower() for h in blocked_hosts if isinstance(h, str) and h.strip()} if blocked_hosts else set()
+    if normalized_blocked:
+        filtered = [
+            cand
+            for cand in candidates
+            if (urlparse(cand).hostname or "").lower() not in normalized_blocked
+        ]
+        pool = filtered if filtered else candidates
+    else:
+        pool = candidates
+
+    return max(pool, key=_score_bilibili_stream_url)
+
+
+def _rewrite_bilibili_play_info_urls(
+    play_info: Any,
+    *,
+    blocked_hosts: set[str] | None = None,
+) -> Any:
+    """浅拷贝改写 B 站 play_info['dash'] 中的主 URL，将 PCDN 节点切换为优选官方 CDN。"""
+    if not isinstance(play_info, dict) or not isinstance(play_info.get("dash"), dict):
+        return play_info
+
+    switched_pairs: list[tuple[str, str]] = []
+    switched_seen: set[tuple[str, str]] = set()
+    normalized_blocked = {h.strip().lower() for h in blocked_hosts if isinstance(h, str) and h.strip()} if blocked_hosts else set()
+
+    def _rewrite_item(item: Any) -> Any:
+        if not isinstance(item, dict):
+            return item
+        best_url = select_best_bilibili_url(item, blocked_hosts=blocked_hosts)
+        if not best_url:
+            return item
+
+        orig_url = item.get("baseUrl") or item.get("base_url") or item.get("url")
+        if isinstance(orig_url, str) and orig_url.strip() and orig_url.strip() != best_url:
+            orig_host = (urlparse(orig_url).hostname or "").lower()
+            best_host = (urlparse(best_url).hostname or "").lower()
+            if (
+                _is_bilibili_pcdn_url(orig_url) or orig_host in normalized_blocked
+            ) and not _is_bilibili_pcdn_url(best_url):
+                pair = (orig_host or orig_url, best_host or best_url)
+                if pair not in switched_seen:
+                    switched_seen.add(pair)
+                    switched_pairs.append(pair)
+
+        copied = dict(item)
+        copied["baseUrl"] = best_url
+        copied["base_url"] = best_url
+        return copied
+
+    new_play_info = dict(play_info)
+    new_dash = dict(play_info["dash"])
+
+    if isinstance(new_dash.get("audio"), list):
+        new_dash["audio"] = [_rewrite_item(it) for it in new_dash["audio"]]
+
+    if isinstance(new_dash.get("dolby"), dict):
+        new_dolby = dict(new_dash["dolby"])
+        if isinstance(new_dolby.get("audio"), list):
+            new_dolby["audio"] = [_rewrite_item(it) for it in new_dolby["audio"]]
+        new_dash["dolby"] = new_dolby
+
+    if isinstance(new_dash.get("flac"), dict):
+        new_flac = dict(new_dash["flac"])
+        flac_audio = new_flac.get("audio")
+        if isinstance(flac_audio, dict):
+            new_flac["audio"] = _rewrite_item(flac_audio)
+        elif isinstance(flac_audio, list):
+            new_flac["audio"] = [_rewrite_item(it) for it in flac_audio]
+        new_dash["flac"] = new_flac
+
+    if isinstance(new_dash.get("video"), list):
+        new_dash["video"] = [_rewrite_item(it) for it in new_dash["video"]]
+
+    new_play_info["dash"] = new_dash
+
+    if switched_pairs:
+        summary = ", ".join(f"{src} -> {dst}" for src, dst in switched_pairs[:3])
+        logger.info("已将 B 站媒体流节点从 PCDN/故障节点切换为官方 CDN: %s", summary)
+
+    return new_play_info
+
+
+@contextmanager
+def _bilibili_pcdn_avoidance(blocked_hosts: set[str] | None = None) -> Iterator[None]:
+    """安全上下文管理器：临时包裹 yt-dlp 的 BiliBiliIE.extract_formats 以避开 PCDN 节点。"""
+    try:
+        from yt_dlp.extractor.bilibili import BiliBiliIE
+    except Exception:
+        yield
+        return
+
+    orig_extract_formats = getattr(BiliBiliIE, "extract_formats", None)
+    if not callable(orig_extract_formats):
+        yield
+        return
+
+    def _wrapped_extract_formats(self: Any, play_info: Any, *args: Any, **kwargs: Any) -> Any:
+        rewritten = _rewrite_bilibili_play_info_urls(play_info, blocked_hosts=blocked_hosts)
+        return orig_extract_formats(self, rewritten, *args, **kwargs)
+
+    BiliBiliIE.extract_formats = _wrapped_extract_formats
+    try:
+        yield
+    finally:
+        BiliBiliIE.extract_formats = orig_extract_formats
+
+
 def _is_proxy_connection_error(exc: Exception) -> bool:
     """判断异常是否由不可用的系统代理连接失败导致。"""
     msg = str(exc).lower()
@@ -71,6 +268,32 @@ def _is_proxy_connection_error(exc: Exception) -> bool:
     return "proxy" in msg and "10061" in msg
 
 
+def _is_transient_cdn_timeout(exc: Exception) -> bool:
+    """判断异常是否为单 CDN 节点连接超时/拒绝/断连等可换源重试的瞬态错误。"""
+    msg = str(exc).lower()
+    return any(
+        marker in msg
+        for marker in (
+            "timed out",
+            "connection refused",
+            "remotedisconnected",
+            "connection reset",
+        )
+    )
+
+
+def _extract_failed_host(exc: Exception) -> str | None:
+    """尝试从网络超时/连接异常文本中提取出错的 CDN 主机名。"""
+    msg = str(exc)
+    for pattern in _FAILED_HOST_PATTERNS:
+        match = pattern.search(msg)
+        if match:
+            host = match.group(1).strip().lower()
+            if host:
+                return host
+    return None
+
+
 def _extract_info_with_proxy_fallback(
     yt_dlp_mod: Any,
     url: str,
@@ -78,17 +301,42 @@ def _extract_info_with_proxy_fallback(
     *,
     download: bool,
 ) -> Any:
-    """执行 yt-dlp extract_info，遇到死代理连接失败时自动绕过代理直连重试一次。"""
-    try:
-        with yt_dlp_mod.YoutubeDL(opts) as ydl:
-            return ydl.extract_info(url, download=download)
-    except Exception as exc:
-        if opts.get("proxy") != "" and _is_proxy_connection_error(exc):
-            logger.warning("检测到系统代理不可用，正在尝试绕过代理直连重试...")
-            direct_opts = {**opts, "proxy": ""}
-            with yt_dlp_mod.YoutubeDL(direct_opts) as ydl:
-                return ydl.extract_info(url, download=download)
-        raise
+    """执行 yt-dlp extract_info，支持死代理直连重试与 B 站 CDN 节点超时换源重试。"""
+    current_opts = opts
+    blocked_hosts: set[str] = set()
+    proxy_retried = False
+    cdn_retried = False
+
+    while True:
+        try:
+            with _bilibili_pcdn_avoidance(blocked_hosts):
+                with yt_dlp_mod.YoutubeDL(current_opts) as ydl:
+                    return ydl.extract_info(url, download=download)
+        except Exception as exc:
+            if (
+                not proxy_retried
+                and current_opts.get("proxy") != ""
+                and _is_proxy_connection_error(exc)
+            ):
+                logger.warning("检测到系统代理不可用，正在尝试绕过代理直连重试...")
+                current_opts = {**current_opts, "proxy": ""}
+                proxy_retried = True
+                continue
+
+            if download and not cdn_retried and _is_transient_cdn_timeout(exc):
+                failed_host = _extract_failed_host(exc)
+                if failed_host:
+                    blocked_hosts.add(failed_host)
+                    logger.warning(
+                        "检测到音频流节点 %s 连接超时/失败，已加入黑名单并切换备用官方 CDN 重试...",
+                        failed_host,
+                    )
+                else:
+                    logger.warning("检测到音频流节点连接超时/失败，正在切换备用官方 CDN 重试...")
+                cdn_retried = True
+                continue
+
+            raise
 
 
 def build_yt_dlp_options(
