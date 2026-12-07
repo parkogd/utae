@@ -270,7 +270,7 @@ void _configureWindows(Directory root) {
     }
   }
 
-  // 2. 设置 Windows 窗口标题为 Utae，初始宽高 1280x820
+  // 2. 设置 Windows 窗口标题为 Utae，初始宽高 1180x720
   final mainCpp = File('${root.path}/windows/runner/main.cpp');
   if (mainCpp.existsSync()) {
     var content = mainCpp.readAsStringSync();
@@ -279,8 +279,8 @@ void _configureWindows(Directory root) {
       'window.Create(L"Utae"',
     );
     updated = updated.replaceFirst(
-      RegExp(r'Win32Window::Size\(\s*1280\s*,\s*720\s*\)'),
-      'Win32Window::Size(1280, 820)',
+      RegExp(r'Win32Window::Size\(\s*1280\s*,\s*(?:720|820)\s*\)'),
+      'Win32Window::Size(1180, 720)',
     );
     if (updated != content) {
       mainCpp.writeAsStringSync(updated);

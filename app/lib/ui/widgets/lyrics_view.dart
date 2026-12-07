@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../../models/song_data.dart';
@@ -114,11 +116,38 @@ class LyricsView extends StatefulWidget {
 class _LyricsViewState extends State<LyricsView> {
   static final RegExp _kanjiRe = RegExp(r'[\u4e00-\u9fff\u3400-\u4dbf々]');
   final List<GlobalKey> _lineKeys = [];
+  final ScrollController _scrollController = ScrollController();
+  Timer? _userScrollCooldownTimer;
+  bool _isProgrammaticScroll = false;
+  bool _isUserScrolling = false;
 
   @override
   void initState() {
     super.initState();
     _syncKeys();
+  }
+
+  @override
+  void dispose() {
+    _userScrollCooldownTimer?.cancel();
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  void _markUserScrolling() {
+    _isUserScrolling = true;
+    _userScrollCooldownTimer?.cancel();
+    _userScrollCooldownTimer = Timer(const Duration(seconds: 4), () {
+      if (mounted) {
+        _isUserScrolling = false;
+      }
+    });
+  }
+
+  void _clearUserScrolling() {
+    _userScrollCooldownTimer?.cancel();
+    _userScrollCooldownTimer = null;
+    _isUserScrolling = false;
   }
 
   @override
@@ -129,16 +158,21 @@ class _LyricsViewState extends State<LyricsView> {
     }
     if (oldWidget.activeLineIndex != widget.activeLineIndex &&
         widget.activeLineIndex >= 0 &&
-        widget.activeLineIndex < _lineKeys.length) {
+        widget.activeLineIndex < _lineKeys.length &&
+        !_isUserScrolling) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || _isUserScrolling) return;
         final ctx = _lineKeys[widget.activeLineIndex].currentContext;
         if (ctx != null) {
+          _isProgrammaticScroll = true;
           Scrollable.ensureVisible(
             ctx,
             duration: const Duration(milliseconds: 280),
             curve: Curves.easeOutCubic,
             alignment: 0.34,
-          );
+          ).whenComplete(() {
+            _isProgrammaticScroll = false;
+          });
         }
       });
     }
@@ -182,67 +216,100 @@ class _LyricsViewState extends State<LyricsView> {
 
     final abStart = widget.engineState.abStartLineIndex;
     final abEnd = widget.engineState.abEndLineIndex;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
 
-    return ListView.builder(
-      padding: const EdgeInsets.fromLTRB(16, 24, 16, 72),
-      itemCount: widget.lines.length,
-      itemBuilder: (context, index) {
-        final line = widget.lines[index];
-        final isEmptyLine =
-            line.original.trim().isEmpty && line.tokens.isEmpty;
-        if (isEmptyLine) {
-          return KeyedSubtree(
-            key: _lineKeys[index],
-            child: const SizedBox.shrink(),
-          );
+    return NotificationListener<ScrollNotification>(
+      onNotification: (notification) {
+        if (!_isProgrammaticScroll &&
+            (notification is ScrollStartNotification ||
+                notification is ScrollUpdateNotification ||
+                notification is UserScrollNotification)) {
+          _markUserScrolling();
         }
-        final isActive = index == widget.activeLineIndex;
-        final isSingleLooping =
-            widget.engineState.loopMode == LoopMode.singleLine &&
-                widget.engineState.loopLineIndex == index;
-        final isInAbRange = widget.engineState.loopMode == LoopMode.abRange &&
-            abStart != null &&
-            abEnd != null &&
-            index >= abStart &&
-            index <= abEnd;
-        final isPendingA = widget.pendingAbStartIndex == index;
+        return false;
+      },
+      child: RawScrollbar(
+        key: const Key('lyrics_quick_scrollbar'),
+        controller: _scrollController,
+        interactive: true,
+        thumbVisibility: true,
+        trackVisibility: true,
+        thickness: 8,
+        radius: const Radius.circular(6),
+        trackRadius: const Radius.circular(6),
+        crossAxisMargin: 6,
+        mainAxisMargin: 12,
+        thumbColor: isDark
+            ? palette.accent.withValues(alpha: 0.48)
+            : palette.accent.withValues(alpha: 0.44),
+        trackColor: isDark
+            ? Colors.white.withValues(alpha: 0.06)
+            : palette.textPrimary.withValues(alpha: 0.06),
+        trackBorderColor: Colors.transparent,
+        child: ListView.builder(
+          controller: _scrollController,
+          padding: const EdgeInsets.fromLTRB(16, 24, 16, 72),
+          itemCount: widget.lines.length,
+          itemBuilder: (context, index) {
+            final line = widget.lines[index];
+            final isEmptyLine =
+                line.original.trim().isEmpty && line.tokens.isEmpty;
+            if (isEmptyLine) {
+              return KeyedSubtree(
+                key: _lineKeys[index],
+                child: const SizedBox.shrink(),
+              );
+            }
+            final isActive = index == widget.activeLineIndex;
+            final isSingleLooping =
+                widget.engineState.loopMode == LoopMode.singleLine &&
+                    widget.engineState.loopLineIndex == index;
+            final isInAbRange =
+                widget.engineState.loopMode == LoopMode.abRange &&
+                    abStart != null &&
+                    abEnd != null &&
+                    index >= abStart &&
+                    index <= abEnd;
+            final isPendingA = widget.pendingAbStartIndex == index;
 
-        String? abBadgeLabel;
-        if (isPendingA) {
-          abBadgeLabel = 'A';
-        } else if (isInAbRange) {
-          if (abStart == abEnd) {
-            abBadgeLabel = 'A-B';
-          } else if (index == abStart) {
-            abBadgeLabel = 'A';
-          } else if (index == abEnd) {
-            abBadgeLabel = 'B';
-          } else {
-            abBadgeLabel = 'A-B';
-          }
-        }
+            String? abBadgeLabel;
+            if (isPendingA) {
+              abBadgeLabel = 'A';
+            } else if (isInAbRange) {
+              if (abStart == abEnd) {
+                abBadgeLabel = 'A-B';
+              } else if (index == abStart) {
+                abBadgeLabel = 'A';
+              } else if (index == abEnd) {
+                abBadgeLabel = 'B';
+              } else {
+                abBadgeLabel = 'A-B';
+              }
+            }
 
-        return KeyedSubtree(
-          key: _lineKeys[index],
-          child: RepaintBoundary(
-            child: Center(
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 720),
-                child: _buildLineItem(
-                  context: context,
-                  palette: palette,
-                  index: index,
-                  line: line,
-                  isActive: isActive,
-                  isSingleLooping: isSingleLooping,
-                  isInAbRange: isInAbRange,
-                  abBadgeLabel: abBadgeLabel,
+            return KeyedSubtree(
+              key: _lineKeys[index],
+              child: RepaintBoundary(
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 720),
+                    child: _buildLineItem(
+                      context: context,
+                      palette: palette,
+                      index: index,
+                      line: line,
+                      isActive: isActive,
+                      isSingleLooping: isSingleLooping,
+                      isInAbRange: isInAbRange,
+                      abBadgeLabel: abBadgeLabel,
+                    ),
+                  ),
                 ),
               ),
-            ),
-          ),
-        );
-      },
+            );
+          },
+        ),
+      ),
     );
   }
 
@@ -331,6 +398,7 @@ class _LyricsViewState extends State<LyricsView> {
             if (isSelectingAbEnd) {
               widget.onSetAbPoint(index);
             } else {
+              _clearUserScrolling();
               widget.onLineTap(index);
             }
           },

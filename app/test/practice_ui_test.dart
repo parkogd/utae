@@ -847,5 +847,95 @@ void main() {
       await tester.pump();
       engine.dispose();
     });
+
+    testWidgets('无外层大框全宽布局、右侧快速定位滑块可见且高窗口竖直尺寸无溢出',
+        (tester) async {
+      tester.view.physicalSize = const Size(1280, 1400);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final tempDir = Directory.systemTemp.createTempSync('utae_tall_scroll_');
+      addTearDown(() {
+        if (tempDir.existsSync()) {
+          tempDir.deleteSync(recursive: true);
+        }
+      });
+
+      final engine = AudioEngine(
+        instDriver: _FakeAudioTrackDriver(),
+        vocalsDriver: _FakeAudioTrackDriver(),
+        ttsDriver: _FakeAudioTrackDriver(),
+      );
+
+      final lines = List<LineItem>.generate(
+        24,
+        (i) => LineItem(
+          id: 'L${i + 1}',
+          startMs: i * 4000,
+          endMs: (i + 1) * 4000 - 200,
+          original: '夜空を見上げて第${i + 1}行',
+          translationNatural: '仰望夜空第 ${i + 1} 句中文翻译',
+          tokens: [
+            TokenItem(
+              surface: '夜空',
+              reading: 'よぞら',
+              romaji: 'yozora',
+              startMs: i * 4000,
+              endMs: i * 4000 + 1800,
+            ),
+          ],
+        ),
+      );
+      final songData = SongData(
+        songId: 'tall_scroll_song',
+        meta: const SongMeta(
+          title: '高屏测试歌曲',
+          artist: '测试歌手',
+          durationMs: 120000,
+          audioMode: 'single',
+        ),
+        lines: lines,
+      );
+      final bundle = LoadedSongBundle(
+        songData: songData,
+        songDirPath: tempDir.path,
+        userNotes: UserNotes.empty('tall_scroll_song'),
+      );
+      final storage = StorageService(initialDataDir: tempDir.path);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: UtaeTheme.lightTheme(),
+          darkTheme: UtaeTheme.darkTheme(),
+          themeMode: ThemeMode.dark,
+          home: PracticePage(
+            storage: storage,
+            initialBundle: bundle,
+            audioEngine: engine,
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(tester.takeException(), isNull);
+
+      final lyricsAreaFinder =
+          find.byKey(const Key('practice_lyrics_glass_card'));
+      expect(lyricsAreaFinder, findsOneWidget);
+      final lyricsRect = tester.getRect(lyricsAreaFinder);
+      expect(lyricsRect.width, 1280);
+      expect(lyricsRect.height, greaterThan(1000));
+
+      final scrollbarFinder = find.byKey(const Key('lyrics_quick_scrollbar'));
+      expect(scrollbarFinder, findsOneWidget);
+      final scrollbar = tester.widget<RawScrollbar>(scrollbarFinder);
+      expect(scrollbar.interactive, isTrue);
+      expect(scrollbar.thumbVisibility, isTrue);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      engine.dispose();
+    });
   });
 }

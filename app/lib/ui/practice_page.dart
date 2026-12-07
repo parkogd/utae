@@ -1083,7 +1083,7 @@ class _PracticePageState extends State<PracticePage> {
                     _buildNoticeBanners(palette),
                     if (_tapSyncMode) _buildTapSyncBanner(palette),
                     Expanded(
-                      child: _buildLyricsGlassCard(palette, isDark),
+                      child: _buildLyricsGlassCard(),
                     ),
                     _buildFloatingDock(palette),
                   ],
@@ -1096,110 +1096,56 @@ class _PracticePageState extends State<PracticePage> {
     );
   }
 
-  /// 区域 2：独立通透毛玻璃歌词主卡片（零 BackdropFilter、物理分离顶栏与底栏，杜绝动态采样掉色块）。
-  Widget _buildLyricsGlassCard(UtaePalette palette, bool isDark) {
-    final isWide = MediaQuery.sizeOf(context).width >= 600;
-    final cardPadding = isWide
-        ? const EdgeInsets.fromLTRB(20, 8, 20, 4)
-        : const EdgeInsets.fromLTRB(8, 4, 8, 2);
-    final borderRadius = BorderRadius.circular(22);
-
-    return Padding(
-      padding: cardPadding,
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 920),
-          child: RepaintBoundary(
-            child: DecoratedBox(
-              key: const Key('practice_lyrics_glass_card'),
-              decoration: BoxDecoration(
-                borderRadius: borderRadius,
-                boxShadow: [
-                  BoxShadow(
-                    color: isDark
-                        ? const Color(0x2A000000)
-                        : const Color(0x120D3B36),
-                    blurRadius: isDark ? 20 : 18,
-                    offset: const Offset(0, 6),
-                  ),
-                ],
-              ),
-              child: ClipRRect(
-                borderRadius: borderRadius,
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    borderRadius: borderRadius,
-                    gradient: isDark
-                        ? const LinearGradient(
-                            begin: Alignment.topLeft,
-                            end: Alignment.bottomRight,
-                            colors: <Color>[
-                              Color(0x78132236),
-                              Color(0x660E1B2C),
-                            ],
-                          )
-                        : const LinearGradient(
-                            begin: Alignment.topLeft,
-                            end: Alignment.bottomRight,
-                            colors: <Color>[
-                              Color(0x8CFFFFFF),
-                              Color(0x6EF2FCFA),
-                            ],
-                          ),
-                    border: Border.all(
-                      color: isDark
-                          ? palette.glassBorder
-                          : const Color(0xCCFFFFFF),
-                      width: isDark ? 1.0 : 1.2,
-                    ),
-                  ),
-                  child: ListenableBuilder(
-                    listenable: _engine,
-                    builder: (context, _) {
-                      final st = _engine.state;
-                      final int activeIdx;
-                      final lockedIdx = st.loopLineIndex;
-                      if (st.loopMode == LoopMode.singleLine &&
-                          lockedIdx != null &&
-                          lockedIdx >= 0 &&
-                          lockedIdx < _timings.length) {
-                        activeIdx = lockedIdx;
-                      } else {
-                        activeIdx = AlignmentCalculator.findActiveLineIndex(
-                          _timings,
-                          st.position.inMilliseconds,
-                        );
-                      }
-                      return LyricsView(
-                        lines: _song.lines,
-                        timings: _timings,
-                        userNotes: _notes,
-                        layerConfig: _layerConfig,
-                        activeLineIndex: activeIdx,
-                        selectedLineIndex: _selectedLineIndex,
-                        engineState: st,
-                        pendingAbStartIndex: _pendingAbStartIndex,
-                        onLineTap: _onLineTap,
-                        onToggleSingleLoop: _onToggleSingleLoop,
-                        onSetAbPoint: _onSetAbPoint,
-                        onOpenLineDetail: _onOpenLineDetail,
-                        onTokenTap: (_, __) {},
-                        onTokenTapWithIndex: (lineIdx, tokenIdx, token) =>
-                            _onTokenTap(
-                          lineIdx,
-                          token,
-                          tokenIndex: tokenIdx,
-                        ),
-                        onToggleStarLine: _toggleStarLine,
-                        onPlayLineTts: _onPlayLineSlowTts,
-                        onAlignToLine: (idx) =>
-                            _alignLineToPlayhead(idx, cascade: true),
-                      );
-                    },
-                  ),
+  /// 区域 2：透明无边框全宽歌词流容器（保留当前句高亮卡片与右侧贴边滑块，物理分离顶栏与底栏）。
+  Widget _buildLyricsGlassCard() {
+    return RepaintBoundary(
+      child: SizedBox(
+        key: const Key('practice_lyrics_glass_card'),
+        width: double.infinity,
+        child: ClipRect(
+          child: ListenableBuilder(
+            listenable: _engine,
+            builder: (context, _) {
+              final st = _engine.state;
+              final int activeIdx;
+              final lockedIdx = st.loopLineIndex;
+              if (st.loopMode == LoopMode.singleLine &&
+                  lockedIdx != null &&
+                  lockedIdx >= 0 &&
+                  lockedIdx < _timings.length) {
+                activeIdx = lockedIdx;
+              } else {
+                activeIdx = AlignmentCalculator.findActiveLineIndex(
+                  _timings,
+                  st.position.inMilliseconds,
+                );
+              }
+              return LyricsView(
+                lines: _song.lines,
+                timings: _timings,
+                userNotes: _notes,
+                layerConfig: _layerConfig,
+                activeLineIndex: activeIdx,
+                selectedLineIndex: _selectedLineIndex,
+                engineState: st,
+                pendingAbStartIndex: _pendingAbStartIndex,
+                onLineTap: _onLineTap,
+                onToggleSingleLoop: _onToggleSingleLoop,
+                onSetAbPoint: _onSetAbPoint,
+                onOpenLineDetail: _onOpenLineDetail,
+                onTokenTap: (_, __) {},
+                onTokenTapWithIndex: (lineIdx, tokenIdx, token) =>
+                    _onTokenTap(
+                  lineIdx,
+                  token,
+                  tokenIndex: tokenIdx,
                 ),
-              ),
-            ),
+                onToggleStarLine: _toggleStarLine,
+                onPlayLineTts: _onPlayLineSlowTts,
+                onAlignToLine: (idx) =>
+                    _alignLineToPlayhead(idx, cascade: true),
+              );
+            },
           ),
         ),
       ),
@@ -2648,16 +2594,22 @@ class _UtaeAmbientBackdropPainter extends CustomPainter {
 
   const _UtaeAmbientBackdropPainter({required this.isDark});
 
-  /// 深夜模式克制星光点缀（7 颗避开中央歌词区的边缘星点，其中 2 颗带极轻柔微型十字星芒，零随机闪烁）。
+  /// 深夜模式克制星光点缀（13 颗避开中央歌词区的边缘星点，其中 3 颗带极轻柔微型十字星芒，零随机闪烁）。
   static const List<(double x, double y, double r, double alpha, bool hasCross)>
       _nightStars = <(double, double, double, double, bool)>[
-    (0.09, 0.12, 1.2, 0.24, false),
-    (0.21, 0.07, 0.95, 0.18, false),
-    (0.89, 0.14, 1.35, 0.26, true),
-    (0.94, 0.34, 1.0, 0.20, false),
-    (0.07, 0.52, 0.9, 0.16, false),
-    (0.11, 0.78, 1.25, 0.24, true),
-    (0.90, 0.80, 1.15, 0.22, false),
+    (0.08, 0.11, 1.32, 0.26, true),
+    (0.19, 0.06, 0.95, 0.18, false),
+    (0.34, 0.09, 1.05, 0.20, false),
+    (0.68, 0.07, 0.92, 0.17, false),
+    (0.88, 0.13, 1.38, 0.28, true),
+    (0.95, 0.28, 1.00, 0.21, false),
+    (0.05, 0.31, 0.96, 0.19, false),
+    (0.14, 0.45, 1.10, 0.22, false),
+    (0.92, 0.50, 0.95, 0.18, false),
+    (0.06, 0.66, 0.90, 0.16, false),
+    (0.12, 0.80, 1.28, 0.25, true),
+    (0.84, 0.74, 1.08, 0.21, false),
+    (0.93, 0.85, 1.18, 0.23, false),
   ];
 
   /// 日间左上角自然椭尖树叶簇定义：(归一化 x, 归一化 y, 长度系数, 宽度比, 顺枝偏角弧度)。
