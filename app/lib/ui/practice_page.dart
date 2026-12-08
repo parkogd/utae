@@ -2720,7 +2720,6 @@ class _UtaeAmbientBackdropPainter extends CustomPainter {
     if (!isDark) {
       // 日间模式：多层柔和薄荷蓝绿渐变（0 MaskFilter.blur，过渡丝滑无断层）
       final basePaint = Paint()
-        ..isDither = true
         ..shader = const LinearGradient(
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
@@ -2735,7 +2734,6 @@ class _UtaeAmbientBackdropPainter extends CustomPainter {
 
       // 右上柔和晴空薄荷蓝光晕
       final skyTopRight = Paint()
-        ..isDither = true
         ..shader = const RadialGradient(
           center: Alignment(0.86, -0.78),
           radius: 1.08,
@@ -2750,7 +2748,6 @@ class _UtaeAmbientBackdropPainter extends CustomPainter {
 
       // 左上柔和薄荷晨雾光晕
       final mintTopLeft = Paint()
-        ..isDither = true
         ..shader = const RadialGradient(
           center: Alignment(-0.82, -0.74),
           radius: 0.98,
@@ -2765,7 +2762,6 @@ class _UtaeAmbientBackdropPainter extends CustomPainter {
 
       // 中下暖白阳光柔光晕
       final warmGlow = Paint()
-        ..isDither = true
         ..shader = RadialGradient(
           center: const Alignment(0.18, 0.64),
           radius: 0.92,
@@ -2830,7 +2826,6 @@ class _UtaeAmbientBackdropPainter extends CustomPainter {
         sunSpot1Center,
         sunSpot1Radius,
         Paint()
-          ..isDither = true
           ..shader = RadialGradient(
             colors: <Color>[
               Colors.white.withValues(alpha: 0.22),
@@ -2849,7 +2844,6 @@ class _UtaeAmbientBackdropPainter extends CustomPainter {
         sunSpot2Center,
         sunSpot2Radius,
         Paint()
-          ..isDither = true
           ..shader = RadialGradient(
             colors: <Color>[
               Colors.white.withValues(alpha: 0.20),
@@ -2869,7 +2863,6 @@ class _UtaeAmbientBackdropPainter extends CustomPainter {
       );
 
       final auroraTop = Paint()
-        ..isDither = true
         ..shader = RadialGradient(
           center: const Alignment(-0.72, -0.68),
           radius: 1.05,
@@ -2885,7 +2878,6 @@ class _UtaeAmbientBackdropPainter extends CustomPainter {
       canvas.drawRect(rect, auroraTop);
 
       final auroraBottom = Paint()
-        ..isDither = true
         ..shader = RadialGradient(
           center: const Alignment(0.78, 0.72),
           radius: 1.0,
@@ -2914,7 +2906,6 @@ class _UtaeAmbientBackdropPainter extends CustomPainter {
         Offset.zero,
         ribbonRadius,
         Paint()
-          ..isDither = true
           ..shader = RadialGradient(
             colors: <Color>[
               const Color(0xFF1A585E).withValues(alpha: 0.15),
