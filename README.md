@@ -1,6 +1,6 @@
-# Utae（歌え）
+# Utae 歌え · 歌练
 
-**跨平台离线日语练唱软件（Windows 桌面端 `.exe` + Android 移动端 `.apk`）**
+**歌练（Utae 歌え）· 跨平台离线日语练唱软件（Windows 桌面端 `.exe` + Android 移动端 `.apk`）**
 
 > 电脑端按需完成人声分离、逐词对齐与日语歌词精析；制作完成后，Windows 与 Android 双端即可 **100% 离线** 进行双轨实时混音练唱、四层日语卡拉 OK、点词查释义朗读、换气/唱音批注与错题生词复习。
 
@@ -87,7 +87,7 @@
 > 如需逐屏操作详解、参数选择建议与常见报错排查，请直接阅读保姆级中文教程：[**《Utae 使用教程与功能详解》**](docs/USER_GUIDE.md)。
 
 ### 1. 下载安装
-前往仓库的 **Releases** 页面下载对应包体：
+前往 **Releases** 页面（[github.com/parkogd/utae-karaoke/releases](https://github.com/parkogd/utae-karaoke/releases)）下载对应包体：
 - **Windows 安装版（推荐）**：`Utae-Windows-Setup.exe`（免管理员安装到自定义目录，内置 10 项安全卸载器）。
 - **Windows 便携绿色版**：`Utae-Windows-Portable.zip`（解压到非 C 盘目录后直接双击 `utae.exe` 运行）。
 - **Android 手机端**：`Utae-Android.apk`（支持 arm64-v8a，纯离线播放器，约 40MB）。
